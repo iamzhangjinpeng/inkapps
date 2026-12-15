@@ -21,13 +21,15 @@ inkapps/
 │   ├── localss/           # 独立原生「本地屏保」（自定义目录 + 触屏选目录 + 16 级抖动）
 │   ├── danxiangli/        # 独立原生「单向历」锁屏（OWSPACE 每日日历 + 去四角线 + 全屏/圆角/直角）
 │   ├── onepage/           # 独立原生「ONE壁纸」锁屏（ONE · 一个每日图文 + 三样式 + 圆角/直角）
-│   └── artistwallpaper/   # 独立原生「摇滚封面」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
+│   ├── artistwallpaper/   # 独立原生「摇滚封面」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
+│   └── wifitransfer/      # 独立原生「无线快传」（手机扫码双 Tab 传书到书架 / 传图到屏保）
 ├── scripts/
 │   ├── BookOfAnswers.sh   # 《答案之书》书架入口（含精装封面）
 │   ├── LocalScreensaver.sh# 《本地屏保》书架入口（含相册封面）
 │   ├── DanXiangLi.sh      # 《单向历》书架入口（含 OWSPACE 封面）
 │   ├── ONEWallpaper.sh    # 《ONE壁纸》书架入口（含 ONE · 一个封面）
-│   └── ArtistWallpaper.sh # 《摇滚封面》书架入口（含墨水屏音乐图标封面）
+│   ├── ArtistWallpaper.sh # 《摇滚封面》书架入口（含墨水屏音乐图标封面）
+│   └── WiFiTransfer.sh    # 《无线快传》书架入口（含无线传输封面）
 └── Makefile
 ```
 
@@ -89,6 +91,18 @@ inkapps/
 | :---: | :---: | :---: |
 | <img src="docs/images/rockcover-full.png" width="240" alt="摇滚封面全屏" /> | <img src="docs/images/rockcover-card.png" width="240" alt="摇滚封面白底卡" /> | <img src="docs/images/rockcover-qr.png" width="240" alt="摇滚封面扫码管理" /> |
 
+### 6. `wifitransfer`（无线快传 · 传书 / 传图合一）
+
+- **零线材扫码直传**：书架点开自动生成局域网二维码并临时放行防火墙端口，支持同 Wi-Fi 或手机个人热点扫码直达，退出即关服务、0 后台常驻内存。
+- **顶部双 Tab 自由切换**：
+  - **传书到书架**：支持 `.azw3 / .mobi / .epub / .pdf / .txt` 等格式多选流式上传（单本最大 200MB，32KB 缓冲直写磁盘不占内存），自动避让同名不覆盖，禁止写入 `.sh` 脚本；
+  - **传图到屏保**：支持手机相册 JPG / PNG 多选上传并校验图片完整性，自动继承「本地屏保」自定义目录（默认 `/mnt/us/screensavers/`），并支持网页端查看与安全删除旧图。
+- **实时反馈**：手机端带上传进度条，Kindle 屏幕同步刷新本次传输记录与文件数。
+
+| 扫码快传主界面 |
+| :---: |
+| <img src="docs/images/wifitransfer-main.png" width="240" alt="无线快传主界面" /> |
+
 ## 安装方式
 
 ### 方式一：免命令行拖拽安装（推荐，适合所有用户）
@@ -101,6 +115,7 @@ inkapps/
    - `DanXiangLi.zip` — 「单向历」
    - `ONEWallpaper.zip` — 「ONE壁纸」
    - `RockCover.zip` — 「摇滚封面」
+   - `WiFiTransfer.zip` — 「无线快传」
 2. 解压后可看到 `inkapps` 和 `documents` 两个文件夹；
 3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹**直接拖进 Kindle U 盘根目录**（系统提示文件夹已存在时选「合并 / 替换」）；
 4. 安全弹出 Kindle 并拔线，书架上即可看到对应封面图标，点击即用。
@@ -114,7 +129,7 @@ make preview
 # 2. 交叉编译全部 Kindle ARM 静态单文件（dist/）
 make build-all
 
-# 3. 本地打包 5 个独立拖拽安装包（dist/release/*.zip）
+# 3. 本地打包 6 个独立拖拽安装包（dist/release/*.zip）
 make release-zips
 
 # 4. USB 连接 Kindle 后按需独立部署（或 make deploy-all 一键全部部署）
@@ -123,4 +138,5 @@ make deploy-localss KINDLE=/Volumes/Kindle         # 部署《本地屏保》
 make deploy-danxiangli KINDLE=/Volumes/Kindle      # 部署《单向历》
 make deploy-onepage KINDLE=/Volumes/Kindle         # 部署《ONE壁纸》
 make deploy-artistwallpaper KINDLE=/Volumes/Kindle # 部署《摇滚封面》
+make deploy-wifitransfer KINDLE=/Volumes/Kindle    # 部署《无线快传》
 ```

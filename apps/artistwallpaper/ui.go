@@ -358,7 +358,7 @@ func drawWebOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int
 	// Crisp QR code with border
 	qrX := cx + (cw-qrBoxSz)/2
 	c.StrokeRoundedRect(qrX-4, cy-4, qrBoxSz+8, qrBoxSz+8, scale(8), 2, grayLightBorder, grayWhite)
-	drawQRCode(c, webURL, qrX, cy, qrBoxSz)
+	c.DrawQRCode(webURL, qrX, cy, qrBoxSz)
 	cy += qrBoxSz + scale(12)
 
 	c.StrokeRoundedRect(cx, cy, cw, urlBoxH, scale(10), 2, grayBlack, grayBackdrop)

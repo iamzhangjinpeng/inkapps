@@ -1,8 +1,4 @@
-package main
-
-import (
-	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
-)
+package ui
 
 // Pure-Go ISO/IEC 18004 QR Code encoder (Byte mode, single-block V1-M / V2-M / V3-M / V4-L, up to 78 bytes).
 // Zero external dependencies, tailored for rendering crisp local Wi-Fi URLs on e-ink displays.
@@ -23,17 +19,19 @@ var qrSpecs = []qrSpec{
 	{version: 4, size: 33, ecLevel: 1, dataBytes: 80, ecBytes: 20, alignPos: 26}, // V4-L: up to 78 bytes
 }
 
-type qrMatrix struct {
-	size int
-	mod  []bool // true = black
+// QRMatrix holds a square boolean QR module grid (true = dark module).
+type QRMatrix struct {
+	Size int
+	mod  []bool
 }
 
-func (q *qrMatrix) at(x, y int) bool {
-	return q.mod[y*q.size+x]
+// At reports whether module (x, y) is dark.
+func (q *QRMatrix) At(x, y int) bool {
+	return q.mod[y*q.Size+x]
 }
 
-// encodeQR encodes text (<= 78 UTF-8 bytes) into a standard QR matrix.
-func encodeQR(text string) *qrMatrix {
+// EncodeQR encodes text (<= 78 UTF-8 bytes) into a standard ISO/IEC 18004 QR matrix.
+func EncodeQR(text string) *QRMatrix {
 	payload := []byte(text)
 	var spec qrSpec
 	found := false
@@ -199,7 +197,7 @@ func encodeQR(text string) *qrMatrix {
 		}
 	}
 
-	return &qrMatrix{size: n, mod: bestMod}
+	return &QRMatrix{Size: n, mod: bestMod}
 }
 
 func qrMaskBit(mask, x, y int) bool {
@@ -254,7 +252,6 @@ func writeFormatBits(mod []bool, n, ecLevel, mask int) {
 
 func qrPenalty(mod []bool, n int) int {
 	pen := 0
-	// Rule 1: runs of 5+ same-color modules in rows & columns
 	for y := 0; y < n; y++ {
 		run := 1
 		for x := 1; x < n; x++ {
@@ -285,7 +282,6 @@ func qrPenalty(mod []bool, n int) int {
 			}
 		}
 	}
-	// Rule 2: 2x2 blocks of same color
 	for y := 0; y < n-1; y++ {
 		for x := 0; x < n-1; x++ {
 			c := mod[y*n+x]
@@ -294,7 +290,6 @@ func qrPenalty(mod []bool, n int) int {
 			}
 		}
 	}
-	// Rule 4: dark/light balance
 	dark := 0
 	for _, b := range mod {
 		if b {
@@ -326,7 +321,6 @@ func gfMul(a, b byte) byte {
 }
 
 func rsRemainder(data []byte, ecLen int) []byte {
-	// Build generator polynomial (x - alpha^0)(x - alpha^1)...(x - alpha^(ecLen-1))
 	gen := make([]byte, ecLen)
 	gen[ecLen-1] = 1
 	root := byte(1)
@@ -352,15 +346,15 @@ func rsRemainder(data []byte, ecLen int) []byte {
 	return rem
 }
 
-// drawQRCode renders a crisp black-on-white QR code centered inside (x, y, boxSz, boxSz)
+// DrawQRCode renders a crisp black-on-white QR code centered inside (x, y, boxSz, boxSz)
 // with a standard 4-module quiet zone for reliable phone camera / WeChat scanning.
-func drawQRCode(c *ui.Canvas, text string, x, y, boxSz int) bool {
-	qr := encodeQR(text)
+func (c *Canvas) DrawQRCode(text string, x, y, boxSz int) bool {
+	qr := EncodeQR(text)
 	if qr == nil || boxSz < 64 {
 		return false
 	}
 	const quiet = 4
-	totalMods := qr.size + 2*quiet
+	totalMods := qr.Size + 2*quiet
 	cell := boxSz / totalMods
 	if cell < 2 {
 		return false
@@ -369,11 +363,11 @@ func drawQRCode(c *ui.Canvas, text string, x, y, boxSz int) bool {
 	ox := x + (boxSz-drawSz)/2
 	oy := y + (boxSz-drawSz)/2
 
-	c.FillRect(ox, oy, drawSz, drawSz, grayWhite)
-	for my := 0; my < qr.size; my++ {
-		for mx := 0; mx < qr.size; mx++ {
-			if qr.at(mx, my) {
-				c.FillRect(ox+(mx+quiet)*cell, oy+(my+quiet)*cell, cell, cell, grayBlack)
+	c.FillRect(ox, oy, drawSz, drawSz, 0xFF)
+	for my := 0; my < qr.Size; my++ {
+		for mx := 0; mx < qr.Size; mx++ {
+			if qr.At(mx, my) {
+				c.FillRect(ox+(mx+quiet)*cell, oy+(my+quiet)*cell, cell, cell, 0x00)
 			}
 		}
 	}

@@ -1,0 +1,227 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"image"
+	"image/png"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/epd"
+	"github.com/iamzhangjinpeng/inkapps/pkg/input"
+	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
+)
+
+func main() {
+	booksDir := flag.String("books-dir", "/mnt/us/documents", "directory for uploaded e-books")
+	photosDir := flag.String("photos-dir", "/mnt/us/screensavers", "default directory for uploaded screensaver photos")
+	localssCfg := flag.String("localss-config", "/mnt/us/inkapps/localss/config.json", "optional localss config.json to inherit custom screensaver directory")
+	fbDev := flag.String("fb", "/dev/fb0", "Linux framebuffer device")
+	touchDev := flag.String("touch", "", "Linux evdev touchscreen device (auto-detect if empty)")
+	idleTimeout := flag.Duration("idle-timeout", 10*time.Minute, "auto-exit interactive UI after no activity")
+	startDelay := flag.Duration("start-delay", 450*time.Millisecond, "delay before first frame so Kindle bookshelf tap animation finishes")
+	previewDir := flag.String("preview-dir", "", "render sample PNGs to this directory and exit")
+	previewW := flag.Int("w", 1072, "preview width (KPW4 default: 1072)")
+	previewH := flag.Int("h", 1448, "preview height (KPW4 default: 1448)")
+	flag.Parse()
+
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wifitransfer: font init failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer fb.Close()
+
+	resolvedPhotosDir := ResolvePhotosDir(*localssCfg, *photosDir)
+
+	if *previewDir != "" {
+		if err := runPreview(fb, *previewDir, *previewW, *previewH); err != nil {
+			fmt.Fprintf(os.Stderr, "wifitransfer: preview failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	disp, err := epd.Open(*fbDev)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wifitransfer: display init failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer disp.Close()
+
+	touch, err := input.OpenTouch(*touchDev, disp.Width(), disp.Height())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wifitransfer: touch init failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer touch.Close()
+
+	powerCh, closePower := input.WatchPowerKey()
+	defer closePower()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	if *startDelay > 0 {
+		time.Sleep(*startDelay)
+	}
+
+	eventCh := make(chan TransferEvent, 16)
+	var srv *TransferServer
+	var srvErr string
+
+	startSrv := func() {
+		if srv != nil {
+			srv.Close()
+			srv = nil
+		}
+		s, err := StartTransferServer(*booksDir, resolvedPhotosDir, func(ev TransferEvent) {
+			select {
+			case eventCh <- ev:
+			default:
+			}
+		})
+		if err != nil {
+			srvErr = err.Error()
+		} else {
+			srv = s
+			srvErr = ""
+		}
+	}
+	startSrv()
+	defer func() {
+		if srv != nil {
+			srv.Close()
+		}
+	}()
+
+	redraw := func(full bool) *ScreenLayout {
+		var hist []TransferEvent
+		if srv != nil {
+			hist = srv.History()
+		}
+		layout := RenderScreen(fb, disp.Width(), disp.Height(), srv.URL(), *booksDir, resolvedPhotosDir, hist, srvErr)
+		mode := epd.RefreshPartial
+		if full {
+			mode = epd.RefreshFull
+		}
+		if err := disp.Blit(layout.Canvas.Img, image.Rectangle{}, mode); err != nil {
+			fmt.Fprintf(os.Stderr, "wifitransfer: blit error: %v\n", err)
+		}
+		return layout
+	}
+
+	layout := redraw(true)
+
+	// Drain stale launch taps buffered during the bookshelf animation.
+drainInit:
+	for {
+		select {
+		case <-touch.Events():
+		default:
+			break drainInit
+		}
+	}
+
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	resetIdle := func() {
+		if *idleTimeout <= 0 {
+			return
+		}
+		if idleTimer == nil {
+			idleTimer = time.NewTimer(*idleTimeout)
+			idleCh = idleTimer.C
+			return
+		}
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(*idleTimeout)
+	}
+	resetIdle()
+	if idleTimer != nil {
+		defer idleTimer.Stop()
+	}
+
+	for {
+		select {
+		case <-sigCh:
+			return
+		case <-powerCh:
+			fmt.Fprintln(os.Stderr, "wifitransfer: power key pressed, closing server and exiting")
+			return
+		case <-idleCh:
+			fmt.Fprintln(os.Stderr, "wifitransfer: idle timeout reached, closing server and exiting")
+			return
+		case <-eventCh:
+			resetIdle()
+			layout = redraw(false)
+		case ev, ok := <-touch.Events():
+			if !ok {
+				return
+			}
+			resetIdle()
+			if ev.Kind != input.EventTap {
+				continue
+			}
+			pt := image.Pt(ev.X, ev.Y)
+			if pt.In(layout.ExitRect) {
+				return
+			}
+			for _, hit := range layout.Hits {
+				if pt.In(hit.Rect) {
+					switch hit.Action {
+					case "exit":
+						return
+					case "retry":
+						startSrv()
+						layout = redraw(true)
+					}
+					break
+				}
+			}
+		}
+	}
+}
+
+func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return err
+	}
+	now := time.Now()
+	sampleHist := []TransferEvent{
+		{Mode: ModeBooks, Action: "upload", FileName: "三体全集.azw3", Size: 4_820_000, Time: now},
+		{Mode: ModePhotos, Action: "upload", FileName: "fuji_mountain.jpg", Size: 642_000, Time: now.Add(-1 * time.Minute)},
+		{Mode: ModeBooks, Action: "upload", FileName: "百年孤独.epub", Size: 1_240_000, Time: now.Add(-2 * time.Minute)},
+	}
+	samples := []struct {
+		name string
+		img  *image.Gray
+	}{
+		{"wifitransfer-main.png", RenderScreen(fb, w, h, "http://192.168.1.42:8898", "/mnt/us/documents", "/mnt/us/screensavers", sampleHist, "").Canvas.Img},
+		{"wifitransfer-offline.png", RenderScreen(fb, w, h, "", "/mnt/us/documents", "/mnt/us/screensavers", nil, "未检测到局域网 Wi-Fi IP，请先连接 Wi-Fi").Canvas.Img},
+		{"wifitransfer-cover.png", RenderCoverIcon(fb, 600, 900).Img},
+	}
+	for _, s := range samples {
+		p := filepath.Join(outDir, s.name)
+		f, err := os.Create(p)
+		if err != nil {
+			return err
+		}
+		if err := png.Encode(f, s.img); err != nil {
+			f.Close()
+			return err
+		}
+		f.Close()
+		fmt.Printf("wrote %s (%dx%d)\n", p, s.img.Bounds().Dx(), s.img.Bounds().Dy())
+	}
+	return nil
+}

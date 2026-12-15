@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
 
 func TestArtistMatchScore(t *testing.T) {
@@ -126,16 +128,16 @@ func TestEncodeQR(t *testing.T) {
 		"http://192.168.100.254:8899/" + strings.Repeat("a", 30), // V4-L (59 bytes)
 	}
 	for _, u := range urls {
-		q := encodeQR(u)
+		q := ui.EncodeQR(u)
 		if q == nil {
-			t.Fatalf("encodeQR(%q) returned nil", u)
+			t.Fatalf("EncodeQR(%q) returned nil", u)
 		}
 		// Verify top-left finder center (3,3) is black and separator (7,0) is white
-		if !q.at(3, 3) || q.at(7, 0) {
-			t.Errorf("encodeQR(%q) finder/separator invalid", u)
+		if !q.At(3, 3) || q.At(7, 0) {
+			t.Errorf("EncodeQR(%q) finder/separator invalid", u)
 		}
 	}
-	if q := encodeQR(strings.Repeat("x", 100)); q != nil {
+	if q := ui.EncodeQR(strings.Repeat("x", 100)); q != nil {
 		t.Errorf("expected nil for payload exceeding V4-L capacity")
 	}
 }
