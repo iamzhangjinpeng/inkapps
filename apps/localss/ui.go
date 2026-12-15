@@ -81,8 +81,8 @@ func RenderScreen(
 	exitX, exitY := margin, margin
 	menuX, menuY := w-margin-badgeSz, margin
 
-	drawCloseBadge(c, exitX, exitY, badgeSz)
-	drawMenuBadge(c, menuX, menuY, badgeSz)
+	c.DrawCloseBadge(exitX, exitY, badgeSz)
+	c.DrawMenuBadge(menuX, menuY, badgeSz)
 
 	padHit := scale(18)
 	layout := &ScreenLayout{
@@ -445,31 +445,6 @@ func drawDirPickerOverlay(
 	return hits
 }
 
-func drawCloseBadge(c *ui.Canvas, x, y, size int) {
-	r := size / 2
-	cx, cy := x+r, y+r
-	c.FillCircle(cx, cy, r, grayBlack)
-	c.FillCircle(cx, cy, r-3, grayWhite)
-	arm := r * 42 / 100
-	for d := -arm; d <= arm; d++ {
-		c.FillRect(cx+d-1, cy+d-1, 3, 3, grayBlack)
-		c.FillRect(cx+d-1, cy-d-1, 3, 3, grayBlack)
-	}
-}
-
-func drawMenuBadge(c *ui.Canvas, x, y, size int) {
-	r := size / 2
-	cx, cy := x+r, y+r
-	c.FillCircle(cx, cy, r, grayWhite)
-	c.FillCircle(cx, cy, r-3, grayBlack)
-	lineW := r * 92 / 100
-	thick := maxInt(3, size/15)
-	step := r * 40 / 100
-	for _, dy := range []int{-step, 0, step} {
-		c.FillRect(cx-lineW/2, cy+dy-thick/2, lineW, thick, grayWhite)
-	}
-}
-
 // RenderCoverIcon draws a clean phone-gallery-style icon cover for the Kindle bookshelf.
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
@@ -613,11 +588,7 @@ func truncateRunes(s string, max int) string {
 }
 
 func mustFace(fb *ui.FontBook, role ui.FontRole, px int) font.Face {
-	face, err := fb.Face(role, px)
-	if err != nil {
-		panic(fmt.Sprintf("font face init failed (role=%d, px=%d): %v", role, px, err))
-	}
-	return face
+	return ui.MustFace(fb, role, px)
 }
 
 func maxInt(a, b int) int {

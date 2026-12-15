@@ -10,7 +10,6 @@ import (
 	_ "image/jpeg"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -242,7 +241,7 @@ func (s *DanXiangStore) EnsureToday(force bool, timeout time.Duration) (path str
 		return "", "", "今日单向历尚未发布（404 冷却中）", errNotFound
 	}
 
-	if !hasActiveNetwork() {
+	if !screensaver.HasActiveNetwork() {
 		if fbPath, fbDate := s.LatestCachedImage(); fbPath != "" {
 			return fbPath, fbDate, "当前未连 Wi-Fi，沿用旧图", errOffline
 		}
@@ -359,28 +358,6 @@ func fetchOWSpaceBytes(url string, skipVerify bool, timeout time.Duration) ([]by
 	return data, nil
 }
 
-func hasActiveNetwork() bool {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return true // cannot inspect; let http.Client try
-	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.IsGlobalUnicast() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func isCertError(err error) bool {
 	if err == nil {
 		return false
@@ -461,7 +438,9 @@ func (s *DanXiangStore) RenderWallpaperFile(path string, w, h int) (*image.Gray,
 	if s.Style() == StyleCard {
 		return renderCardWallpaper(cleaned, w, h, s.Dither()), nil
 	}
-	return screensaver.RenderImageToGray(cleaned, w, h, screensaver.FitFill, s.Dither()), nil
+	// Fullscreen uses FitContain on pure white so OWSPACE's 591x868 white-paper page
+	// blends seamlessly with side margins without cropping top/bottom text.
+	return screensaver.RenderImageToGray(cleaned, w, h, screensaver.FitContain, s.Dither()), nil
 }
 
 // toGrayAndCleanCorners converts src to 8-bit grayscale and removes OWSPACE's
