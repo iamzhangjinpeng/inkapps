@@ -7,17 +7,22 @@
 ```text
 inkapps/
 ├── pkg/
-│   ├── epd/             # /dev/fb0 + i.MX EPDC 局刷/全刷驱动（自动探测 Rex/Lab126/Wario ABI）
-│   ├── input/           # /dev/input/event* 原生触屏驱动（EVIOCGRAB 独占，退出自动释放）
-│   └── ui/              # 300ppi 灰度矢量画布、CJK 换行与 Kindle 系统自带字体加载
+│   ├── epd/               # /dev/fb0 + i.MX EPDC 局刷/全刷驱动（自动探测 Rex/Zelda/Wario ABI）
+│   ├── input/             # /dev/input/event* 原生触屏驱动与电源键监听
+│   ├── ui/                # 300ppi 灰度矢量画布、CJK 换行与 Kindle 系统自带字体加载
+│   └── screensaver/       # 公共锁屏接管引擎（blanket 接管/移交/恢复、纯 Go X11 护盾、全自动让步）
 ├── apps/
-│   └── bookofanswers/   # 独立原生版《答案之书》
+│   ├── bookofanswers/     # 独立原生版《答案之书》
+│   └── localss/           # 独立原生「本地屏保」（自定义目录 + 触屏选目录 + 16 级抖动）
 ├── scripts/
-│   └── BookOfAnswers.sh # Kindle 原生书架 Scriptlet 入口（自动暂存 /tmp 绕过 vfat noexec）
+│   ├── BookOfAnswers.sh   # 《答案之书》书架入口（含精装封面）
+│   └── LocalScreensaver.sh# 《本地屏保》书架入口（含相册封面）
 └── Makefile
 ```
 
-## 第一个应用：`bookofanswers`（原生版《答案之书》）
+## 应用列表
+
+### 1. `bookofanswers`（原生版《答案之书》）
 
 - **零依赖单文件**：内置 365 条中英双语《答案之书》词库 + 86 条华语摇滚/民谣歌词，复用 Kindle 系统自带中文字体。
 - **秒开秒回与防锁死保护**：不停止 Kindle 原生书架，独占触摸绘制；按电源键或 3 分钟无操作自动退出释放触屏，退出自动重绘原生书架。
@@ -28,15 +33,23 @@ inkapps/
   - 轻触右上角星标徽章：打开极简设置（切主题 / 切模式 / 全刷开关 / 退出）
   - 轻触卡片外空白处：直接退出回书架
 
+### 2. `localss`（本地目录屏保）
+
+- **独立单文件双模式**：书架点开为触屏预览与设置界面；开启后后台运行零轮询 LIPC 守护进程接管系统锁屏。
+- **自定义目录 + 触屏选目录**：默认 `/mnt/us/screensavers/`，可在设置里直接触屏选择 `/mnt/us/` 下任意含图目录（或修改 `config.json`）。
+- **画质与方向适配**：支持铺满裁剪 / 完整留白、16 级 Floyd-Steinberg 墨水屏灰度抖动、横屏阅读锁屏自动旋转 90°。
+- **安全与自动让步**：不改系统分区，退出或无图自动恢复原生屏保；在 KOReader / ZDroid 等全屏程序运行时自动让步不抢屏；多个 `inkapps` 屏保之间自动“开新停旧”无缝移交。
+
 ## 构建与部署
 
 ```sh
 # 1. 桌面生成 1072x1448 效果预览图（preview/*.png）
 make preview
 
-# 2. 交叉编译 Kindle ARM 静态单文件（dist/bookofanswers）
-make build-kindle
+# 2. 交叉编译全部 Kindle ARM 静态单文件（dist/）
+make build-all
 
-# 3. USB 连接 Kindle 后一键部署到书架
-make deploy-usb KINDLE=/Volumes/Kindle
+# 3. USB 连接 Kindle 后按需独立部署
+make deploy-usb KINDLE=/Volumes/Kindle      # 部署《答案之书》
+make deploy-localss KINDLE=/Volumes/Kindle  # 部署《本地屏保》
 ```
