@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -16,6 +17,9 @@ const (
 	evSyn = 0x00
 	evKey = 0x01
 	evAbs = 0x03
+
+	synReport  = 0x00
+	synDropped = 0x03
 
 	btnTouch = 0x14a
 	keyPower = 116
@@ -66,18 +70,23 @@ func testBit(buf []byte, bit int) bool {
 
 // TouchReader reads and grabs a Linux evdev touchscreen device.
 type TouchReader struct {
-	file    *os.File
-	events  chan Event
-	screenW int
-	screenH int
-	minX    int32
-	maxX    int32
-	minY    int32
-	maxY    int32
-	swapXY  bool
-	flipX   bool
-	flipY   bool
-	grabbed bool
+	file      *os.File
+	closeOnce sync.Once
+	events    chan Event
+	screenW   int
+	screenH   int
+	minX      int32
+	maxX      int32
+	minY      int32
+	maxY      int32
+	initX     int32
+	initY     int32
+	initHasX  bool
+	initHasY  bool
+	swapXY    bool
+	flipX     bool
+	flipY     bool
+	grabbed   bool
 }
 
 // OpenTouch discovers the touchscreen evdev node (or uses devPath if specified),
@@ -111,26 +120,26 @@ func OpenTouch(devPath string, screenW, screenH int) (*TouchReader, error) {
 
 	// Read raw coordinate bounds (prefer MT axes, fallback to single-touch ABS_X/ABS_Y).
 	var absXInfo, absYInfo inputAbsInfo
-	if ioctlPtr(f.Fd(), eviocGAbs(absMTPositionX), unsafe.Pointer(&absXInfo)) == nil && absXInfo.Maximum > absXInfo.Minimum {
-		tr.minX, tr.maxX = absXInfo.Minimum, absXInfo.Maximum
-	} else if ioctlPtr(f.Fd(), eviocGAbs(absX), unsafe.Pointer(&absXInfo)) == nil && absXInfo.Maximum > absXInfo.Minimum {
-		tr.minX, tr.maxX = absXInfo.Minimum, absXInfo.Maximum
+	if ioctlFilePtr(f, eviocGAbs(absMTPositionX), unsafe.Pointer(&absXInfo)) == nil && absXInfo.Maximum > absXInfo.Minimum {
+		tr.minX, tr.maxX, tr.initX, tr.initHasX = absXInfo.Minimum, absXInfo.Maximum, absXInfo.Value, true
+	} else if ioctlFilePtr(f, eviocGAbs(absX), unsafe.Pointer(&absXInfo)) == nil && absXInfo.Maximum > absXInfo.Minimum {
+		tr.minX, tr.maxX, tr.initX, tr.initHasX = absXInfo.Minimum, absXInfo.Maximum, absXInfo.Value, true
 	}
-	if ioctlPtr(f.Fd(), eviocGAbs(absMTPositionY), unsafe.Pointer(&absYInfo)) == nil && absYInfo.Maximum > absYInfo.Minimum {
-		tr.minY, tr.maxY = absYInfo.Minimum, absYInfo.Maximum
-	} else if ioctlPtr(f.Fd(), eviocGAbs(absY), unsafe.Pointer(&absYInfo)) == nil && absYInfo.Maximum > absYInfo.Minimum {
-		tr.minY, tr.maxY = absYInfo.Minimum, absYInfo.Maximum
+	if ioctlFilePtr(f, eviocGAbs(absMTPositionY), unsafe.Pointer(&absYInfo)) == nil && absYInfo.Maximum > absYInfo.Minimum {
+		tr.minY, tr.maxY, tr.initY, tr.initHasY = absYInfo.Minimum, absYInfo.Maximum, absYInfo.Value, true
+	} else if ioctlFilePtr(f, eviocGAbs(absY), unsafe.Pointer(&absYInfo)) == nil && absYInfo.Maximum > absYInfo.Minimum {
+		tr.minY, tr.maxY, tr.initY, tr.initHasY = absYInfo.Minimum, absYInfo.Maximum, absYInfo.Value, true
 	}
 
 	// Grab exclusively so underlying Kindle X11 / KPPMainApp ignores our taps.
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), eviocGrab, 1); errno == 0 {
+	if ioctlFileInt(f, eviocGrab, 1) == nil {
 		tr.grabbed = true
 	}
 
 	fmt.Fprintf(os.Stderr, "input: touch dev=%s X=[%d,%d] Y=[%d,%d] swapXY=%v flipX=%v flipY=%v grabbed=%v\n",
 		devPath, tr.minX, tr.maxX, tr.minY, tr.maxY, tr.swapXY, tr.flipX, tr.flipY, tr.grabbed)
 
-	go tr.loop()
+	go tr.loop(f)
 	return tr, nil
 }
 
@@ -150,9 +159,9 @@ func WatchPowerKey() (<-chan struct{}, func()) {
 		}
 		var evBits [8]byte
 		var keyBits [96]byte
-		okEv := ioctlPtr(f.Fd(), eviocGBit(0, uint32(len(evBits))), unsafe.Pointer(&evBits[0])) == nil
+		okEv := ioctlFilePtr(f, eviocGBit(0, uint32(len(evBits))), unsafe.Pointer(&evBits[0])) == nil
 		okKey := okEv && testBit(evBits[:], evKey) &&
-			ioctlPtr(f.Fd(), eviocGBit(evKey, uint32(len(keyBits))), unsafe.Pointer(&keyBits[0])) == nil
+			ioctlFilePtr(f, eviocGBit(evKey, uint32(len(keyBits))), unsafe.Pointer(&keyBits[0])) == nil
 		if !okKey || !testBit(keyBits[:], keyPower) {
 			f.Close()
 			continue
@@ -213,15 +222,17 @@ func (tr *TouchReader) Events() <-chan Event {
 }
 
 func (tr *TouchReader) Close() error {
-	if tr.file == nil {
-		return nil
-	}
-	if tr.grabbed {
-		_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, tr.file.Fd(), eviocGrab, 0)
-		tr.grabbed = false
-	}
-	err := tr.file.Close()
-	tr.file = nil
+	var err error
+	tr.closeOnce.Do(func() {
+		if tr.file == nil {
+			return
+		}
+		if tr.grabbed {
+			_ = ioctlFileInt(tr.file, eviocGrab, 0)
+			tr.grabbed = false
+		}
+		err = tr.file.Close()
+	})
 	return err
 }
 
@@ -262,7 +273,7 @@ func (tr *TouchReader) mapPoint(rawX, rawY int32) (int, int) {
 	return x, y
 }
 
-func (tr *TouchReader) loop() {
+func (tr *TouchReader) loop(f *os.File) {
 	defer close(tr.events)
 
 	var (
@@ -270,12 +281,13 @@ func (tr *TouchReader) loop() {
 		curSlot   int32
 		touching  bool
 		hasStart  bool
-		curX      int32
-		curY      int32
+		curX      = tr.initX
+		curY      = tr.initY
 		startX    int
 		startY    int
-		hasX      bool
-		hasY      bool
+		hasX      = tr.initHasX
+		hasY      = tr.initHasY
+		sawMT     bool
 		pendingUp bool
 	)
 
@@ -285,7 +297,7 @@ func (tr *TouchReader) loop() {
 	}
 
 	for {
-		if err := binary.Read(tr.file, binary.LittleEndian, &ev); err != nil {
+		if err := binary.Read(f, binary.LittleEndian, &ev); err != nil {
 			return
 		}
 		switch ev.Type {
@@ -294,22 +306,29 @@ func (tr *TouchReader) loop() {
 			case absMTSlot:
 				curSlot = ev.Value
 			case absMTPositionX:
+				sawMT = true
 				if curSlot == 0 {
 					curX = ev.Value
 					hasX = true
 				}
 			case absMTPositionY:
+				sawMT = true
 				if curSlot == 0 {
 					curY = ev.Value
 					hasY = true
 				}
 			case absX:
-				curX = ev.Value
-				hasX = true
+				if !sawMT {
+					curX = ev.Value
+					hasX = true
+				}
 			case absY:
-				curY = ev.Value
-				hasY = true
+				if !sawMT {
+					curY = ev.Value
+					hasY = true
+				}
 			case absMTTrackingID:
+				sawMT = true
 				if curSlot != 0 {
 					continue
 				}
@@ -332,6 +351,15 @@ func (tr *TouchReader) loop() {
 				}
 			}
 		case evSyn:
+			if ev.Code == synDropped {
+				touching = false
+				hasStart = false
+				pendingUp = false
+				continue
+			}
+			if ev.Code != synReport {
+				continue
+			}
 			if touching && !hasStart && hasX && hasY {
 				startX, startY = tr.mapPoint(curX, curY)
 				hasStart = true
@@ -351,7 +379,7 @@ func (tr *TouchReader) loop() {
 					}
 
 					kind := EventTap
-					if absDX >= swipeThreshold && absDX > absDY {
+					if absDX >= swipeThreshold && absDX >= absDY {
 						if dx < 0 {
 							kind = EventSwipeLeft
 						} else {
@@ -382,6 +410,41 @@ func (tr *TouchReader) loop() {
 			}
 		}
 	}
+}
+
+func ioctlFilePtr(f *os.File, req uintptr, arg unsafe.Pointer) error {
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return ioctlPtr(f.Fd(), req, arg)
+	}
+	var ierr error
+	if cerr := raw.Control(func(fd uintptr) {
+		ierr = ioctlPtr(fd, req, arg)
+	}); cerr != nil {
+		return cerr
+	}
+	return ierr
+}
+
+func ioctlFileInt(f *os.File, req uintptr, val uintptr) error {
+	raw, err := f.SyscallConn()
+	if err != nil {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), req, val)
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
+	var ierr error
+	if cerr := raw.Control(func(fd uintptr) {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, val)
+		if errno != 0 {
+			ierr = errno
+		}
+	}); cerr != nil {
+		return cerr
+	}
+	return ierr
 }
 
 func ioctlPtr(fd uintptr, req uintptr, arg unsafe.Pointer) error {

@@ -97,6 +97,11 @@ func Enable(appID, appName, binPath string, extraArgs ...string) error {
 
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(HandoffMarker)
+		if st.Active {
+			if rErr := restoreBlanketFromState(); rErr == nil {
+				_ = os.Remove(BlanketStateFile)
+			}
+		}
 		return fmt.Errorf("启动屏保守护进程失败: %w", err)
 	}
 	_ = cmd.Process.Release()
@@ -109,6 +114,12 @@ func Enable(appID, appName, binPath string, extraArgs ...string) error {
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
+	}
+	_ = os.Remove(HandoffMarker)
+	if _, alive := readAlivePID(); !alive {
+		if rErr := restoreBlanketFromState(); rErr == nil {
+			_ = os.Remove(BlanketStateFile)
+		}
 	}
 	return fmt.Errorf("屏保守护进程启动超时，请查看 %s", logPath)
 }
@@ -172,6 +183,7 @@ func RunDaemon(appID, appName string, render RenderFunc) error {
 		return err
 	}
 	if err := writeOwnerFile(OwnerInfo{App: appID, Name: appName, PID: pid}); err != nil {
+		_ = os.Remove(PIDFile)
 		_ = restoreBlanketFromState()
 		return err
 	}
@@ -302,6 +314,7 @@ func drawOnce(render RenderFunc) error {
 func startLipcWaiters(out chan<- string) func() {
 	stopCh := make(chan struct{})
 	var mu sync.Mutex
+	stopped := false
 	procs := map[string]*exec.Cmd{}
 
 	spawnLoop := func(events string) {
@@ -334,21 +347,39 @@ func startLipcWaiters(out chan<- string) func() {
 			}
 
 			mu.Lock()
+			if stopped {
+				mu.Unlock()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				_ = cmd.Wait()
+				return
+			}
 			procs[events] = cmd
 			mu.Unlock()
 
 			sc := bufio.NewScanner(stdout)
+			exiting := false
 			for sc.Scan() {
 				line := strings.TrimSpace(sc.Text())
 				if line != "" {
 					select {
 					case out <- line:
 					case <-stopCh:
-						return
+						exiting = true
+					}
+					if exiting {
+						break
 					}
 				}
 			}
+			if exiting && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
 			_ = cmd.Wait()
+			if exiting {
+				return
+			}
 
 			select {
 			case <-stopCh:
@@ -363,14 +394,19 @@ func startLipcWaiters(out chan<- string) func() {
 	go spawnLoop("outOfScreenSaver,goingToPasswdDlg")
 
 	return func() {
-		close(stopCh)
 		mu.Lock()
-		defer mu.Unlock()
+		if stopped {
+			mu.Unlock()
+			return
+		}
+		stopped = true
+		close(stopCh)
 		for _, c := range procs {
 			if c != nil && c.Process != nil {
 				_ = c.Process.Kill()
 			}
 		}
+		mu.Unlock()
 	}
 }
 
@@ -459,7 +495,7 @@ func isTouchGrabbedByOther() (bool, string) {
 		if errno == 0 {
 			_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), eviocGrab, 0)
 			f.Close()
-			return false, ""
+			continue
 		}
 		f.Close()
 		if errno == syscall.EBUSY {
@@ -507,6 +543,7 @@ func captureAndUnloadBlanket() error {
 	}
 	for _, m := range toUnload {
 		if err := exec.Command("lipc-set-prop", blanketService, "unload", m).Run(); err != nil {
+			_ = restoreBlanketFromState()
 			return fmt.Errorf("unload blanket %s: %w", m, err)
 		}
 	}
@@ -570,10 +607,9 @@ func readAlivePID() (int, bool) {
 		return 0, false
 	}
 	// Verify PID belongs to an inkapps screensaver daemon to guard against PID reuse.
-	if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
-		if !strings.Contains(string(b), "-daemon") {
-			return 0, false
-		}
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil || !strings.Contains(string(b), "-daemon") {
+		return 0, false
 	}
 	return pid, true
 }

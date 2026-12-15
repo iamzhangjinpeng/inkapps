@@ -18,6 +18,10 @@ mkdir -p "$DATA_DIR" 2>/dev/null || true
 # Single-instance guard for interactive UI
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     _old=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -z "$_old" ]; then
+        sleep 1
+        _old=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    fi
     if [ -n "$_old" ] && kill -0 "$_old" 2>/dev/null; then
         exit 0
     fi
@@ -46,7 +50,11 @@ fi
 
 # /mnt/us is mounted noexec on Kindle; stage the static binary into /tmp tmpfs
 if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
-    cp -f "$BIN_SRC" "$BIN_RUN.tmp" && chmod 755 "$BIN_RUN.tmp" && mv -f "$BIN_RUN.tmp" "$BIN_RUN"
+    if ! (cp -f "$BIN_SRC" "$BIN_RUN.tmp" && chmod 755 "$BIN_RUN.tmp" && mv -f "$BIN_RUN.tmp" "$BIN_RUN"); then
+        rm -f "$BIN_RUN.tmp"
+        echo "failed to stage binary to $BIN_RUN" > "$LOG_FILE" 2>&1
+        exit 1
+    fi
 fi
 
 "$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1

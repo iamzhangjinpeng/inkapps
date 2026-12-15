@@ -44,7 +44,7 @@ func RenderScreen(
 	notice string,
 ) *ScreenLayout {
 	scale := func(dp int) int {
-		v := int(math.Round(float64(dp) * float64(w) / 480.0))
+		v := int(math.Round(float64(dp) * float64(min(w, h)) / 480.0))
 		if v < 1 && dp > 0 {
 			return 1
 		}

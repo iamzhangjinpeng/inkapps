@@ -16,13 +16,13 @@ inkapps/
 │   ├── localss/           # 独立原生「本地屏保」（自定义目录 + 触屏选目录 + 16 级抖动）
 │   ├── danxiangli/        # 独立原生「单向历」锁屏（OWSPACE 每日日历 + 去四角线 + 全屏/圆角/直角）
 │   ├── onepage/           # 独立原生「ONE壁纸」锁屏（ONE · 一个每日图文 + 三样式 + 圆角/直角）
-│   └── artistwallpaper/   # 独立原生「乐队壁纸」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
+│   └── artistwallpaper/   # 独立原生「摇滚封面」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
 ├── scripts/
 │   ├── BookOfAnswers.sh   # 《答案之书》书架入口（含精装封面）
 │   ├── LocalScreensaver.sh# 《本地屏保》书架入口（含相册封面）
 │   ├── DanXiangLi.sh      # 《单向历》书架入口（含 OWSPACE 封面）
 │   ├── ONEWallpaper.sh    # 《ONE壁纸》书架入口（含 ONE · 一个封面）
-│   └── ArtistWallpaper.sh # 《乐队壁纸》书架入口（含黑胶唱片封面）
+│   └── ArtistWallpaper.sh # 《摇滚封面》书架入口（含墨水屏音乐图标封面）
 └── Makefile
 ```
 
@@ -58,7 +58,7 @@ inkapps/
 - **三样式 + 双配色**：支持 **全屏** / **白底卡** / **满版卡**、**圆角 / 直角** 边角以及 **高对比白** / **经典灰** 配色，切换样式离线秒重绘。
 - **无缝切换**：与「本地屏保」「单向历」共享 `pkg/screensaver`，开启时自动停掉旧屏保并无缝接管系统锁屏。
 
-### 5. `artistwallpaper`（乐队壁纸锁屏）
+### 5. `artistwallpaper`（摇滚封面锁屏）
 
 - **稳定多源策略**：Apple iTunes 官方三阶段热度选歌（Top 10 热门曲 + 高清专辑封面）+ 按语种分流三级歌词链（华语优先 **酷狗 → 网易云 → LRCLIB** 拿原生简体，外语优先 **LRCLIB → 酷狗 → 网易云**）+ 副歌段落打分筛选。
 - **墨水屏画质优化**：内置深色专辑封面自适应亮度 LUT + 16 级抖动，支持 **全屏 / 白底卡 / 满版卡**、**圆角 / 直角** 与 **高对比 / 经典灰**。
@@ -78,5 +78,5 @@ make deploy-usb KINDLE=/Volumes/Kindle             # 部署《答案之书》
 make deploy-localss KINDLE=/Volumes/Kindle         # 部署《本地屏保》
 make deploy-danxiangli KINDLE=/Volumes/Kindle      # 部署《单向历》
 make deploy-onepage KINDLE=/Volumes/Kindle         # 部署《ONE壁纸》
-make deploy-artistwallpaper KINDLE=/Volumes/Kindle # 部署《乐队壁纸》
+make deploy-artistwallpaper KINDLE=/Volumes/Kindle # 部署《摇滚封面》
 ```

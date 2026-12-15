@@ -59,7 +59,7 @@ var (
 	errOffline  = errors.New("未连接 Wi-Fi")
 )
 
-const defaultArtistsTemplate = `# 乐队壁纸 — 歌手/乐队清单（每行一个，# 开头为注释）
+const defaultArtistsTemplate = `# 摇滚封面 — 歌手/乐队清单（每行一个，# 开头为注释）
 # 可在 Kindle 菜单点「手机扫码管理歌手」或直接编辑本文件增删。
 # 以下 58 组歌手/乐队均已实测通过 iTunes 热门曲库校验。
 赵雷
@@ -222,9 +222,11 @@ func (s *ArtistStore) saveConfigLocked() {
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
 	if os.WriteFile(tmp, b, 0644) == nil {
-		_ = os.Rename(tmp, p)
+		if os.Rename(tmp, p) != nil {
+			_ = os.Remove(tmp)
+		}
 	}
 }
 
@@ -335,7 +337,7 @@ func (s *ArtistStore) saveArtistsLocked(artists []string) error {
 	}
 	_ = os.MkdirAll(s.dataDir, 0755)
 	var b strings.Builder
-	b.WriteString("# 乐队壁纸 — 歌手/乐队清单（每行一个，# 开头为注释）\n")
+	b.WriteString("# 摇滚封面 — 歌手/乐队清单（每行一个，# 开头为注释）\n")
 	seen := map[string]bool{}
 	for _, a := range artists {
 		a = sanitizeArtistInput(a)
@@ -350,11 +352,15 @@ func (s *ArtistStore) saveArtistsLocked(artists []string) error {
 		b.WriteString(a)
 		b.WriteByte('\n')
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
 	if err := os.WriteFile(tmp, []byte(b.String()), 0644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func sanitizeArtistInput(s string) string {
@@ -458,7 +464,7 @@ func loadMetaJSON(path, fallbackDate string) *WallpaperMeta {
 			return &m
 		}
 	}
-	return &WallpaperMeta{Date: fallbackDate, ArtistName: "乐队壁纸", TrackName: "今日曲目"}
+	return &WallpaperMeta{Date: fallbackDate, ArtistName: "摇滚封面", TrackName: "今日曲目"}
 }
 
 // EnsureWallpaper returns today's cached wallpaper unless force==true, in which case it
@@ -473,7 +479,7 @@ func (s *ArtistStore) EnsureWallpaper(force bool, specificArtist string, timeout
 	todayMeta := filepath.Join(s.cacheDir, today+".json")
 
 	if !force && specificArtist == "" && isValidImageFile(todayImg) {
-		return todayImg, loadMetaJSON(todayMeta, today), "今日乐队壁纸已缓存", nil
+		return todayImg, loadMetaJSON(todayMeta, today), "今日摇滚封面已缓存", nil
 	}
 
 	if !screensaver.HasActiveNetwork() {
@@ -527,19 +533,22 @@ func (s *ArtistStore) EnsureWallpaper(force bool, specificArtist string, timeout
 		if mkErr := os.MkdirAll(s.cacheDir, 0755); mkErr != nil {
 			return "", nil, "创建缓存目录失败", mkErr
 		}
-		tmpImg := todayImg + ".tmp"
+		// Write metadata before image so concurrent daemon draws never pair a new cover with stale lyrics.
+		if mb, mErr := json.MarshalIndent(meta, "", "  "); mErr == nil {
+			tmpMeta := fmt.Sprintf("%s.%d.tmp", todayMeta, os.Getpid())
+			if os.WriteFile(tmpMeta, mb, 0644) == nil {
+				if os.Rename(tmpMeta, todayMeta) != nil {
+					_ = os.Remove(tmpMeta)
+				}
+			}
+		}
+		tmpImg := fmt.Sprintf("%s.%d.tmp", todayImg, os.Getpid())
 		if wErr := os.WriteFile(tmpImg, imgBytes, 0644); wErr != nil {
 			return "", nil, "写入封面失败", wErr
 		}
 		if rErr := os.Rename(tmpImg, todayImg); rErr != nil {
 			_ = os.Remove(tmpImg)
 			return "", nil, "保存封面失败", rErr
-		}
-		if mb, mErr := json.MarshalIndent(meta, "", "  "); mErr == nil {
-			tmpMeta := todayMeta + ".tmp"
-			if os.WriteFile(tmpMeta, mb, 0644) == nil {
-				_ = os.Rename(tmpMeta, todayMeta)
-			}
 		}
 
 		s.mu.Lock()
@@ -1242,15 +1251,31 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 }
 
 func downloadArtwork(artworkURL100 string, timeout time.Duration) ([]byte, error) {
-	candidates := []string{
+	deadline := time.Now().Add(timeout)
+	rawCandidates := []string{
 		reArtSize.ReplaceAllString(artworkURL100, "/1200x1200bb.$1"),
 		reArtSize.ReplaceAllString(artworkURL100, "/600x600bb.$1"),
 		artworkURL100,
 	}
+	var candidates []string
+	seen := map[string]bool{}
+	for _, u := range rawCandidates {
+		if u != "" && !seen[u] {
+			seen[u] = true
+			candidates = append(candidates, u)
+		}
+	}
 	allowed := []string{".mzstatic.com", "mzstatic.com", ".apple.com"}
 	var lastErr error
 	for _, u := range candidates {
-		b, err := httpGetPinned(u, allowed, maxImageBytes, timeout)
+		rem := time.Until(deadline)
+		if rem <= 200*time.Millisecond {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("封面下载超时")
+			}
+			break
+		}
+		b, err := httpGetPinned(u, allowed, maxImageBytes, rem)
 		if err != nil {
 			lastErr = err
 			continue
@@ -1684,7 +1709,14 @@ func hostMatches(host string, allowed []string) bool {
 
 func httpGetPinned(rawURL string, allowedHosts []string, maxBytes int64, timeout time.Duration) ([]byte, error) {
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		return nil, fmt.Errorf("request deadline exceeded")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, fmt.Errorf("invalid url")
+	}
+	if len(allowedHosts) > 0 && !hostMatches(parsed.Hostname(), allowedHosts) {
+		return nil, fmt.Errorf("disallowed host: %s", parsed.Hostname())
 	}
 	doReq := func(skipVerify bool) ([]byte, error) {
 		tr := &http.Transport{

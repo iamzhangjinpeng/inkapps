@@ -70,7 +70,7 @@ func (s *ImageStore) LoadConfig() {
 	if err != nil {
 		return
 	}
-	var c Config
+	c := s.cfg
 	if err := json.Unmarshal(b, &c); err != nil {
 		return
 	}
@@ -96,9 +96,11 @@ func (s *ImageStore) SaveConfig() {
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
 	if os.WriteFile(tmp, b, 0644) == nil {
-		_ = os.Rename(tmp, p)
+		if os.Rename(tmp, p) != nil {
+			_ = os.Remove(tmp)
+		}
 	}
 }
 

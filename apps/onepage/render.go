@@ -220,7 +220,7 @@ func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h 
 			clipRad = maxInt(0, cardRadius-padLip)
 			margin = 0
 		}
-		for row := 0; row < ch; row++ {
+		for row := margin; row < ch-margin; row++ {
 			inset := rowInset(row, ch, clipRad)
 			left := inset + margin
 			right := cw - inset - margin

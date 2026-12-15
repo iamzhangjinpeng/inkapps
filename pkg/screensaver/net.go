@@ -1,9 +1,12 @@
 package screensaver
 
-import "net"
+import (
+	"net"
+	"strings"
+)
 
-// HasActiveNetwork performs a fast (<1ms) check for any UP non-loopback network interface
-// with a global unicast address, allowing offline Kindles to skip HTTP timeouts immediately.
+// HasActiveNetwork performs a fast (<1ms) check for any UP non-loopback, non-USB network interface
+// with a global unicast address, allowing offline Kindles (even with usb0 up) to skip HTTP timeouts immediately.
 func HasActiveNetwork() bool {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -11,6 +14,9 @@ func HasActiveNetwork() bool {
 	}
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(iface.Name), "usb") {
 			continue
 		}
 		addrs, err := iface.Addrs()

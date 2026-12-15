@@ -20,7 +20,7 @@ import (
 
 const (
 	appID   = "artistwallpaper"
-	appName = "乐队壁纸"
+	appName = "摇滚封面"
 )
 
 func main() {
@@ -174,10 +174,20 @@ func main() {
 	}
 
 	if curMeta == nil || curMeta.Date != TodayDateStr() {
-		notice = "正在检查今日乐队壁纸..."
+		notice = "正在检查今日摇滚封面..."
 		startAsyncFetch(false, "")
 	}
 	layout := redraw(true)
+
+	// Drain any stale taps buffered during the bookshelf launch animation.
+drainInit:
+	for {
+		select {
+		case <-touch.Events():
+		default:
+			break drainInit
+		}
+	}
 
 	var idleTimer *time.Timer
 	var idleCh <-chan time.Time
@@ -223,18 +233,18 @@ func main() {
 		case res := <-fetchCh:
 			fetching = false
 			changed := false
+			notice = res.msg
 			if res.path != "" {
 				curPath, curMeta = res.path, res.meta
 				loadPreview(curPath, curMeta)
 				changed = true
 			}
-			notice = res.msg
 			if pendingEnable && curPath != "" {
 				pendingEnable = false
 				if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 					notice = err.Error()
 				} else {
-					notice = "已开启乐队壁纸，按电源键锁屏即可生效"
+					notice = "已开启摇滚封面，按电源键锁屏即可生效"
 				}
 			} else if pendingEnable {
 				pendingEnable = false
@@ -265,11 +275,11 @@ func main() {
 								break
 							}
 							if screensaver.QueryStatus().IsOwnedBy(appID) {
-								notice = "乐队壁纸已在运行中，按电源键锁屏即可生效"
+								notice = "摇滚封面已在运行中，按电源键锁屏即可生效"
 							} else if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 								notice = err.Error()
 							} else {
-								notice = "已开启乐队壁纸，按电源键锁屏即可生效"
+								notice = "已开启摇滚封面，按电源键锁屏即可生效"
 							}
 						case "ss:disable":
 							if err := screensaver.Disable(""); err != nil {
@@ -338,6 +348,10 @@ func main() {
 					}
 				}
 				if !handled {
+					// Ignore accidental taps inside the modal panel (e.g. tapping the QR code or URL).
+					if pt.In(layout.PanelRect) {
+						continue
+					}
 					if overlay == OverlayWebManager {
 						if webMgr != nil {
 							webMgr.Close()
@@ -348,7 +362,7 @@ func main() {
 						overlay = OverlayNone
 					}
 					notice = ""
-					layout = redraw(false)
+					layout = redraw(overlay == OverlayNone)
 				}
 				continue
 			}

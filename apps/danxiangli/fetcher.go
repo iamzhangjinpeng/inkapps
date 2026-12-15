@@ -129,9 +129,11 @@ func (s *DanXiangStore) saveConfigLocked() {
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
 	if os.WriteFile(tmp, b, 0644) == nil {
-		_ = os.Rename(tmp, p)
+		if os.Rename(tmp, p) != nil {
+			_ = os.Remove(tmp)
+		}
 	}
 }
 
@@ -303,11 +305,15 @@ func (s *DanXiangStore) downloadToday(now time.Time, dateStr, dstPath string, ti
 		return err
 	}
 
-	tmp := dstPath + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", dstPath, os.Getpid())
 	if err := os.WriteFile(tmp, data, 0644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dstPath)
+	if err := os.Rename(tmp, dstPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func fetchOWSpaceBytes(url string, skipVerify bool, timeout time.Duration) ([]byte, error) {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -121,7 +122,7 @@ func (e *QuoteEngine) loadState() {
 	if err != nil {
 		return
 	}
-	var st PersistedState
+	st := e.state
 	if err := json.Unmarshal(b, &st); err != nil {
 		return
 	}
@@ -144,9 +145,11 @@ func (e *QuoteEngine) SaveState() {
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
 	if os.WriteFile(tmp, b, 0644) == nil {
-		_ = os.Rename(tmp, p)
+		if os.Rename(tmp, p) != nil {
+			_ = os.Remove(tmp)
+		}
 	}
 }
 
@@ -180,11 +183,12 @@ func parseCustomFile(path, kind, defaultSource string) []Quote {
 	sc := bufio.NewScanner(f)
 	first := true
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		raw := sc.Text()
 		if first {
-			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+			raw = strings.TrimPrefix(raw, "\xef\xbb\xbf")
 			first = false
 		}
+		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}

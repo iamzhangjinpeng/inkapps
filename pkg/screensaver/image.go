@@ -17,7 +17,7 @@ const (
 	FitContain = "contain" // scale to fit completely inside the display with white margins
 
 	maxImageSide   = 8192
-	maxImagePixels = 25_000_000 // ~25MP cap to prevent OOM on 512MB Kindle RAM
+	maxImagePixels = 12_000_000 // ~12MP cap to prevent OOM on 512MB Kindle RAM
 )
 
 // DecodeImageFile validates image dimensions via DecodeConfig before decoding PNG/JPEG.
@@ -89,10 +89,10 @@ func RenderImageToGray(src image.Image, dstW, dstH int, fitMode string, dither b
 		var rw, rh int
 		if srcAspect > dstAspect {
 			rw = dstW
-			rh = int(math.Round(float64(dstW) / srcAspect))
+			rh = max(1, int(math.Round(float64(dstW)/srcAspect)))
 		} else {
 			rh = dstH
-			rw = int(math.Round(float64(dstH) * srcAspect))
+			rw = max(1, int(math.Round(float64(dstH)*srcAspect)))
 		}
 		ox := (dstW - rw) / 2
 		oy := (dstH - rh) / 2
@@ -101,14 +101,14 @@ func RenderImageToGray(src image.Image, dstW, dstH int, fitMode string, dither b
 		// FitFill: center-crop source to match target aspect ratio, then scale to full screen.
 		dstRect = image.Rect(0, 0, dstW, dstH)
 		if srcAspect > dstAspect {
-			cropW := int(math.Round(float64(sh) * dstAspect))
+			cropW := max(1, int(math.Round(float64(sh)*dstAspect)))
 			if cropW > sw {
 				cropW = sw
 			}
 			cx := sb.Min.X + (sw-cropW)/2
 			srcRect = image.Rect(cx, sb.Min.Y, cx+cropW, sb.Max.Y)
 		} else {
-			cropH := int(math.Round(float64(sw) / dstAspect))
+			cropH := max(1, int(math.Round(float64(sw)/dstAspect)))
 			if cropH > sh {
 				cropH = sh
 			}

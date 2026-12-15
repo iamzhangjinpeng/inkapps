@@ -159,7 +159,7 @@ var webPageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>乐队壁纸 · 歌手管理</title>
+<title>摇滚封面 · 歌手管理</title>
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:520px;margin:24px auto;padding:0 16px;color:#111;background:#f5f5f5}
 .card{background:#fff;border-radius:14px;padding:18px;box-shadow:0 2px 10px rgba(0,0,0,.06);margin-bottom:14px}
@@ -177,7 +177,7 @@ li:last-child{border-bottom:none}
 </head>
 <body>
 <div class="card">
-  <h1>乐队壁纸 · 歌手管理（{{len .Artists}}）</h1>
+  <h1>摇滚封面 · 歌手管理（{{len .Artists}}）</h1>
   {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
   <form class="add" method="post" action="/add">
     <input type="text" name="name" placeholder="输入乐队或歌手名（自动校验 iTunes）" required>

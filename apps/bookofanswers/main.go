@@ -89,6 +89,16 @@ func main() {
 
 	layout := redraw(true)
 
+	// Drain any stale taps buffered during the bookshelf launch animation.
+drainInit:
+	for {
+		select {
+		case <-touch.Events():
+		default:
+			break drainInit
+		}
+	}
+
 	var idleTimer *time.Timer
 	var idleCh <-chan time.Time
 	resetIdle := func() {
@@ -166,9 +176,9 @@ func main() {
 					}
 				}
 				if !handled {
-					// Tapping outside settings panel closes menu back to card.
+					// Tapping outside settings panel closes menu back to card with full refresh to clear ghosting.
 					showMenu = false
-					layout = redraw(false)
+					layout = redraw(true)
 				}
 				continue
 			}

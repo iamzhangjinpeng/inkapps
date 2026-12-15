@@ -77,9 +77,28 @@ func LoadSystemFonts() (*FontBook, error) {
 	sort.SliceStable(serifCands, func(i, j int) bool { return serifCands[i].score > serifCands[j].score })
 	sort.SliceStable(sansCands, func(i, j int) bool { return sansCands[i].score > sansCands[j].score })
 
+	failed := map[string]bool{}
+	loadCached := func(path string) (*opentype.Font, error) {
+		if fb.serif != nil && fb.serifPath == path {
+			return fb.serif, nil
+		}
+		if fb.sans != nil && fb.sansPath == path {
+			return fb.sans, nil
+		}
+		if failed[path] {
+			return nil, fmt.Errorf("cached failure")
+		}
+		f, err := parseCJKFont(path)
+		if err != nil {
+			failed[path] = true
+			return nil, err
+		}
+		return f, nil
+	}
+
 	if fb.serif == nil {
 		for _, c := range serifCands {
-			if f, err := parseCJKFont(c.path); err == nil {
+			if f, err := loadCached(c.path); err == nil {
 				fb.serif = f
 				fb.serifPath = c.path
 				break
@@ -88,7 +107,7 @@ func LoadSystemFonts() (*FontBook, error) {
 	}
 	if fb.sans == nil {
 		for _, c := range sansCands {
-			if f, err := parseCJKFont(c.path); err == nil {
+			if f, err := loadCached(c.path); err == nil {
 				fb.sans = f
 				fb.sansPath = c.path
 				break
@@ -99,7 +118,7 @@ func LoadSystemFonts() (*FontBook, error) {
 	// Fallback: scan all candidates for any CJK-capable font.
 	if fb.serif == nil || fb.sans == nil {
 		for _, p := range candidates {
-			f, err := parseCJKFont(p)
+			f, err := loadCached(p)
 			if err != nil {
 				continue
 			}

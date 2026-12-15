@@ -149,9 +149,11 @@ func (s *OneStore) saveConfigLocked() {
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
 	if os.WriteFile(tmp, b, 0644) == nil {
-		_ = os.Rename(tmp, p)
+		if os.Rename(tmp, p) != nil {
+			_ = os.Remove(tmp)
+		}
 	}
 }
 
@@ -288,19 +290,22 @@ func (s *OneStore) EnsureToday(force bool, timeout time.Duration) (imgPath strin
 		if mkErr := os.MkdirAll(s.cacheDir, 0755); mkErr != nil {
 			return "", nil, "创建缓存目录失败", mkErr
 		}
-		tmpImg := todayImg + ".tmp"
+		// Write metadata before image so concurrent daemon draws never pair a new photo with stale text.
+		if mb, mErr := json.MarshalIndent(fetchedMeta, "", "  "); mErr == nil {
+			tmpMeta := fmt.Sprintf("%s.%d.tmp", todayMeta, os.Getpid())
+			if os.WriteFile(tmpMeta, mb, 0644) == nil {
+				if os.Rename(tmpMeta, todayMeta) != nil {
+					_ = os.Remove(tmpMeta)
+				}
+			}
+		}
+		tmpImg := fmt.Sprintf("%s.%d.tmp", todayImg, os.Getpid())
 		if wErr := os.WriteFile(tmpImg, imgBytes, 0644); wErr != nil {
 			return "", nil, "写入图片失败", wErr
 		}
 		if rErr := os.Rename(tmpImg, todayImg); rErr != nil {
 			_ = os.Remove(tmpImg)
 			return "", nil, "保存图片失败", rErr
-		}
-		if mb, mErr := json.MarshalIndent(fetchedMeta, "", "  "); mErr == nil {
-			tmpMeta := todayMeta + ".tmp"
-			if os.WriteFile(tmpMeta, mb, 0644) == nil {
-				_ = os.Rename(tmpMeta, todayMeta)
-			}
 		}
 
 		s.mu.Lock()
@@ -539,7 +544,7 @@ func normalizeImageURL(raw string, width int) (string, error) {
 
 func httpGetLimited(rawURL, pinnedHost string, maxBytes int64, timeout time.Duration) ([]byte, error) {
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		return nil, fmt.Errorf("request deadline exceeded")
 	}
 	doReq := func(skipVerify bool) ([]byte, error) {
 		tr := &http.Transport{

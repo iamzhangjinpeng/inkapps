@@ -110,7 +110,7 @@ deploy-artistwallpaper: build-artistwallpaper
 	COPYFILE_DISABLE=1 cp -f "scripts/ArtistWallpaper.sh" "$(KINDLE)/documents/ArtistWallpaper.sh"
 	@rm -rf "$(KINDLE)/documents/ArtistWallpaper.sh.sdr" "$(KINDLE)/documents/._ArtistWallpaper.sh"
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
-	@echo "Deployed artistwallpaper (乐队壁纸) to $(KINDLE)."
+	@echo "Deployed artistwallpaper (摇滚封面) to $(KINDLE)."
 
 clean:
 	rm -rf $(DIST) $(PREVIEW)

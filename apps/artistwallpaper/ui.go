@@ -36,6 +36,7 @@ type ScreenLayout struct {
 	Canvas       *ui.Canvas
 	MenuRect     image.Rectangle
 	ExitRect     image.Rectangle
+	PanelRect    image.Rectangle
 	SettingsHits []HitRegion
 }
 
@@ -51,7 +52,7 @@ func RenderScreen(
 	notice string,
 ) *ScreenLayout {
 	scale := func(dp int) int {
-		v := int(math.Round(float64(dp) * float64(w) / 480.0))
+		v := int(math.Round(float64(dp) * float64(minInt(w, h)) / 480.0))
 		if v < 1 && dp > 0 {
 			return 1
 		}
@@ -85,9 +86,9 @@ func RenderScreen(
 
 	switch overlay {
 	case OverlaySettings:
-		layout.SettingsHits = drawSettingsOverlay(c, fb, w, h, scale, store, status, meta, notice)
+		layout.SettingsHits, layout.PanelRect = drawSettingsOverlay(c, fb, w, h, scale, store, status, meta, notice)
 	case OverlayWebManager:
-		layout.SettingsHits = drawWebOverlay(c, fb, w, h, scale, webURL, len(store.ListArtists()))
+		layout.SettingsHits, layout.PanelRect = drawWebOverlay(c, fb, w, h, scale, webURL, len(store.ListArtists()), notice)
 	}
 	return layout
 }
@@ -110,7 +111,7 @@ func drawEmptyCard(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	titleFace := ui.MustFace(fb, ui.FontSerif, scale(24))
 	bodyFace := ui.MustFace(fb, ui.FontSans, scale(15))
 
-	c.DrawText(titleFace, fmt.Sprintf("乐队壁纸（%d 位歌手）", artistCount), ix, cy, grayBlack, 2)
+	c.DrawText(titleFace, fmt.Sprintf("摇滚封面（%d 位歌手）", artistCount), ix, cy, grayBlack, 2)
 	cy += titleFace.Metrics().Height.Ceil() + scale(14)
 	c.DrawHLine(ix, cy, iw, 2, grayLightDivider)
 	cy += scale(24)
@@ -169,7 +170,7 @@ func drawSettingsOverlay(
 	status screensaver.Status,
 	meta *WallpaperMeta,
 	notice string,
-) []HitRegion {
+) ([]HitRegion, image.Rectangle) {
 	panelW := int(float64(w) * 0.84)
 	pad := scale(20)
 	btnH := scale(38)
@@ -192,7 +193,7 @@ func drawSettingsOverlay(
 		{
 			title: "系统锁屏开关",
 			items: []rowItem{
-				{"开启乐队壁纸", "ss:enable", isOn},
+				{"开启摇滚封面", "ss:enable", isOn},
 				{"关闭恢复原生", "ss:disable", !status.Active},
 			},
 		},
@@ -253,9 +254,9 @@ func drawSettingsOverlay(
 	cx := px + pad
 	cy := py + pad
 
-	title := "乐队壁纸 · 设置"
+	title := "摇滚封面 · 设置"
 	if meta != nil && meta.LyricsSource != "" {
-		title = fmt.Sprintf("乐队壁纸 · 设置 (%s)", meta.LyricsSource)
+		title = fmt.Sprintf("摇滚封面 · 设置 (%s)", meta.LyricsSource)
 	}
 	c.DrawText(titleFace, title, cx, cy, grayBlack, 2)
 	cy += titleFace.Metrics().Height.Ceil() + scale(6)
@@ -310,10 +311,10 @@ func drawSettingsOverlay(
 		})
 	}
 
-	return hits
+	return hits, image.Rect(px, py, px+panelW, py+totalH)
 }
 
-func drawWebOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int, webURL string, artistCount int) []HitRegion {
+func drawWebOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int, webURL string, artistCount int, notice string) ([]HitRegion, image.Rectangle) {
 	panelW := int(float64(w) * 0.84)
 	pad := scale(24)
 	btnH := scale(42)
@@ -331,6 +332,10 @@ func drawWebOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int
 
 	qrBoxSz := scale(185)
 	urlBoxH := scale(40)
+	tip := "也可直接用 USB 编辑 Kindle/inkapps/artistwallpaper/artists.txt"
+	if notice != "" {
+		tip = notice
+	}
 	totalH := pad + titleFace.Metrics().Height.Ceil() + scale(10) + scale(14) + descH + scale(14) + qrBoxSz + scale(12) + urlBoxH + scale(12) + bodyFace.Metrics().Height.Ceil() + scale(18) + btnH + pad
 
 	px := (w - panelW) / 2
@@ -361,8 +366,11 @@ func drawWebOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int
 	c.DrawText(urlFace, webURL, cx+(cw-uw)/2, cy+(urlBoxH-urlFace.Metrics().Height.Ceil())/2, grayBlack, 2)
 	cy += urlBoxH + scale(12)
 
-	tip := "也可直接用 USB 编辑 Kindle/inkapps/artistwallpaper/artists.txt"
-	c.DrawText(bodyFace, truncateRunes(tip, 36), cx, cy, grayLightMuted, 0)
+	tipColor := grayLightMuted
+	if notice != "" {
+		tipColor = grayBlack
+	}
+	c.DrawText(bodyFace, truncateRunes(tip, 36), cx, cy, tipColor, 0)
 	cy += bodyFace.Metrics().Height.Ceil() + scale(18)
 
 	c.StrokeRoundedRect(cx, cy, cw, btnH, scale(10), 2, grayBlack, grayBlack)
@@ -373,10 +381,10 @@ func drawWebOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int
 	return []HitRegion{{
 		Action: "close_web",
 		Rect:   image.Rect(cx, cy, cx+cw, cy+btnH),
-	}}
+	}}, image.Rect(px, py, px+panelW, py+totalH)
 }
 
-// RenderCoverIcon draws a phone-app-style vinyl-record icon cover for "乐队壁纸".
+// RenderCoverIcon draws a phone-app-style cover for "摇滚封面".
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
 		bgCanvas   uint8 = 0xF4
@@ -417,7 +425,7 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 
 	// Bold Chinese title below icon
 	titleFace := ui.MustFace(fb, ui.FontSans, w*12/100)
-	title := "乐队壁纸"
+	title := "摇滚封面"
 	tw := ui.MeasureString(titleFace, title)
 	titleY := iconY + iconSz + h*8/100
 	c.DrawText(titleFace, title, cx-tw/2, titleY, titleBlack, 2)

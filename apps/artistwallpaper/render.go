@@ -48,7 +48,7 @@ func paletteFor(contrast string) artistPalette {
 // into card/poster/fullscreen styles with round/square corners and high/classic palettes.
 func RenderArtistWallpaper(fb *ui.FontBook, artwork image.Image, meta *WallpaperMeta, w, h int, style, contrast, corner string) *image.Gray {
 	if meta == nil {
-		meta = &WallpaperMeta{Date: TodayDateStr(), ArtistName: "乐队壁纸", TrackName: "今日曲目"}
+		meta = &WallpaperMeta{Date: TodayDateStr(), ArtistName: "摇滚封面", TrackName: "今日曲目"}
 	}
 	pal := paletteFor(contrast)
 	isCard := style == StyleCard || style == StylePoster
@@ -201,8 +201,8 @@ func RenderArtistWallpaper(fb *ui.FontBook, artwork image.Image, meta *Wallpaper
 	dy += dayH + gapV
 	content.DrawText(monFace, monYearStr, dateCX-ui.MeasureString(monFace, monYearStr)/2, dy, pal.text, 1)
 
-	// Blit content with rounded-corner clipping when cardRadius > 0
-	if isCard && cardRadius > 0 {
+	// Blit content with rounded-corner clipping and 2px border preservation for poster style
+	if isCard && (cardRadius > 0 || style == StylePoster) {
 		clipRad := cardRadius
 		margin := 2
 		if style == StyleCard {
@@ -210,7 +210,7 @@ func RenderArtistWallpaper(fb *ui.FontBook, artwork image.Image, meta *Wallpaper
 			clipRad = maxInt(0, cardRadius-padLip)
 			margin = 0
 		}
-		for row := 0; row < ch; row++ {
+		for row := margin; row < ch-margin; row++ {
 			inset := rowInset(row, ch, clipRad)
 			left := inset + margin
 			right := cw - inset - margin
@@ -230,7 +230,7 @@ func RenderArtistWallpaper(fb *ui.FontBook, artwork image.Image, meta *Wallpaper
 		hdrFace := ui.MustFace(fb, ui.FontSans, maxInt(12, roundInt(float64(w)*0.021)))
 		hdrText := meta.ArtistName
 		if hdrText == "" {
-			hdrText = "乐队壁纸"
+			hdrText = "摇滚封面"
 		}
 		hdrText = truncateToWidth(hdrFace, hdrText, outerMaxW)
 		c.DrawText(hdrFace, hdrText, (w-ui.MeasureString(hdrFace, hdrText))/2, headerY+(headerH-hdrFace.Metrics().Height.Ceil())/2, pal.text, 1)
