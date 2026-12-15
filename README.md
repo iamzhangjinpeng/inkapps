@@ -2,12 +2,6 @@
 
 100% 自研原生 Linux 墨水屏应用合集（纯 Go 静态单文件，零 Android、零 KOReader、零上游依赖）。
 
-## 效果预览
-
-| 《答案之书》 | ONE壁纸 | 摇滚封面 | 手机扫码管理歌手 |
-| :---: | :---: | :---: | :---: |
-| ![答案之书](docs/images/bookofanswers.png) | ![ONE壁纸](docs/images/onepage.png) | ![摇滚封面](docs/images/rockcover.png) | ![手机扫码管理](docs/images/rockcover-qr.png) |
-
 ## 适配机型与实测状态
 
 - **已真机完整验证**：Kindle Paperwhite 4（KPW4，i.MX6SLL Rex，1072×1448，SpiderCat 越狱）。
@@ -50,6 +44,10 @@ inkapps/
   - 轻触右上角星标徽章：打开极简设置（切主题 / 切模式 / 全刷开关 / 退出）
   - 轻触卡片外空白处：直接退出回书架
 
+| 白底日历卡 | 纯色深灰卡 |
+| :---: | :---: |
+| <img src="docs/images/bookofanswers-light.png" width="240" alt="答案之书白底卡" /> | <img src="docs/images/bookofanswers-dark.png" width="240" alt="答案之书深灰卡" /> |
+
 ### 2. `localss`（本地目录屏保）
 
 - **独立单文件双模式**：书架点开为触屏预览与设置界面；开启后后台运行零轮询 LIPC 守护进程接管系统锁屏。
@@ -57,11 +55,19 @@ inkapps/
 - **画质与方向适配**：支持铺满裁剪 / 完整留白、16 级 Floyd-Steinberg 墨水屏灰度抖动、横屏阅读锁屏自动旋转 90°。
 - **安全与自动让步**：不改系统分区，退出或无图自动恢复原生屏保；在 KOReader / ZDroid 等全屏程序运行时自动让步不抢屏；多个 `inkapps` 屏保之间自动“开新停旧”无缝移交。
 
+| 全屏 16 级抖动 | 触屏选择本地目录 |
+| :---: | :---: |
+| <img src="docs/images/localss-full.png" width="240" alt="本地屏保全屏" /> | <img src="docs/images/localss-picker.png" width="240" alt="本地屏保选目录" /> |
+
 ### 3. `danxiangli`（单向历每日锁屏）
 
 - **每日自动拉取**：按北京时间拉取 OWSPACE 当日单向历原图（支持 404 冷却、损坏校验、旧图清理与断网回退上一张有效缓存）。
 - **视觉优化**：自动识别并清除原图四角裁切线，支持 **全屏** / **圆角白卡** / **直角白卡** 三样式与 16 级抖动。
 - **无缝切换**：与「本地屏保」共享 `pkg/screensaver`，开启时自动停掉旧屏保并无缝接管系统锁屏。
+
+| 全屏模式（无裁剪） | 白卡模式 |
+| :---: | :---: |
+| <img src="docs/images/danxiangli-full.png" width="240" alt="单向历全屏" /> | <img src="docs/images/danxiangli-card.png" width="240" alt="单向历白卡" /> |
 
 ### 4. `onepage`（ONE壁纸每日图文锁屏）
 
@@ -69,11 +75,19 @@ inkapps/
 - **三样式 + 双配色**：支持 **全屏** / **白底卡** / **满版卡**、**圆角 / 直角** 边角以及 **高对比白** / **经典灰** 配色，切换样式离线秒重绘。
 - **无缝切换**：与「本地屏保」「单向历」共享 `pkg/screensaver`，开启时自动停掉旧屏保并无缝接管系统锁屏。
 
+| 全屏模式 | 白底卡片模式 |
+| :---: | :---: |
+| <img src="docs/images/onepage-full.png" width="240" alt="ONE壁纸全屏" /> | <img src="docs/images/onepage-card.png" width="240" alt="ONE壁纸白底卡" /> |
+
 ### 5. `artistwallpaper`（摇滚封面锁屏）
 
 - **稳定多源策略**：Apple iTunes 官方三阶段热度选歌（Top 10 热门曲 + 高清专辑封面）+ 按语种分流三级歌词链（华语优先 **酷狗 → 网易云 → LRCLIB** 拿原生简体，外语优先 **LRCLIB → 酷狗 → 网易云**）+ 副歌段落打分筛选。
 - **墨水屏画质优化**：内置深色专辑封面自适应亮度 LUT + 16 级抖动，支持 **全屏 / 白底卡 / 满版卡**、**圆角 / 直角** 与 **高对比 / 经典灰**。
 - **免打字歌手管理**：内置 58 组经 iTunes 实测校验的华语摇滚/民谣/流行乐队与歌手开箱即用，支持设置里一键开启临时 **手机扫码管理歌手**（弹窗直出二维码、临时放行局域网端口、手机浏览器增删并实时校验 iTunes），也支持直接编辑 `artists.txt`。
+
+| 全屏模式 | 白底卡片模式 | 手机扫码管理歌手 |
+| :---: | :---: | :---: |
+| <img src="docs/images/rockcover-full.png" width="240" alt="摇滚封面全屏" /> | <img src="docs/images/rockcover-card.png" width="240" alt="摇滚封面白底卡" /> | <img src="docs/images/rockcover-qr.png" width="240" alt="摇滚封面扫码管理" /> |
 
 ## 安装方式
 
