@@ -2,6 +2,17 @@
 
 100% 自研原生 Linux 墨水屏应用合集（纯 Go 静态单文件，零 Android、零 KOReader、零上游依赖）。
 
+## 效果预览
+
+| 《答案之书》 | ONE壁纸 | 摇滚封面 | 手机扫码管理歌手 |
+| :---: | :---: | :---: | :---: |
+| ![答案之书](docs/images/bookofanswers.png) | ![ONE壁纸](docs/images/onepage.png) | ![摇滚封面](docs/images/rockcover.png) | ![手机扫码管理](docs/images/rockcover-qr.png) |
+
+## 适配机型与实测状态
+
+- **已真机完整验证**：Kindle Paperwhite 4（KPW4，i.MX6SLL Rex，1072×1448，SpiderCat 越狱）。
+- **其他越狱 Kindle 机型**：底层 EPDC 驱动已自动探测兼容 Rex / Zelda / Wario / V1 四套 `mxcfb` ABI，但尚未在 KPW3 / KPW5 / Oasis / Scribe 上真机测试，欢迎其他机型用户试用并提 Issue 反馈。
+
 ## 目录结构
 
 ```text

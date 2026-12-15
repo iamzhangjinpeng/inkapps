@@ -26,8 +26,9 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet & validate scripts
+      - name: Test, vet & validate scripts
         run: |
+          go test -race ./...
           go vet ./...
           GOOS=linux GOARCH=arm GOARM=7 go vet ./...
           sh -n scripts/*.sh
