@@ -1,5 +1,5 @@
 APP := bookofanswers
-APPS := bookofanswers localss danxiangli onepage
+APPS := bookofanswers localss danxiangli onepage artistwallpaper
 DIST := dist
 PREVIEW := preview
 KINDLE ?= /Volumes/Kindle
@@ -7,11 +7,11 @@ KINDLE ?= /Volumes/Kindle
 # Avoid GOROOT mismatch when Homebrew go coexists with an older /usr/local/go
 unexport GOROOT
 
-.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage clean
+.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper clean
 
 all: build-all
 
-build-all: build-kindle build-localss build-danxiangli build-onepage
+build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper
 
 build-kindle:
 	@mkdir -p $(DIST)
@@ -37,17 +37,24 @@ build-onepage:
 		go build -trimpath -ldflags="-s -w" -o $(DIST)/onepage ./apps/onepage
 	@ls -lh $(DIST)/onepage
 
+build-artistwallpaper:
+	@mkdir -p $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
+		go build -trimpath -ldflags="-s -w" -o $(DIST)/artistwallpaper ./apps/artistwallpaper
+	@ls -lh $(DIST)/artistwallpaper
+
 preview:
 	@mkdir -p $(PREVIEW)
 	go run ./apps/bookofanswers -preview-dir $(PREVIEW)
 	go run ./apps/localss -preview-dir $(PREVIEW)
 	go run ./apps/danxiangli -preview-dir $(PREVIEW)
 	go run ./apps/onepage -preview-dir $(PREVIEW)
+	go run ./apps/artistwallpaper -preview-dir $(PREVIEW)
 
 test:
 	go test ./...
 
-deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage
+deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper
 	@sync
 
 deploy-usb: build-kindle
@@ -93,6 +100,17 @@ deploy-onepage: build-onepage
 	@rm -rf "$(KINDLE)/documents/ONEWallpaper.sh.sdr" "$(KINDLE)/documents/._ONEWallpaper.sh"
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
 	@echo "Deployed onepage (ONE壁纸) to $(KINDLE)."
+
+deploy-artistwallpaper: build-artistwallpaper
+	@if [ ! -d "$(KINDLE)/documents" ]; then \
+		echo "Error: Kindle not mounted at $(KINDLE)"; exit 1; \
+	fi
+	@mkdir -p "$(KINDLE)/inkapps/bin" "$(KINDLE)/inkapps/artistwallpaper"
+	COPYFILE_DISABLE=1 cp -f "$(DIST)/artistwallpaper" "$(KINDLE)/inkapps/bin/artistwallpaper"
+	COPYFILE_DISABLE=1 cp -f "scripts/ArtistWallpaper.sh" "$(KINDLE)/documents/ArtistWallpaper.sh"
+	@rm -rf "$(KINDLE)/documents/ArtistWallpaper.sh.sdr" "$(KINDLE)/documents/._ArtistWallpaper.sh"
+	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
+	@echo "Deployed artistwallpaper (乐队壁纸) to $(KINDLE)."
 
 clean:
 	rm -rf $(DIST) $(PREVIEW)
