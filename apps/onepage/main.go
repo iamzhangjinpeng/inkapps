@@ -56,7 +56,7 @@ func main() {
 				return nil, err
 			}
 			defer dfb.Close()
-			return RenderOneWallpaper(dfb, photo, meta, w, h, store.Style(), store.Contrast()), nil
+			return RenderOneWallpaper(dfb, photo, meta, w, h, store.Style(), store.Contrast(), store.Corner()), nil
 		}
 		if err := screensaver.RunDaemon(appID, appName, renderForDaemon); err != nil {
 			fmt.Fprintf(os.Stderr, "onepage daemon error: %v\n", err)
@@ -120,7 +120,7 @@ func main() {
 			notice = "解码失败：" + err.Error()
 			return
 		}
-		curPreview = RenderOneWallpaper(fb, photo, meta, disp.Width(), disp.Height(), store.Style(), store.Contrast())
+		curPreview = RenderOneWallpaper(fb, photo, meta, disp.Width(), disp.Height(), store.Style(), store.Contrast(), store.Corner())
 	}
 
 	// Render first frame immediately from cache; fetch asynchronously if not today's.
@@ -272,6 +272,12 @@ func main() {
 						case "style:poster":
 							store.SetStyle(StylePoster)
 							loadPreview(curPath, curMeta)
+						case "corner:round":
+							store.SetCorner(CornerRound)
+							loadPreview(curPath, curMeta)
+						case "corner:square":
+							store.SetCorner(CornerSquare)
+							loadPreview(curPath, curMeta)
 						case "contrast:high":
 							store.SetContrast(ContrastHigh)
 							loadPreview(curPath, curMeta)
@@ -341,7 +347,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		}
 	}
 
-	posterImg := RenderOneWallpaper(fb, samplePhoto, sampleMeta, w, h, StylePoster, ContrastHigh)
+	posterImg := RenderOneWallpaper(fb, samplePhoto, sampleMeta, w, h, StylePoster, ContrastHigh, CornerSquare)
 	st := screensaver.Status{Active: true, OwnerApp: "danxiangli", OwnerName: "单向历"}
 
 	samples := []struct {

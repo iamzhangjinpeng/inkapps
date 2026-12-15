@@ -30,6 +30,9 @@ const (
 	ContrastHigh    = "high"
 	ContrastClassic = "classic"
 
+	CornerRound  = "round"
+	CornerSquare = "square"
+
 	oneV3Base      = "http://v3.wufazhuce.com:8000"
 	oneV3Host      = "v3.wufazhuce.com"
 	oneV3QS        = "?version=3.5.0&platform=android"
@@ -70,6 +73,7 @@ type OneMeta struct {
 type Config struct {
 	Style            string `json:"style"`    // fullscreen | card | poster
 	Contrast         string `json:"contrast"` // high | classic
+	Corner           string `json:"corner"`   // round | square
 	Cooldown404Date  string `json:"cooldown_404_date,omitempty"`
 	Cooldown404Until int64  `json:"cooldown_404_until,omitempty"`
 	LastFetchDate    string `json:"last_fetch_date,omitempty"`
@@ -94,6 +98,7 @@ func NewOneStore(dataDir string) *OneStore {
 		cfg: Config{
 			Style:    StylePoster,
 			Contrast: ContrastHigh,
+			Corner:   CornerRound,
 		},
 	}
 	s.LoadConfig()
@@ -128,6 +133,9 @@ func (s *OneStore) LoadConfig() {
 	if c.Contrast != ContrastClassic {
 		c.Contrast = ContrastHigh
 	}
+	if c.Corner != CornerSquare {
+		c.Corner = CornerRound
+	}
 	s.cfg = c
 }
 
@@ -157,6 +165,25 @@ func (s *OneStore) Contrast() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cfg.Contrast
+}
+
+func (s *OneStore) Corner() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.Corner == CornerSquare {
+		return CornerSquare
+	}
+	return CornerRound
+}
+
+func (s *OneStore) SetCorner(v string) {
+	if v != CornerSquare {
+		v = CornerRound
+	}
+	s.mu.Lock()
+	s.cfg.Corner = v
+	s.saveConfigLocked()
+	s.mu.Unlock()
 }
 
 func (s *OneStore) SetStyle(v string) {

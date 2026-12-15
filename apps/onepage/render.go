@@ -38,8 +38,8 @@ func paletteFor(contrast string) onePalette {
 }
 
 // RenderOneWallpaper composes the ONE daily photo + quote + date into one of three styles
-// ("fullscreen", "card", "poster") and two palettes ("high", "classic"), matching onepage.koplugin.
-func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h int, style, contrast string) *image.Gray {
+// ("fullscreen", "card", "poster"), two palettes ("high", "classic"), and round/square card corners.
+func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h int, style, contrast, corner string) *image.Gray {
 	if meta == nil {
 		meta = &OneMeta{Date: TodayDateStr(), Category: "摄影"}
 	}
@@ -60,7 +60,11 @@ func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h 
 		marginX := roundInt(float64(w) * 0.067)
 		cardY := roundInt(float64(h) * 0.115)
 		cardH := roundInt(float64(h) * 0.740)
-		cardRadius = roundInt(float64(minInt(w, h)) * 0.045)
+		if corner == CornerSquare {
+			cardRadius = 0
+		} else {
+			cardRadius = roundInt(float64(minInt(w, h)) * 0.045)
+		}
 		cardRect = image.Rect(marginX, cardY, w-marginX, cardY+cardH)
 
 		// Soft shadow + white rounded card frame

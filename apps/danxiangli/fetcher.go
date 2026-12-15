@@ -28,6 +28,7 @@ import (
 const (
 	StyleFullscreen = "fullscreen"
 	StyleCard       = "card"
+	StyleSquareCard = "square_card"
 
 	owspaceBaseURL = "https://img.owspace.com/Public/uploads/Download/"
 	owspaceHost    = "img.owspace.com"
@@ -106,7 +107,7 @@ func (s *DanXiangStore) loadConfigLocked() {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return
 	}
-	if c.Style != StyleCard {
+	if c.Style != StyleCard && c.Style != StyleSquareCard {
 		c.Style = StyleFullscreen
 	}
 	s.cfg = c
@@ -153,7 +154,7 @@ func (s *DanXiangStore) LastFetchStatus() string {
 }
 
 func (s *DanXiangStore) SetStyle(style string) {
-	if style != StyleCard {
+	if style != StyleCard && style != StyleSquareCard {
 		style = StyleFullscreen
 	}
 	s.mu.Lock()
@@ -435,8 +436,8 @@ func (s *DanXiangStore) RenderWallpaperFile(path string, w, h int) (*image.Gray,
 		return nil, err
 	}
 	cleaned := toGrayAndCleanCorners(src)
-	if s.Style() == StyleCard {
-		return renderCardWallpaper(cleaned, w, h, s.Dither()), nil
+	if st := s.Style(); st == StyleCard || st == StyleSquareCard {
+		return renderCardWallpaper(cleaned, w, h, st == StyleCard, s.Dither()), nil
 	}
 	// Fullscreen uses FitContain on pure white so OWSPACE's 591x868 white-paper page
 	// blends seamlessly with side margins without cropping top/bottom text.
@@ -514,9 +515,9 @@ func toGrayAndCleanCorners(src image.Image) *image.Gray {
 	return gray
 }
 
-// renderCardWallpaper places the cleaned calendar inside a centered rounded white card
+// renderCardWallpaper places the cleaned calendar inside a centered white card (rounded or sharp)
 // on a soft light-gray backdrop (proportional to danxiangli.koplugin's 1072x1448 geometry).
-func renderCardWallpaper(cleaned *image.Gray, w, h int, dither bool) *image.Gray {
+func renderCardWallpaper(cleaned *image.Gray, w, h int, rounded bool, dither bool) *image.Gray {
 	sx := func(px int) int { return int(math.Round(float64(px) * float64(w) / 1072.0)) }
 	sy := func(px int) int { return int(math.Round(float64(px) * float64(h) / 1448.0)) }
 
@@ -524,10 +525,13 @@ func renderCardWallpaper(cleaned *image.Gray, w, h int, dither bool) *image.Gray
 	cardRight, cardBottom := sx(1000), sy(1292)
 	cardW := cardRight - cardX
 	cardH := cardBottom - cardY
-	radius := maxInt(1, sx(52))
+	radius := 0
+	if rounded {
+		radius = maxInt(1, sx(52))
+	}
 
 	c := ui.NewCanvas(w, h, 0xEE)
-	// Subtle shadow + crisp rounded white card
+	// Subtle shadow + crisp white card
 	c.FillRoundedRect(cardX, cardY+sy(10), cardW, cardH, radius, 0xC8)
 	c.StrokeRoundedRect(cardX, cardY, cardW, cardH, radius, 2, 0xA8, 0xFF)
 

@@ -132,8 +132,11 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 		stateLabel = fmt.Sprintf("锁屏：%s", status.OwnerName)
 	}
 	styleLabel := "全屏"
-	if style == StyleCard {
+	switch style {
+	case StyleCard:
 		styleLabel = "圆角白卡"
+	case StyleSquareCard:
+		styleLabel = "直角白卡"
 	}
 
 	dateLabel := "未缓存"
@@ -186,6 +189,7 @@ func drawSettingsOverlay(
 			items: []rowItem{
 				{"全屏", "style:fullscreen", store.Style() == StyleFullscreen},
 				{"圆角白卡", "style:card", store.Style() == StyleCard},
+				{"直角白卡", "style:square_card", store.Style() == StyleSquareCard},
 			},
 		},
 		{

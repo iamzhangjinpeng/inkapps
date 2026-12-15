@@ -247,6 +247,9 @@ func main() {
 						case "style:card":
 							store.SetStyle(StyleCard)
 							loadPreview(curPath)
+						case "style:square_card":
+							store.SetStyle(StyleSquareCard)
+							loadPreview(curPath)
 						case "dither:on":
 							store.SetDither(true)
 							loadPreview(curPath)
