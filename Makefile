@@ -7,7 +7,7 @@ KINDLE ?= /Volumes/Kindle
 # Avoid GOROOT mismatch when Homebrew go coexists with an older /usr/local/go
 unexport GOROOT
 
-.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper clean
+.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper clean
 
 all: build-all
 
@@ -111,6 +111,28 @@ deploy-artistwallpaper: build-artistwallpaper
 	@rm -rf "$(KINDLE)/documents/ArtistWallpaper.sh.sdr" "$(KINDLE)/documents/._ArtistWallpaper.sh"
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
 	@echo "Deployed artistwallpaper (摇滚封面) to $(KINDLE)."
+
+release-zips: build-all
+	@rm -rf $(DIST)/release $(DIST)/stage
+	@mkdir -p $(DIST)/release
+	@pack() { \
+		name="$$1"; bin="$$2"; script="$$3"; extra_dir="$$4"; \
+		sdir="$(DIST)/stage/$$name"; \
+		mkdir -p "$$sdir/inkapps/bin" "$$sdir/documents"; \
+		cp -f "$(DIST)/$$bin" "$$sdir/inkapps/bin/$$bin"; \
+		cp -f "scripts/$$script" "$$sdir/documents/$$script"; \
+		chmod 755 "$$sdir/inkapps/bin/$$bin" "$$sdir/documents/$$script"; \
+		if [ -n "$$extra_dir" ]; then mkdir -p "$$sdir/$$extra_dir"; fi; \
+		(cd "$$sdir" && zip -qr "../../release/$$name.zip" .); \
+	}; \
+	pack "BookOfAnswers" "bookofanswers" "BookOfAnswers.sh" ""; \
+	pack "LocalScreensaver" "localss" "LocalScreensaver.sh" "screensavers"; \
+	pack "DanXiangLi" "danxiangli" "DanXiangLi.sh" ""; \
+	pack "ONEWallpaper" "onepage" "ONEWallpaper.sh" ""; \
+	pack "RockCover" "artistwallpaper" "ArtistWallpaper.sh" ""; \
+	rm -rf $(DIST)/stage; \
+	(cd $(DIST)/release && (sha256sum *.zip 2>/dev/null || shasum -a 256 *.zip) > SHA256SUMS.txt)
+	@ls -lh $(DIST)/release/
 
 clean:
 	rm -rf $(DIST) $(PREVIEW)

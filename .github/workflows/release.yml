@@ -1,0 +1,47 @@
+name: Release Kindle Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet & validate scripts
+        run: |
+          go vet ./...
+          GOOS=linux GOARCH=arm GOARM=7 go vet ./...
+          sh -n scripts/*.sh
+
+      - name: Build ARMv7 Kindle binaries & drag-and-drop zips
+        run: |
+          make release-zips
+          ls -lh dist/release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/release/*.zip
+            dist/release/SHA256SUMS.txt

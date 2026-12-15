@@ -64,7 +64,23 @@ inkapps/
 - **墨水屏画质优化**：内置深色专辑封面自适应亮度 LUT + 16 级抖动，支持 **全屏 / 白底卡 / 满版卡**、**圆角 / 直角** 与 **高对比 / 经典灰**。
 - **免打字歌手管理**：内置 58 组经 iTunes 实测校验的华语摇滚/民谣/流行乐队与歌手开箱即用，支持设置里一键开启临时 **手机扫码管理歌手**（弹窗直出二维码、临时放行局域网端口、手机浏览器增删并实时校验 iTunes），也支持直接编辑 `artists.txt`。
 
-## 构建与部署
+## 安装方式
+
+### 方式一：免命令行拖拽安装（推荐，适合所有用户）
+
+前置要求：Kindle 已越狱并安装 Scriptlet（如 SpiderCat 越狱自带），**无需电脑装 Go、无需命令行**。
+
+1. 前往本仓库右侧的 **[Releases](https://github.com/iamzhangjinpeng/inkapps/releases)** 页面，按需下载任意单个独立应用包：
+   - `BookOfAnswers.zip` — 《答案之书》
+   - `LocalScreensaver.zip` — 「本地屏保」
+   - `DanXiangLi.zip` — 「单向历」
+   - `ONEWallpaper.zip` — 「ONE壁纸」
+   - `RockCover.zip` — 「摇滚封面」
+2. 解压后可看到 `inkapps` 和 `documents` 两个文件夹；
+3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹**直接拖进 Kindle U 盘根目录**（系统提示文件夹已存在时选「合并 / 替换」）；
+4. 安全弹出 Kindle 并拔线，书架上即可看到对应封面图标，点击即用。
+
+### 方式二：开发者从源码构建与部署
 
 ```sh
 # 1. 桌面生成 1072x1448 效果预览图（preview/*.png）
@@ -73,7 +89,10 @@ make preview
 # 2. 交叉编译全部 Kindle ARM 静态单文件（dist/）
 make build-all
 
-# 3. USB 连接 Kindle 后按需独立部署（或 make deploy-all 一键全部部署）
+# 3. 本地打包 5 个独立拖拽安装包（dist/release/*.zip）
+make release-zips
+
+# 4. USB 连接 Kindle 后按需独立部署（或 make deploy-all 一键全部部署）
 make deploy-usb KINDLE=/Volumes/Kindle             # 部署《答案之书》
 make deploy-localss KINDLE=/Volumes/Kindle         # 部署《本地屏保》
 make deploy-danxiangli KINDLE=/Volumes/Kindle      # 部署《单向历》
