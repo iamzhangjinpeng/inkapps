@@ -134,13 +134,13 @@ func RenderImageToGray(src image.Image, dstW, dstH int, fitMode string, dither b
 	}
 
 	if dither {
-		dither16(gray)
+		Dither16(gray)
 	}
 	return gray
 }
 
-// dither16 applies Floyd-Steinberg error diffusion quantized to 16 e-ink grayscale levels (0, 17, ..., 255).
-func dither16(img *image.Gray) {
+// Dither16 applies in-place Floyd-Steinberg error diffusion quantized to 16 e-ink grayscale levels (0, 17, ..., 255).
+func Dither16(img *image.Gray) {
 	w := img.Bounds().Dx()
 	h := img.Bounds().Dy()
 	if w <= 0 || h <= 0 {
