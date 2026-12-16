@@ -93,3 +93,17 @@ func TestNextMinuteDelay(t *testing.T) {
 		t.Errorf("nextMinuteDelay = %v, want 45s", d)
 	}
 }
+
+func TestPomodoroNextTickBoundary(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, beijingLoc)
+	p := &PomodoroState{
+		Phase:     PhaseWork,
+		Running:   true,
+		Remaining: 10*time.Second + 500*time.Millisecond,
+		EndAt:     t0.Add(10*time.Second + 500*time.Millisecond),
+	}
+	// Must wake at the 10s boundary (500ms) instead of skipping past the final 10s window
+	if d := p.NextTickDelay(t0); d != 500*time.Millisecond {
+		t.Errorf("NextTickDelay at 10.5s = %v, want 500ms", d)
+	}
+}

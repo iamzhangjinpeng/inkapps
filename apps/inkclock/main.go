@@ -218,6 +218,9 @@ drainInit:
 						handled = true
 						switch hit.Action {
 						case "mode:clock":
+							if pomo.Running {
+								pomo.Toggle(time.Now())
+							}
 							store.SetMode(ModeClock)
 						case "mode:pomodoro":
 							store.SetMode(ModePomodoro)
@@ -265,6 +268,9 @@ drainInit:
 					switch hit.Action {
 					case "mode:clock":
 						if store.Mode() != ModeClock {
+							if pomo.Running {
+								pomo.Toggle(time.Now())
+							}
 							store.SetMode(ModeClock)
 							layout = redraw(true)
 							scheduleTick()
