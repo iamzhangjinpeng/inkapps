@@ -326,12 +326,12 @@ func renderMinimalPomodoro(
 			label  string
 			action string
 		}{
-			{"重置计时", "pomo:reset"},
-			{"切换翻页时钟", "mode:clock"},
+			{"重置", "pomo:reset"},
+			{"翻页时钟", "mode:clock"},
 		}
 		for idx, act := range secActions {
-			c.StrokeRoundedRect(bx, curY, colW, secBtnH, secBtnH/2, max(2, scale(1)), pal.ringTrack, pal.bg)
-			c.DrawText(sideFace, act.label, bx+(colW-ui.MeasureString(sideFace, act.label))/2, curY+(secBtnH-sideFace.Metrics().Height.Ceil())/2, pal.textMuted, 1)
+			lw := ui.MeasureString(sideFace, act.label)
+			c.DrawText(sideFace, act.label, rcx-lw/2, curY+(secBtnH-sideFace.Metrics().Height.Ceil())/2, pal.textMuted, 1)
 			layout.ActionHits = append(layout.ActionHits, HitRegion{
 				Action: act.action,
 				Rect:   image.Rect(bx-scale(8), curY-scale(5), bx+colW+scale(8), curY+secBtnH+scale(5)),
