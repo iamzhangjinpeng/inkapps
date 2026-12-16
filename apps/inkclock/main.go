@@ -337,6 +337,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"inkclock-landscape-light.png", RenderClockScreen(fb, h, w, sampleNow, s1, p1, 86, false).Canvas.Img},
 		{"inkclock-landscape-dark.png", RenderClockScreen(fb, h, w, sampleNow, s2, p1, 86, false).Canvas.Img},
 		{"inkclock-portrait-pomo.png", RenderClockScreen(fb, w, h, sampleNow, s3, p3, 86, false).Canvas.Img},
+		{"inkclock-landscape-pomo.png", RenderClockScreen(fb, h, w, sampleNow, s3, p3, 86, false).Canvas.Img},
 		{"inkclock-cover.png", RenderCoverIcon(fb, 600, 900).Img},
 	}
 

@@ -206,21 +206,31 @@ func renderMinimalPomodoro(
 	pal clockPalette,
 	layout *ScreenLayout,
 ) {
-	// Top subtle status
+	isLandscape := w > h
+
 	topFace := ui.MustFace(fb, ui.FontSans, scale(12))
 	topText := fmt.Sprintf("TODAY  %d  TOMATOES", store.CompletedToday())
 	if batteryPct >= 0 {
 		topText += fmt.Sprintf("   ·   %d%%", batteryPct)
 	}
-	c.DrawText(topFace, topText, (w-ui.MeasureString(topFace, topText))/2, scale(24), pal.textMuted, 1)
 
-	// Center minimalist Braun-inspired radial ring dial
-	bottomZone := scale(104)
-	topZone := scale(60)
-	availH := h - topZone - bottomZone
-	dialDiam := min(int(float64(w)*0.80), int(float64(availH)*0.90))
-	dcx := w / 2
-	dcy := topZone + availH/2
+	var dialDiam, dcx, dcy int
+	if isLandscape {
+		// Landscape two-column layout: giant radial dial on the left, clean controls on the right
+		leftW := int(float64(w) * 0.60)
+		dialDiam = min(int(float64(leftW)*0.90), int(float64(h)*0.78))
+		dcx = int(float64(w) * 0.34)
+		dcy = h/2 + scale(6)
+	} else {
+		// Portrait vertical layout: subtle status on top, giant dial centered, controls below
+		c.DrawText(topFace, topText, (w-ui.MeasureString(topFace, topText))/2, scale(24), pal.textMuted, 1)
+		bottomZone := scale(104)
+		topZone := scale(60)
+		availH := h - topZone - bottomZone
+		dialDiam = min(int(float64(w)*0.80), int(float64(availH)*0.90))
+		dcx = w / 2
+		dcy = topZone + availH/2
+	}
 	ringR := float64(dialDiam) / 2.0
 
 	progress := 0.0
@@ -274,12 +284,6 @@ func renderMinimalPomodoro(
 	}
 	c.DrawText(subFace, subText, dcx-ui.MeasureString(subFace, subText)/2, timeY+tAsc+scale(20), pal.textMuted, 1)
 
-	// Quiet bottom control strip: single clean pill primary button flanked by minimal text actions
-	pillH := scale(42)
-	pillW := scale(140)
-	pillX := (w - pillW) / 2
-	pillY := h - scale(34) - pillH
-
 	btnFace := ui.MustFace(fb, ui.FontSans, scale(14))
 	startLabel := "开始专注"
 	if pomo.Phase == PhaseBreak {
@@ -288,6 +292,63 @@ func renderMinimalPomodoro(
 	if pomo.Running {
 		startLabel = "暂停"
 	}
+
+	if isLandscape {
+		// Right-hand vertical control column balanced against the left radial dial
+		rightLeft := dcx + dialDiam/2 + scale(26)
+		rightRight := w - scale(28)
+		rcx := (rightLeft + rightRight) / 2
+		colW := min(scale(158), rightRight-rightLeft)
+
+		statH := topFace.Metrics().Height.Ceil()
+		pillH := scale(46)
+		secBtnH := scale(38)
+		gap1 := scale(22)
+		gap2 := scale(16)
+		gap3 := scale(12)
+		totalH := statH + gap1 + pillH + gap2 + secBtnH + gap3 + secBtnH
+		curY := dcy - totalH/2
+
+		c.DrawText(topFace, topText, rcx-ui.MeasureString(topFace, topText)/2, curY, pal.textMuted, 1)
+		curY += statH + gap1
+
+		bx := rcx - colW/2
+		c.FillRoundedRect(bx, curY, colW, pillH, pillH/2, pal.pillFill)
+		c.DrawText(btnFace, startLabel, bx+(colW-ui.MeasureString(btnFace, startLabel))/2, curY+(pillH-btnFace.Metrics().Height.Ceil())/2, pal.pillText, 1)
+		layout.ActionHits = append(layout.ActionHits, HitRegion{
+			Action: "pomo:toggle",
+			Rect:   image.Rect(bx-scale(8), curY-scale(6), bx+colW+scale(8), curY+pillH+scale(6)),
+		})
+		curY += pillH + gap2
+
+		sideFace := ui.MustFace(fb, ui.FontSans, scale(13))
+		secActions := []struct {
+			label  string
+			action string
+		}{
+			{"重置计时", "pomo:reset"},
+			{"切换翻页时钟", "mode:clock"},
+		}
+		for idx, act := range secActions {
+			c.StrokeRoundedRect(bx, curY, colW, secBtnH, secBtnH/2, max(2, scale(1)), pal.ringTrack, pal.bg)
+			c.DrawText(sideFace, act.label, bx+(colW-ui.MeasureString(sideFace, act.label))/2, curY+(secBtnH-sideFace.Metrics().Height.Ceil())/2, pal.textMuted, 1)
+			layout.ActionHits = append(layout.ActionHits, HitRegion{
+				Action: act.action,
+				Rect:   image.Rect(bx-scale(8), curY-scale(5), bx+colW+scale(8), curY+secBtnH+scale(5)),
+			})
+			if idx == 0 {
+				curY += secBtnH + gap3
+			}
+		}
+		return
+	}
+
+	// Portrait bottom control strip: single clean pill primary button flanked by minimal text actions
+	pillH := scale(42)
+	pillW := scale(140)
+	pillX := (w - pillW) / 2
+	pillY := h - scale(34) - pillH
+
 	c.FillRoundedRect(pillX, pillY, pillW, pillH, pillH/2, pal.pillFill)
 	c.DrawText(btnFace, startLabel, pillX+(pillW-ui.MeasureString(btnFace, startLabel))/2, pillY+(pillH-btnFace.Metrics().Height.Ceil())/2, pal.pillText, 1)
 	layout.ActionHits = append(layout.ActionHits, HitRegion{
