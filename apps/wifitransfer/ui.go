@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"image"
-	"image/color"
 	"math"
 
 	"golang.org/x/image/font"
@@ -196,13 +195,14 @@ func RenderScreen(
 	return layout
 }
 
-// RenderCoverIcon draws a minimalist, anti-aliased AirDrop-style wireless transfer cover for "无线快传".
+// RenderCoverIcon draws a minimalist Apple-Files-style folder icon cover for "无线快传".
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
 		bgCanvas   uint8 = 0xF4
 		cardBorder uint8 = 0xC8
-		shadowGray uint8 = 0xC4
-		iconDark   uint8 = 0x16
+		shadowGray uint8 = 0xCC
+		iconBlack  uint8 = 0x16
+		iconBorder uint8 = 0x22
 		titleBlack uint8 = 0x11
 		subGray    uint8 = 0x66
 	)
@@ -213,98 +213,36 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	margin := max(6, w*14/600)
 	c.StrokeRoundedRect(margin, margin, w-2*margin, h-2*margin, w*12/600, max(1, w/300), cardBorder, bgCanvas)
 
+	// Clean white rounded-square app tile (Apple Files style)
 	iconSz := w * 58 / 100
 	iconX := cx - iconSz/2
 	iconY := h * 20 / 100
 	iconRad := iconSz * 22 / 100
 
 	c.FillRoundedRect(iconX, iconY+max(4, h*10/900), iconSz, iconSz, iconRad, shadowGray)
-	c.FillRoundedRect(iconX, iconY, iconSz, iconSz, iconRad, iconDark)
+	c.StrokeRoundedRect(iconX, iconY, iconSz, iconSz, iconRad, max(3, w/150), iconBorder, grayWhite)
 
-	// 2x2 supersampled AirDrop-style concentric open arcs with rounded end-caps + sleek bottom upward chevron
-	fcx := float64(cx)
-	fcy := float64(iconY) + float64(iconSz)*0.485
-	scaleR := float64(iconSz)
-	strokeHalf := scaleR * 0.036
+	// Classic minimalist Apple Files folder silhouette centered inside the white tile
+	fw := iconSz * 62 / 100
+	fh := iconSz * 48 / 100
+	fx := cx - fw/2
+	fy := iconY + (iconSz-fh)/2 + iconSz*2/100
+	fRad := max(10, fw/11)
 
-	// Three concentric rings opening at the bottom (gap ±36° around +90° downward)
-	radii := []float64{scaleR * 0.34, scaleR * 0.23, scaleR * 0.12}
-	gapHalf := 38.0 * math.Pi / 180.0
-	dotR := scaleR * 0.044
+	// Folder top-left tab (clean, smooth Apple Files silhouette)
+	tabW := fw * 40 / 100
+	tabH := fh * 22 / 100
+	c.FillRoundedRect(fx, fy-tabH*62/100, tabW, tabH+fRad, fRad*7/10, iconBlack)
 
-	// Sleek upward chevron nestled cleanly in the bottom opening
-	chevApexX := fcx
-	chevApexY := fcy + scaleR*0.165
-	chevSpanX := scaleR * 0.115
-	chevSpanY := scaleR * 0.105
-	chevHalf := scaleR * 0.034
+	// Main folder body
+	c.FillRoundedRect(fx, fy, fw, fh, fRad, iconBlack)
+	// Square off the top-left corner of main body where tab meets it
+	c.FillRect(fx, fy, fRad, fRad, iconBlack)
 
-	b := c.Img.Bounds()
-	for y := iconY + 4; y < iconY+iconSz-4; y++ {
-		if y < b.Min.Y || y >= b.Max.Y {
-			continue
-		}
-		for x := iconX + 4; x < iconX+iconSz-4; x++ {
-			if x < b.Min.X || x >= b.Max.X {
-				continue
-			}
-			hits := 0
-			for sy := 0; sy < 2; sy++ {
-				for sx := 0; sx < 2; sx++ {
-					px := float64(x) + 0.25 + 0.5*float64(sx)
-					py := float64(y) + 0.25 + 0.5*float64(sy)
-					dx := px - fcx
-					dy := py - fcy
-					dist := math.Hypot(dx, dy)
-
-					inside := dist <= dotR
-					if !inside {
-						ang := math.Atan2(dy, dx) // +pi/2 is straight down
-						// Signed angular distance from +pi/2 (straight down)
-						diff := math.Abs(ang - math.Pi/2)
-						for _, r := range radii {
-							if diff >= gapHalf {
-								if math.Abs(dist-r) <= strokeHalf {
-									inside = true
-									break
-								}
-							} else {
-								// Rounded end-caps at +pi/2 ± gapHalf
-								for _, sign := range []float64{-1, 1} {
-									capAng := math.Pi/2 + sign*gapHalf
-									ex := fcx + r*math.Cos(capAng)
-									ey := fcy + r*math.Sin(capAng)
-									if math.Hypot(px-ex, py-ey) <= strokeHalf {
-										inside = true
-										break
-									}
-								}
-								if inside {
-									break
-								}
-							}
-						}
-					}
-					if !inside {
-						// Left and right legs of sleek rounded upward chevron
-						d1 := distPointToSegment(px, py, chevApexX, chevApexY, chevApexX-chevSpanX, chevApexY+chevSpanY)
-						d2 := distPointToSegment(px, py, chevApexX, chevApexY, chevApexX+chevSpanX, chevApexY+chevSpanY)
-						if d1 <= chevHalf || d2 <= chevHalf {
-							inside = true
-						}
-					}
-					if inside {
-						hits++
-					}
-				}
-			}
-			if hits > 0 {
-				t := float64(hits) / 4.0
-				v := uint8(math.Round(float64(iconDark) + t*float64(grayWhite-iconDark)))
-				c.Img.SetGray(x, y, color.Gray{Y: v})
-			}
-		}
-	}
+	// Iconic crisp white horizontal fold crease line near top of folder body (Apple Files detail)
+	creaseY := fy + fh*17/100
+	creaseH := max(5, fh/24)
+	c.FillRect(fx, creaseY, fw, creaseH, grayWhite)
 
 	titleFace := ui.MustFace(fb, ui.FontSans, w*64/600)
 	title := "无线快传"
@@ -319,23 +257,6 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	c.DrawText(subFace, sub, cx-sw/2, subY, subGray, 1)
 
 	return c
-}
-
-func distPointToSegment(px, py, ax, ay, bx, by float64) float64 {
-	abx, aby := bx-ax, by-ay
-	apx, apy := px-ax, py-ay
-	lenSq := abx*abx + aby*aby
-	if lenSq <= 1e-9 {
-		return math.Hypot(apx, apy)
-	}
-	t := (apx*abx + apy*aby) / lenSq
-	if t < 0 {
-		t = 0
-	} else if t > 1 {
-		t = 1
-	}
-	cx, cy := ax+t*abx, ay+t*aby
-	return math.Hypot(px-cx, py-cy)
 }
 
 func truncateToWidth(face font.Face, s string, maxW int) string {
