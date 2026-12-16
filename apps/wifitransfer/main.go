@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/png"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -65,6 +66,11 @@ func main() {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	// Keep Kindle awake and Wi-Fi active while the transfer server is running;
+	// always restore native sleep policy on exit.
+	setPreventScreenSaver(true)
+	defer setPreventScreenSaver(false)
 
 	if *startDelay > 0 {
 		time.Sleep(*startDelay)
@@ -202,9 +208,9 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 	}
 	now := time.Now()
 	sampleHist := []TransferEvent{
-		{Mode: ModeBooks, Action: "upload", FileName: "三体全集.azw3", Size: 4_820_000, Time: now},
-		{Mode: ModePhotos, Action: "upload", FileName: "fuji_mountain.jpg", Size: 642_000, Time: now.Add(-1 * time.Minute)},
-		{Mode: ModeBooks, Action: "upload", FileName: "百年孤独.epub", Size: 1_240_000, Time: now.Add(-2 * time.Minute)},
+		{Action: "upload", RelPath: "documents/三体全集.azw3", FileName: "三体全集.azw3", Size: 4_820_000, Category: "book", Time: now},
+		{Action: "upload", RelPath: "screensavers/fuji_mountain.jpg", FileName: "fuji_mountain.jpg", Size: 642_000, Category: "image", Time: now.Add(-1 * time.Minute)},
+		{Action: "mkdir", RelPath: "documents/科幻小说", FileName: "科幻小说", Category: "folder", Time: now.Add(-2 * time.Minute)},
 	}
 	samples := []struct {
 		name string
@@ -228,4 +234,16 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		fmt.Printf("wrote %s (%dx%d)\n", p, s.img.Bounds().Dx(), s.img.Bounds().Dy())
 	}
 	return nil
+}
+
+func setPreventScreenSaver(prevent bool) {
+	lipc, err := exec.LookPath("lipc-set-prop")
+	if err != nil {
+		return
+	}
+	val := "0"
+	if prevent {
+		val = "1"
+	}
+	_ = exec.Command(lipc, "com.lab126.powerd", "preventScreenSaver", val).Run()
 }
