@@ -86,9 +86,13 @@ func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h 
 		footerH = roundInt(float64(below) * 0.42)
 	}
 
-	// Render content into its own offscreen canvas, then blit (with rounded-corner clipping for poster/card)
+	// Render content into its own offscreen canvas only for card/poster modes;
+	// fullscreen draws directly onto c to save a 1.55 MB buffer and full-screen copy.
 	cw, ch := contentRect.Dx(), contentRect.Dy()
-	content := ui.NewCanvas(cw, ch, pal.info)
+	content := c
+	if isCard {
+		content = ui.NewCanvas(cw, ch, pal.info)
+	}
 
 	photoFrac := 0.722
 	catFrac := 0.049
@@ -233,7 +237,7 @@ func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h 
 				copy(c.Img.Pix[dOff:dOff+(right-left)], content.Img.Pix[sOff:sOff+(right-left)])
 			}
 		}
-	} else {
+	} else if content != c {
 		copyGrayAt(c.Img, content.Img, contentRect.Min.X, contentRect.Min.Y)
 	}
 

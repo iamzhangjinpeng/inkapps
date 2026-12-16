@@ -91,6 +91,7 @@ if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
     fi
 fi
 
+export GOGC=50 GOMEMLIMIT=64MiB
 "$BIN_RUN" -books-dir "$BOOKS_DIR" -photos-dir "$PHOTOS_DIR" > "$LOG_FILE" 2>&1 &
 CHILD_PID=$!
 wait "$CHILD_PID"

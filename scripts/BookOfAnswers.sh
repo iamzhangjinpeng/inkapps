@@ -74,4 +74,5 @@ if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
     fi
 fi
 
+export GOGC=50 GOMEMLIMIT=64MiB
 "$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1

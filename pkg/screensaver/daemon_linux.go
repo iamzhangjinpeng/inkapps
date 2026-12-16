@@ -161,6 +161,10 @@ type RenderFunc func(w, h int) (*image.Gray, error)
 
 // RunDaemon runs the zero-polling LIPC screensaver daemon loop until signaled to exit.
 func RunDaemon(appID, appName string, render RenderFunc) error {
+	// Keep background daemon heap footprint tight on 512MB Kindle (no swap).
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(48 << 20)
+
 	isHandoff := false
 	if _, err := os.Stat(HandoffMarker); err == nil {
 		isHandoff = true
@@ -226,6 +230,8 @@ func RunDaemon(appID, appName string, render RenderFunc) error {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	debug.FreeOSMemory()
 
 	for {
 		select {

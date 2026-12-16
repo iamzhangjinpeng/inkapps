@@ -90,7 +90,10 @@ func RenderArtistWallpaper(fb *ui.FontBook, artwork image.Image, meta *Wallpaper
 	}
 
 	cw, ch := contentRect.Dx(), contentRect.Dy()
-	content := ui.NewCanvas(cw, ch, pal.info)
+	content := c
+	if isCard {
+		content = ui.NewCanvas(cw, ch, pal.info)
+	}
 
 	photoFrac := 0.725
 	if isCard {
@@ -220,7 +223,7 @@ func RenderArtistWallpaper(fb *ui.FontBook, artwork image.Image, meta *Wallpaper
 				copy(c.Img.Pix[dOff:dOff+(right-left)], content.Img.Pix[sOff:sOff+(right-left)])
 			}
 		}
-	} else {
+	} else if content != c {
 		copyGrayAt(c.Img, content.Img, contentRect.Min.X, contentRect.Min.Y)
 	}
 

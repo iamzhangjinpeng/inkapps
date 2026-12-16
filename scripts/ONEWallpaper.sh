@@ -30,7 +30,28 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 echo $$ > "$LOCK_DIR/pid"
 
+CLEANED=0
+prune_unused_tmp_bins() {
+    _skip="${1:-}"
+    for _b in /tmp/inkapps-bookofanswers /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-*.tmp; do
+        [ -f "$_b" ] || continue
+        [ -n "$_skip" ] && [ "$_b" = "$_skip" ] && continue
+        _inuse=0
+        for _p in /proc/[0-9]*/exe; do
+            _t=$(readlink "$_p" 2>/dev/null || true)
+            if [ "$_t" = "$_b" ]; then
+                _inuse=1
+                break
+            fi
+        done
+        [ "$_inuse" = "0" ] && rm -f "$_b" 2>/dev/null || true
+    done
+}
+
 cleanup() {
+    [ "$CLEANED" = "1" ] && return
+    CLEANED=1
+    prune_unused_tmp_bins ""
     rm -rf "$LOCK_DIR" 2>/dev/null || true
     if command -v xrefresh >/dev/null 2>&1; then
         DISPLAY=:0 xrefresh 2>/dev/null || true
@@ -41,7 +62,9 @@ cleanup() {
         eips "" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "missing binary: $BIN_SRC" > "$LOG_FILE" 2>&1
@@ -49,19 +72,7 @@ if [ ! -f "$BIN_SRC" ]; then
 fi
 
 # /mnt/us is mounted noexec on Kindle; reclaim unused /tmp binaries before staging
-for _b in /tmp/inkapps-bookofanswers /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-*.tmp; do
-    [ -f "$_b" ] || continue
-    [ "$_b" = "$BIN_RUN" ] && continue
-    _inuse=0
-    for _p in /proc/[0-9]*/exe; do
-        _t=$(readlink "$_p" 2>/dev/null || true)
-        if [ "$_t" = "$_b" ]; then
-            _inuse=1
-            break
-        fi
-    done
-    [ "$_inuse" = "0" ] && rm -f "$_b" 2>/dev/null || true
-done
+prune_unused_tmp_bins "$BIN_RUN"
 
 if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
     rm -f "$BIN_RUN" "$BIN_RUN.tmp" 2>/dev/null || true
@@ -72,4 +83,5 @@ if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
     fi
 fi
 
+export GOGC=50 GOMEMLIMIT=64MiB
 "$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1

@@ -32,6 +32,7 @@ type FontBook struct {
 	serifPath string
 	sansPath  string
 	faces     map[faceKey]font.Face
+	files     []*os.File
 }
 
 // LoadSystemFonts discovers Chinese-capable serif and sans fonts from Kindle built-in
@@ -45,15 +46,17 @@ func LoadSystemFonts() (*FontBook, error) {
 
 	// Optional explicit overrides
 	if p := strings.TrimSpace(os.Getenv("INK_SERIF_FONT")); p != "" {
-		if f, err := parseCJKFont(p); err == nil {
+		if f, fh, err := parseCJKFont(p); err == nil {
 			fb.serif = f
 			fb.serifPath = p
+			fb.files = append(fb.files, fh)
 		}
 	}
 	if p := strings.TrimSpace(os.Getenv("INK_SANS_FONT")); p != "" {
-		if f, err := parseCJKFont(p); err == nil {
+		if f, fh, err := parseCJKFont(p); err == nil {
 			fb.sans = f
 			fb.sansPath = p
+			fb.files = append(fb.files, fh)
 		}
 	}
 
@@ -88,11 +91,12 @@ func LoadSystemFonts() (*FontBook, error) {
 		if failed[path] {
 			return nil, fmt.Errorf("cached failure")
 		}
-		f, err := parseCJKFont(path)
+		f, fh, err := parseCJKFont(path)
 		if err != nil {
 			failed[path] = true
 			return nil, err
 		}
+		fb.files = append(fb.files, fh)
 		return f, nil
 	}
 
@@ -183,6 +187,10 @@ func (fb *FontBook) Close() {
 		_ = f.Close()
 	}
 	fb.faces = nil
+	for _, fh := range fb.files {
+		_ = fh.Close()
+	}
+	fb.files = nil
 }
 
 func collectFontPaths() []string {
@@ -253,33 +261,39 @@ func scoreSans(base string) int {
 	}
 }
 
-func parseCJKFont(path string) (*opentype.Font, error) {
-	data, err := os.ReadFile(path)
+// parseCJKFont streams the font via ParseReaderAt instead of os.ReadFile so the
+// 10-25 MB font file stays in evictable Linux page cache instead of Go heap RAM.
+func parseCJKFont(path string) (*opentype.Font, *os.File, error) {
+	fh, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".ttc" {
-		col, err := opentype.ParseCollection(data)
+		col, err := opentype.ParseCollectionReaderAt(fh)
 		if err != nil {
-			return nil, err
+			_ = fh.Close()
+			return nil, nil, err
 		}
 		for i := 0; i < col.NumFonts(); i++ {
 			f, err := col.Font(i)
 			if err == nil && hasCJKGlyphs(f) {
-				return f, nil
+				return f, fh, nil
 			}
 		}
-		return nil, fmt.Errorf("ttc %s has no CJK font", path)
+		_ = fh.Close()
+		return nil, nil, fmt.Errorf("ttc %s has no CJK font", path)
 	}
-	f, err := opentype.Parse(data)
+	f, err := opentype.ParseReaderAt(fh)
 	if err != nil {
-		return nil, err
+		_ = fh.Close()
+		return nil, nil, err
 	}
 	if !hasCJKGlyphs(f) {
-		return nil, fmt.Errorf("font %s lacks CJK glyphs", path)
+		_ = fh.Close()
+		return nil, nil, fmt.Errorf("font %s lacks CJK glyphs", path)
 	}
-	return f, nil
+	return f, fh, nil
 }
 
 func hasCJKGlyphs(f *opentype.Font) bool {

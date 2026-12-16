@@ -391,15 +391,38 @@ func validateJPEGBytes(data []byte) error {
 }
 
 func isValidJPEGFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() < minJPEGBytes || info.Size() > maxJPEGBytes {
-		return false
-	}
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	return validateJPEGBytes(b) == nil
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || info.Size() < minJPEGBytes || info.Size() > maxJPEGBytes {
+		return false
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil || hdr[0] != 0xFF || hdr[1] != 0xD8 {
+		return false
+	}
+	tailLen := int64(64)
+	if info.Size() < tailLen {
+		tailLen = info.Size()
+	}
+	tail := make([]byte, tailLen)
+	if _, err := f.Seek(-tailLen, io.SeekEnd); err != nil {
+		return false
+	}
+	if _, err := io.ReadFull(f, tail); err != nil || !bytes.Contains(tail, []byte{0xFF, 0xD9}) {
+		return false
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return false
+	}
+	return cfg.Width > 0 && cfg.Height > 0 && cfg.Width <= maxEdge && cfg.Height <= maxEdge && cfg.Width*cfg.Height <= maxPixels
 }
 
 func (s *DanXiangStore) cleanupOldImages(keepDate string) {

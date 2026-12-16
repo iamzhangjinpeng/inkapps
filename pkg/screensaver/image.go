@@ -69,13 +69,11 @@ func RenderImageToGray(src image.Image, dstW, dstH int, fitMode string, dither b
 		return out
 	}
 
-	rgba := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	// White canvas background for contain mode or transparent PNGs
-	for i := 0; i < len(rgba.Pix); i += 4 {
-		rgba.Pix[i] = 0xFF
-		rgba.Pix[i+1] = 0xFF
-		rgba.Pix[i+2] = 0xFF
-		rgba.Pix[i+3] = 0xFF
+	// Scale directly into a white-filled *image.Gray to avoid a 6.2 MB full-screen RGBA intermediate buffer.
+	// Go's color.GrayModel uses ITU-R BT.601 luma and xdraw.Over composites transparent PNGs over white.
+	gray := image.NewGray(image.Rect(0, 0, dstW, dstH))
+	for i := range gray.Pix {
+		gray.Pix[i] = 0xFF
 	}
 
 	var srcRect image.Rectangle
@@ -117,21 +115,7 @@ func RenderImageToGray(src image.Image, dstW, dstH int, fitMode string, dither b
 		}
 	}
 
-	xdraw.BiLinear.Scale(rgba, dstRect, src, srcRect, xdraw.Over, nil)
-
-	gray := image.NewGray(image.Rect(0, 0, dstW, dstH))
-	for y := 0; y < dstH; y++ {
-		rOff := y * rgba.Stride
-		gOff := y * gray.Stride
-		for x := 0; x < dstW; x++ {
-			p := rOff + x*4
-			r := uint32(rgba.Pix[p])
-			g := uint32(rgba.Pix[p+1])
-			b := uint32(rgba.Pix[p+2])
-			// ITU-R BT.601 luma
-			gray.Pix[gOff+x] = uint8((299*r + 587*g + 114*b + 500) / 1000)
-		}
-	}
+	xdraw.BiLinear.Scale(gray, dstRect, src, srcRect, xdraw.Over, nil)
 
 	if dither {
 		Dither16(gray)
