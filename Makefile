@@ -1,5 +1,5 @@
 APP := bookofanswers
-APPS := bookofanswers localss danxiangli onepage artistwallpaper wifitransfer
+APPS := bookofanswers localss danxiangli onepage artistwallpaper wifitransfer inkclock
 DIST := dist
 PREVIEW := preview
 KINDLE ?= /Volumes/Kindle
@@ -7,11 +7,11 @@ KINDLE ?= /Volumes/Kindle
 # Avoid GOROOT mismatch when Homebrew go coexists with an older /usr/local/go
 unexport GOROOT
 
-.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer clean
+.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock clean
 
 all: build-all
 
-build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer
+build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock
 
 build-kindle:
 	@mkdir -p $(DIST)
@@ -49,6 +49,12 @@ build-wifitransfer:
 		go build -trimpath -ldflags="-s -w" -o $(DIST)/wifitransfer ./apps/wifitransfer
 	@ls -lh $(DIST)/wifitransfer
 
+build-inkclock:
+	@mkdir -p $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
+		go build -trimpath -ldflags="-s -w" -o $(DIST)/inkclock ./apps/inkclock
+	@ls -lh $(DIST)/inkclock
+
 preview:
 	@mkdir -p $(PREVIEW)
 	go run ./apps/bookofanswers -preview-dir $(PREVIEW)
@@ -57,11 +63,12 @@ preview:
 	go run ./apps/onepage -preview-dir $(PREVIEW)
 	go run ./apps/artistwallpaper -preview-dir $(PREVIEW)
 	go run ./apps/wifitransfer -preview-dir $(PREVIEW)
+	go run ./apps/inkclock -preview-dir $(PREVIEW)
 
 test:
 	go test ./...
 
-deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer
+deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock
 	@sync
 
 deploy-usb: build-kindle
@@ -130,6 +137,17 @@ deploy-wifitransfer: build-wifitransfer
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
 	@echo "Deployed wifitransfer (无线快传) to $(KINDLE)."
 
+deploy-inkclock: build-inkclock
+	@if [ ! -d "$(KINDLE)/documents" ]; then \
+		echo "Error: Kindle not mounted at $(KINDLE)"; exit 1; \
+	fi
+	@mkdir -p "$(KINDLE)/inkapps/bin" "$(KINDLE)/inkapps/inkclock"
+	COPYFILE_DISABLE=1 cp -f "$(DIST)/inkclock" "$(KINDLE)/inkapps/bin/inkclock"
+	COPYFILE_DISABLE=1 cp -f "scripts/InkClock.sh" "$(KINDLE)/documents/InkClock.sh"
+	@rm -rf "$(KINDLE)/documents/InkClock.sh.sdr" "$(KINDLE)/documents/._InkClock.sh"
+	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
+	@echo "Deployed inkclock (墨水时钟) to $(KINDLE)."
+
 release-zips: build-all
 	@rm -rf $(DIST)/release $(DIST)/stage
 	@mkdir -p $(DIST)/release
@@ -149,6 +167,7 @@ release-zips: build-all
 	pack "ONEWallpaper" "onepage" "ONEWallpaper.sh" ""; \
 	pack "RockCover" "artistwallpaper" "ArtistWallpaper.sh" ""; \
 	pack "WiFiTransfer" "wifitransfer" "WiFiTransfer.sh" "screensavers"; \
+	pack "InkClock" "inkclock" "InkClock.sh" ""; \
 	rm -rf $(DIST)/stage; \
 	(cd $(DIST)/release && (sha256sum *.zip 2>/dev/null || shasum -a 256 *.zip) > SHA256SUMS.txt)
 	@ls -lh $(DIST)/release/
