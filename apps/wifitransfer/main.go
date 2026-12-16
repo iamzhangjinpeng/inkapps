@@ -159,6 +159,10 @@ drainInit:
 			fmt.Fprintln(os.Stderr, "wifitransfer: power key pressed, closing server and exiting")
 			return
 		case <-idleCh:
+			if srv.ActiveUploads() > 0 {
+				resetIdle()
+				continue
+			}
 			fmt.Fprintln(os.Stderr, "wifitransfer: idle timeout reached, closing server and exiting")
 			return
 		case <-eventCh:

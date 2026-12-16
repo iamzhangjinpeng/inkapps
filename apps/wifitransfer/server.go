@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -67,9 +68,10 @@ type TransferServer struct {
 	port       int
 	fwOpened   bool
 
-	mu       sync.Mutex
-	history  []TransferEvent
-	onChange func(ev TransferEvent)
+	mu            sync.Mutex
+	history       []TransferEvent
+	activeUploads atomic.Int32
+	onChange      func(ev TransferEvent)
 }
 
 type DirOption struct {
@@ -141,6 +143,13 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 		_ = ts.srv.Serve(ln)
 	}()
 	return ts, nil
+}
+
+func (ts *TransferServer) ActiveUploads() int32 {
+	if ts == nil {
+		return 0
+	}
+	return ts.activeUploads.Load()
 }
 
 func (ts *TransferServer) URL() string {
@@ -240,6 +249,8 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
+	ts.activeUploads.Add(1)
+	defer ts.activeUploads.Add(-1)
 	mode := r.URL.Query().Get("tab")
 	if mode != ModePhotos {
 		mode = ModeBooks
