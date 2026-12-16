@@ -196,7 +196,7 @@ func RenderScreen(
 	return layout
 }
 
-// RenderCoverIcon draws a crisp phone-app-style Wi-Fi transfer icon cover for "无线快传".
+// RenderCoverIcon draws a minimalist, anti-aliased AirDrop-style wireless transfer cover for "无线快传".
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
 		bgCanvas   uint8 = 0xF4
@@ -221,34 +221,90 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	c.FillRoundedRect(iconX, iconY+max(4, h*10/900), iconSz, iconSz, iconRad, shadowGray)
 	c.FillRoundedRect(iconX, iconY, iconSz, iconSz, iconRad, iconDark)
 
-	// Draw crisp white Wi-Fi arcs (top) + up-arrow transfer glyph (bottom) inside the dark rounded square
-	icx := cx
-	icy := iconY + iconSz*54/100
-	stroke := max(6, iconSz/18)
+	// 2x2 supersampled AirDrop-style concentric open arcs with rounded end-caps + sleek bottom upward chevron
+	fcx := float64(cx)
+	fcy := float64(iconY) + float64(iconSz)*0.485
+	scaleR := float64(iconSz)
+	strokeHalf := scaleR * 0.036
 
-	// Two Wi-Fi signal arcs above center
-	drawUpperArc(c, icx, icy+iconSz/10, iconSz*34/100, stroke, grayWhite)
-	drawUpperArc(c, icx, icy+iconSz/10, iconSz*22/100, stroke, grayWhite)
+	// Three concentric rings opening at the bottom (gap ±36° around +90° downward)
+	radii := []float64{scaleR * 0.34, scaleR * 0.23, scaleR * 0.12}
+	gapHalf := 38.0 * math.Pi / 180.0
+	dotR := scaleR * 0.044
 
-	// Upward transfer arrow below the arcs
-	arrX := icx
-	arrTop := icy - iconSz*4/100
-	arrBot := iconY + iconSz*78/100
-	stemW := max(8, iconSz/14)
-	c.FillRect(arrX-stemW/2, arrTop+stemW, stemW, arrBot-arrTop-stemW, grayWhite)
+	// Sleek upward chevron nestled cleanly in the bottom opening
+	chevApexX := fcx
+	chevApexY := fcy + scaleR*0.165
+	chevSpanX := scaleR * 0.115
+	chevSpanY := scaleR * 0.105
+	chevHalf := scaleR * 0.034
 
-	headW := iconSz * 26 / 100
-	headH := iconSz * 16 / 100
-	for dy := 0; dy < headH; dy++ {
-		half := (dy * (headW / 2)) / max(1, headH-1)
-		c.FillRect(arrX-half, arrTop+dy, 2*half+1, 1, grayWhite)
+	b := c.Img.Bounds()
+	for y := iconY + 4; y < iconY+iconSz-4; y++ {
+		if y < b.Min.Y || y >= b.Max.Y {
+			continue
+		}
+		for x := iconX + 4; x < iconX+iconSz-4; x++ {
+			if x < b.Min.X || x >= b.Max.X {
+				continue
+			}
+			hits := 0
+			for sy := 0; sy < 2; sy++ {
+				for sx := 0; sx < 2; sx++ {
+					px := float64(x) + 0.25 + 0.5*float64(sx)
+					py := float64(y) + 0.25 + 0.5*float64(sy)
+					dx := px - fcx
+					dy := py - fcy
+					dist := math.Hypot(dx, dy)
+
+					inside := dist <= dotR
+					if !inside {
+						ang := math.Atan2(dy, dx) // +pi/2 is straight down
+						// Signed angular distance from +pi/2 (straight down)
+						diff := math.Abs(ang - math.Pi/2)
+						for _, r := range radii {
+							if diff >= gapHalf {
+								if math.Abs(dist-r) <= strokeHalf {
+									inside = true
+									break
+								}
+							} else {
+								// Rounded end-caps at +pi/2 ± gapHalf
+								for _, sign := range []float64{-1, 1} {
+									capAng := math.Pi/2 + sign*gapHalf
+									ex := fcx + r*math.Cos(capAng)
+									ey := fcy + r*math.Sin(capAng)
+									if math.Hypot(px-ex, py-ey) <= strokeHalf {
+										inside = true
+										break
+									}
+								}
+								if inside {
+									break
+								}
+							}
+						}
+					}
+					if !inside {
+						// Left and right legs of sleek rounded upward chevron
+						d1 := distPointToSegment(px, py, chevApexX, chevApexY, chevApexX-chevSpanX, chevApexY+chevSpanY)
+						d2 := distPointToSegment(px, py, chevApexX, chevApexY, chevApexX+chevSpanX, chevApexY+chevSpanY)
+						if d1 <= chevHalf || d2 <= chevHalf {
+							inside = true
+						}
+					}
+					if inside {
+						hits++
+					}
+				}
+			}
+			if hits > 0 {
+				t := float64(hits) / 4.0
+				v := uint8(math.Round(float64(iconDark) + t*float64(grayWhite-iconDark)))
+				c.Img.SetGray(x, y, color.Gray{Y: v})
+			}
+		}
 	}
-
-	// Bottom horizontal tray bar
-	barW := iconSz * 44 / 100
-	barH := max(6, iconSz/22)
-	barY := iconY + iconSz*82/100
-	c.FillRoundedRect(icx-barW/2, barY, barW, barH, barH/2, grayWhite)
 
 	titleFace := ui.MustFace(fb, ui.FontSans, w*64/600)
 	title := "无线快传"
@@ -265,30 +321,21 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	return c
 }
 
-func drawUpperArc(c *ui.Canvas, cx, cy, r, thick int, col uint8) {
-	rOut := float64(r) + float64(thick)/2.0
-	rIn := float64(r) - float64(thick)/2.0
-	if rIn < 1 {
-		rIn = 1
+func distPointToSegment(px, py, ax, ay, bx, by float64) float64 {
+	abx, aby := bx-ax, by-ay
+	apx, apy := px-ax, py-ay
+	lenSq := abx*abx + aby*aby
+	if lenSq <= 1e-9 {
+		return math.Hypot(apx, apy)
 	}
-	bound := int(math.Ceil(rOut)) + 1
-	for dy := -bound; dy <= 0; dy++ {
-		for dx := -bound; dx <= bound; dx++ {
-			dist := math.Hypot(float64(dx), float64(dy))
-			if dist < rIn || dist > rOut {
-				continue
-			}
-			// Restrict to upper 90-degree cone (-135° to -45°)
-			angle := math.Atan2(float64(dy), float64(dx))
-			if angle >= -3*math.Pi/4 && angle <= -math.Pi/4 {
-				px, py := cx+dx, cy+dy
-				b := c.Img.Bounds()
-				if px >= b.Min.X && px < b.Max.X && py >= b.Min.Y && py < b.Max.Y {
-					c.Img.SetGray(px, py, color.Gray{Y: col})
-				}
-			}
-		}
+	t := (apx*abx + apy*aby) / lenSq
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
 	}
+	cx, cy := ax+t*abx, ay+t*aby
+	return math.Hypot(px-cx, py-cy)
 }
 
 func truncateToWidth(face font.Face, s string, maxW int) string {
