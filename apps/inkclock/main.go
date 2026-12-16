@@ -39,15 +39,19 @@ func mapPhysicalTouch(px, py, physW, physH int, landscape bool) image.Point {
 }
 
 func nextMinuteDelay(now time.Time) time.Duration {
-	next := now.Truncate(time.Minute).Add(time.Minute)
+	next := now.Truncate(time.Minute).Add(time.Minute + 50*time.Millisecond)
 	d := next.Sub(now)
-	if d < 100*time.Millisecond {
-		d += time.Minute
+	if d < 50*time.Millisecond {
+		return 50 * time.Millisecond
 	}
 	return d
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	dataDir := flag.String("data-dir", "/mnt/us/inkapps/inkclock", "directory for config.json")
 	fbDev := flag.String("fb", "/dev/fb0", "Linux framebuffer device")
 	touchDev := flag.String("touch", "", "Linux evdev touchscreen device (auto-detect if empty)")
@@ -62,29 +66,29 @@ func main() {
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "inkclock: font init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer fb.Close()
 
 	if *previewDir != "" {
 		if err := runPreview(fb, *previewDir, *previewW, *previewH); err != nil {
 			fmt.Fprintf(os.Stderr, "inkclock: preview failed: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	disp, err := epd.Open(*fbDev)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "inkclock: display init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer disp.Close()
 
 	touch, err := input.OpenTouch(*touchDev, disp.Width(), disp.Height())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "inkclock: touch init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer touch.Close()
 
@@ -108,14 +112,14 @@ func main() {
 
 	redraw := func(full bool) *ScreenLayout {
 		physW, physH := disp.Width(), disp.Height()
-		landscape := store.Orientation() == OrientLandscape
+		needRotate := (store.Orientation() == OrientLandscape) != (physW > physH)
 		logW, logH := physW, physH
-		if landscape {
+		if needRotate {
 			logW, logH = physH, physW
 		}
 		layout := RenderClockScreen(fb, logW, logH, time.Now(), store, pomo, ReadBatteryPercent(), showMenu)
 		img := layout.Canvas.Img
-		if landscape {
+		if needRotate {
 			img = screensaver.Rotate90CW(img)
 		}
 		mode := epd.RefreshPartial
@@ -181,10 +185,10 @@ drainInit:
 	for {
 		select {
 		case <-sigCh:
-			return
+			return 0
 		case <-powerCh:
 			fmt.Fprintln(os.Stderr, "inkclock: power key pressed, exiting cleanly")
-			return
+			return 2
 		case <-tickCh:
 			now := time.Now()
 			full := false
@@ -193,7 +197,7 @@ drainInit:
 				if completedWork {
 					store.IncrementCompleted()
 				}
-				if completedPhase {
+				if completedPhase || (partialTicks >= 30 && pomo.Remaining > 10*time.Second) {
 					full = true
 				}
 			} else if now.Minute() == 0 || partialTicks >= 30 {
@@ -204,12 +208,14 @@ drainInit:
 			scheduleTick()
 		case ev, ok := <-touch.Events():
 			if !ok {
-				return
+				return 0
 			}
 			if ev.Kind != input.EventTap {
 				continue
 			}
-			pt := mapPhysicalTouch(ev.X, ev.Y, disp.Width(), disp.Height(), store.Orientation() == OrientLandscape)
+			physW, physH := disp.Width(), disp.Height()
+			needRotate := (store.Orientation() == OrientLandscape) != (physW > physH)
+			pt := mapPhysicalTouch(ev.X, ev.Y, physW, physH, needRotate)
 
 			if showMenu {
 				handled := false
@@ -241,7 +247,7 @@ drainInit:
 						case "close_menu":
 							showMenu = false
 						case "exit":
-							return
+							return 0
 						}
 						layout = redraw(true)
 						scheduleTick()
@@ -256,11 +262,11 @@ drainInit:
 			}
 
 			if pt.In(layout.ExitRect) {
-				return
+				return 0
 			}
 			if pt.In(layout.MenuRect) {
 				showMenu = true
-				layout = redraw(false)
+				layout = redraw(store.Theme() == ThemeDark)
 				continue
 			}
 			for _, hit := range layout.ActionHits {

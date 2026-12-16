@@ -38,6 +38,7 @@ func RenderScreen(
 	booksDir string,
 	photosDir string,
 	history []TransferEvent,
+	totalUploads int,
 	errMsg string,
 ) *ScreenLayout {
 	scale := func(dp int) int {
@@ -149,13 +150,7 @@ func RenderScreen(
 	cy += scale(12)
 
 	// Live transfer history
-	uploadCount := 0
-	for _, ev := range history {
-		if ev.Action == "upload" {
-			uploadCount++
-		}
-	}
-	logHdr := fmt.Sprintf("本次传输记录（已接收 %d 个文件）", uploadCount)
+	logHdr := fmt.Sprintf("本次传输记录（已接收 %d 个文件）", totalUploads)
 	c.DrawText(bodyFace, logHdr, cx, cy, grayBlack, 1)
 	cy += bodyFace.Metrics().Height.Ceil() + scale(10)
 

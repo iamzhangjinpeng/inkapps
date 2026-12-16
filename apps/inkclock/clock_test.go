@@ -89,8 +89,13 @@ func TestPomodoroStateMachine(t *testing.T) {
 
 func TestNextMinuteDelay(t *testing.T) {
 	t0 := time.Date(2026, 12, 16, 10, 42, 15, 0, beijingLoc)
-	if d := nextMinuteDelay(t0); d != 45*time.Second {
-		t.Errorf("nextMinuteDelay = %v, want 45s", d)
+	if d := nextMinuteDelay(t0); d != 45*time.Second+50*time.Millisecond {
+		t.Errorf("nextMinuteDelay = %v, want 45.05s", d)
+	}
+	// 50ms before minute boundary must NOT skip an entire minute
+	tEdge := time.Date(2026, 12, 16, 10, 41, 59, int(950*time.Millisecond), beijingLoc)
+	if d := nextMinuteDelay(tEdge); d != 100*time.Millisecond {
+		t.Errorf("nextMinuteDelay at :59.950 = %v, want 100ms", d)
 	}
 }
 

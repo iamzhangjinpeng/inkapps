@@ -227,17 +227,23 @@ button{cursor:pointer}
 
 <script>
 (function(){
+  function storageGet(k, def){ try{ const v = localStorage.getItem(k); return v === null ? def : v; }catch(_){ return def; } }
+  function storageSet(k, v){ try{ localStorage.setItem(k, v); }catch(_){} }
+
   const state = {
     info: { booksPath: 'documents', photosPath: 'screensavers' },
     path: '',
     items: [],
     breadcrumbs: [],
-    safe: localStorage.getItem('wt_safe') !== '0',
-    view: localStorage.getItem('wt_view') || 'list',
-    sort: localStorage.getItem('wt_sort') || 'name_asc',
+    safe: storageGet('wt_safe', '1') !== '0',
+    view: storageGet('wt_view', 'list'),
+    sort: storageGet('wt_sort', 'name_asc'),
     query: '',
-    theme: localStorage.getItem('wt_theme') || (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light'),
+    theme: storageGet('wt_theme', '') || (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light'),
     uploadOpen: false,
+    loadSeq: 0,
+    activeBatches: 0,
+    hideQueueTimer: null,
   };
 
   const $ = id => document.getElementById(id);
@@ -378,10 +384,17 @@ button{cursor:pointer}
   }
 
   async function loadDir(p){
+    const target = p || '';
+    const seq = ++state.loadSeq;
     try{
-      const r = await fetch('/api/list?path='+encodeURIComponent(p||'')+'&safe='+(state.safe?'1':'0'));
+      const r = await fetch('/api/list?path='+encodeURIComponent(target)+'&safe='+(state.safe?'1':'0'));
       const d = await r.json();
+      if(seq !== state.loadSeq) return;
       if(!d.ok){ showToast(d.error || '加载失败'); return; }
+      if(state.path !== (d.path || '')){
+        state.query = '';
+        $('searchInput').value = '';
+      }
       state.path = d.path || '';
       state.items = d.items || [];
       state.breadcrumbs = d.breadcrumbs || [];
@@ -390,7 +403,7 @@ button{cursor:pointer}
       renderCrumbs();
       renderItems();
     }catch(err){
-      showToast('连接 Kindle 失败，请检查 Wi-Fi');
+      if(seq === state.loadSeq) showToast('连接 Kindle 失败，请检查 Wi-Fi');
     }
   }
 
@@ -438,13 +451,23 @@ button{cursor:pointer}
     );
     $('shClose').onclick = $('renCancel').onclick = closeSheet;
     const inp = $('renInput'); inp.focus(); inp.select();
+    let busy = false;
     const submit = async () => {
       const newName = inp.value.trim();
-      if(!newName) return;
-      const r = await fetch('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:it.path, newName})});
-      const d = await r.json();
-      if(!d.ok){ showToast(d.error || '重命名失败'); return; }
-      closeSheet(); showToast('已重命名为 ' + d.name); loadDir(state.path);
+      if(!newName || busy) return;
+      busy = true;
+      $('renOk').disabled = true;
+      try{
+        const r = await fetch('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:it.path, newName})});
+        const d = await r.json();
+        if(!d.ok){ showToast(d.error || '重命名失败'); return; }
+        closeSheet(); showToast('已重命名为 ' + d.name); loadDir(state.path);
+      }catch(_){
+        showToast('网络异常，重命名失败');
+      }finally{
+        busy = false;
+        if($('renOk')) $('renOk').disabled = false;
+      }
     };
     $('renOk').onclick = submit;
     inp.onkeydown = e => { if(e.key==='Enter') submit(); };
@@ -457,11 +480,22 @@ button{cursor:pointer}
       '<div class="row2"><button class="btn" id="delCancel" type="button">取消</button><button class="btn btn-danger" id="delOk" type="button">确认删除</button></div>'
     );
     $('shClose').onclick = $('delCancel').onclick = closeSheet;
+    let busy = false;
     $('delOk').onclick = async () => {
-      const r = await fetch('/api/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:it.path})});
-      const d = await r.json();
-      if(!d.ok){ showToast(d.error || '删除失败'); return; }
-      closeSheet(); showToast('已删除 ' + it.name); loadDir(state.path);
+      if(busy) return;
+      busy = true;
+      $('delOk').disabled = true;
+      try{
+        const r = await fetch('/api/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:it.path})});
+        const d = await r.json();
+        if(!d.ok){ showToast(d.error || '删除失败'); return; }
+        closeSheet(); showToast('已删除 ' + it.name); loadDir(state.path);
+      }catch(_){
+        showToast('网络异常，删除失败');
+      }finally{
+        busy = false;
+        if($('delOk')) $('delOk').disabled = false;
+      }
     };
   }
 
@@ -473,13 +507,23 @@ button{cursor:pointer}
     );
     $('shClose').onclick = $('mkCancel').onclick = closeSheet;
     const inp = $('mkInput'); inp.focus();
+    let busy = false;
     const submit = async () => {
       const name = inp.value.trim();
-      if(!name) return;
-      const r = await fetch('/api/mkdir', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:state.path, name})});
-      const d = await r.json();
-      if(!d.ok){ showToast(d.error || '创建失败'); return; }
-      closeSheet(); showToast('已创建 ' + d.name); loadDir(state.path);
+      if(!name || busy) return;
+      busy = true;
+      $('mkOk').disabled = true;
+      try{
+        const r = await fetch('/api/mkdir', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:state.path, name})});
+        const d = await r.json();
+        if(!d.ok){ showToast(d.error || '创建失败'); return; }
+        closeSheet(); showToast('已创建 ' + d.name); loadDir(state.path);
+      }catch(_){
+        showToast('网络异常，创建失败');
+      }finally{
+        busy = false;
+        if($('mkOk')) $('mkOk').disabled = false;
+      }
     };
     $('mkOk').onclick = submit;
     inp.onkeydown = e => { if(e.key==='Enter') submit(); };
@@ -489,59 +533,68 @@ button{cursor:pointer}
   async function uploadFiles(fileList){
     const files = Array.from(fileList || []);
     if(!files.length) return;
+    const targetPath = state.path;
     const q = $('queue');
+    clearTimeout(state.hideQueueTimer);
+    if(state.activeBatches === 0) q.innerHTML = '';
     q.classList.add('open');
-    q.innerHTML = '';
+    state.activeBatches++;
 
     let okCount = 0;
-    for(let i=0; i<files.length; i++){
-      const f = files[i];
-      const row = document.createElement('div');
-      row.className = 'q-item';
-      row.innerHTML = '<div class="q-top"><span class="q-name">'+esc(f.webkitRelativePath || f.name)+'</span><span class="q-stat">0%</span></div><div class="q-bar"><i></i></div>';
-      q.appendChild(row);
-      const stat = row.querySelector('.q-stat');
-      const bar = row.querySelector('.q-bar');
-      const fill = row.querySelector('.q-bar i');
+    try{
+      for(let i=0; i<files.length; i++){
+        const f = files[i];
+        const row = document.createElement('div');
+        row.className = 'q-item';
+        row.innerHTML = '<div class="q-top"><span class="q-name">'+esc(f.webkitRelativePath || f.name)+'</span><span class="q-stat">0%</span></div><div class="q-bar"><i></i></div>';
+        q.appendChild(row);
+        const stat = row.querySelector('.q-stat');
+        const bar = row.querySelector('.q-bar');
+        const fill = row.querySelector('.q-bar i');
 
-      const ok = await new Promise(resolve => {
-        const fd = new FormData();
-        if(f.webkitRelativePath) fd.append('relpath', f.webkitRelativePath);
-        fd.append('file', f, f.name);
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/upload?path=' + encodeURIComponent(state.path));
-        xhr.upload.onprogress = e => {
-          if(e.lengthComputable){
-            const pct = Math.round((e.loaded/e.total)*100);
-            fill.style.width = pct + '%';
-            stat.textContent = pct + '%';
-          }
-        };
-        xhr.onload = () => {
-          try{
-            const res = JSON.parse(xhr.responseText || '{}');
-            if(xhr.status === 200 && res.ok){
-              fill.style.width = '100%';
-              bar.classList.add('done');
-              stat.textContent = '完成';
-              resolve(true);
-              return;
+        const ok = await new Promise(resolve => {
+          const fd = new FormData();
+          if(f.webkitRelativePath) fd.append('relpath', f.webkitRelativePath);
+          fd.append('file', f, f.name);
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/api/upload?path=' + encodeURIComponent(targetPath));
+          xhr.upload.onprogress = e => {
+            if(e.lengthComputable){
+              const pct = Math.round((e.loaded/e.total)*100);
+              fill.style.width = pct + '%';
+              stat.textContent = pct + '%';
             }
-            bar.classList.add('err');
-            stat.textContent = res.error || '失败';
-            resolve(false);
-          }catch(_){
-            bar.classList.add('err'); stat.textContent = '失败'; resolve(false);
-          }
-        };
-        xhr.onerror = () => { bar.classList.add('err'); stat.textContent = '网络中断'; resolve(false); };
-        xhr.send(fd);
-      });
-      if(ok) okCount++;
+          };
+          xhr.onload = () => {
+            try{
+              const res = JSON.parse(xhr.responseText || '{}');
+              if(xhr.status === 200 && res.ok){
+                fill.style.width = '100%';
+                bar.classList.add('done');
+                stat.textContent = '完成';
+                resolve(true);
+                return;
+              }
+              bar.classList.add('err');
+              stat.textContent = res.error || '失败';
+              resolve(false);
+            }catch(_){
+              bar.classList.add('err'); stat.textContent = '失败'; resolve(false);
+            }
+          };
+          xhr.onerror = () => { bar.classList.add('err'); stat.textContent = '网络中断'; resolve(false); };
+          xhr.send(fd);
+        });
+        if(ok) okCount++;
+      }
+      showToast('上传完成：成功 ' + okCount + ' / ' + files.length + ' 个');
+      if(state.path === targetPath) loadDir(state.path);
+    }finally{
+      state.activeBatches--;
+      if(state.activeBatches === 0){
+        state.hideQueueTimer = setTimeout(()=>{ if(state.activeBatches === 0) q.classList.remove('open'); }, 3000);
+      }
     }
-    showToast('上传完成：成功 ' + okCount + ' / ' + files.length + ' 个');
-    loadDir(state.path);
-    setTimeout(()=>{ if(okCount === files.length) q.classList.remove('open'); }, 3000);
   }
 
   /* Bind controls */
@@ -552,21 +605,21 @@ button{cursor:pointer}
   $('btnNewFolder').onclick = openMkdirSheet;
   $('btnView').onclick = () => {
     state.view = state.view === 'list' ? 'grid' : 'list';
-    localStorage.setItem('wt_view', state.view);
+    storageSet('wt_view', state.view);
     applyTheme(); renderItems();
   };
   $('btnTheme').onclick = () => {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem('wt_theme', state.theme);
+    storageSet('wt_theme', state.theme);
     applyTheme();
   };
   $('btnSafe').onclick = () => {
     state.safe = !state.safe;
-    localStorage.setItem('wt_safe', state.safe ? '1' : '0');
+    storageSet('wt_safe', state.safe ? '1' : '0');
     applyTheme(); loadDir(state.path);
   };
   $('searchInput').oninput = e => { state.query = e.target.value; renderItems(); };
-  $('sortSel').onchange = e => { state.sort = e.target.value; localStorage.setItem('wt_sort', state.sort); renderItems(); };
+  $('sortSel').onchange = e => { state.sort = e.target.value; storageSet('wt_sort', state.sort); renderItems(); };
 
   $('btnPickFiles').onclick = () => $('fileInput').click();
   $('btnPickFolder').onclick = () => $('folderInput').click();

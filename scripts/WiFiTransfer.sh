@@ -32,7 +32,21 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 echo $$ > "$LOCK_DIR/pid"
 
+CHILD_PID=""
+CLEANED=0
+PREV_SS=$(lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null || echo 0)
+
 cleanup() {
+    [ "$CLEANED" = "1" ] && return
+    CLEANED=1
+    if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+    fi
+    if [ "$PREV_SS" = "0" ]; then
+        lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
+    fi
+    iptables -D INPUT -p tcp --dport 8898 -j ACCEPT 2>/dev/null || true
     rm -rf "$LOCK_DIR" 2>/dev/null || true
     if command -v xrefresh >/dev/null 2>&1; then
         DISPLAY=:0 xrefresh 2>/dev/null || true
@@ -43,7 +57,9 @@ cleanup() {
         eips "" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "missing binary: $BIN_SRC" > "$LOG_FILE" 2>&1
@@ -59,4 +75,6 @@ if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
     fi
 fi
 
-"$BIN_RUN" -books-dir "$BOOKS_DIR" -photos-dir "$PHOTOS_DIR" > "$LOG_FILE" 2>&1
+"$BIN_RUN" -books-dir "$BOOKS_DIR" -photos-dir "$PHOTOS_DIR" > "$LOG_FILE" 2>&1 &
+CHILD_PID=$!
+wait "$CHILD_PID"

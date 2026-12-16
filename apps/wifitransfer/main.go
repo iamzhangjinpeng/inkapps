@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"image"
@@ -107,10 +108,12 @@ func main() {
 
 	redraw := func(full bool) *ScreenLayout {
 		var hist []TransferEvent
+		totalUploads := 0
 		if srv != nil {
 			hist = srv.History()
+			totalUploads = srv.TotalUploads()
 		}
-		layout := RenderScreen(fb, disp.Width(), disp.Height(), srv.URL(), *booksDir, resolvedPhotosDir, hist, srvErr)
+		layout := RenderScreen(fb, disp.Width(), disp.Height(), srv.URL(), *booksDir, resolvedPhotosDir, hist, totalUploads, srvErr)
 		mode := epd.RefreshPartial
 		if full {
 			mode = epd.RefreshFull
@@ -165,13 +168,22 @@ drainInit:
 			fmt.Fprintln(os.Stderr, "wifitransfer: power key pressed, closing server and exiting")
 			return
 		case <-idleCh:
-			if srv.ActiveUploads() > 0 {
+			if srv.ActiveUploads() > 0 || (*idleTimeout > 0 && time.Since(srv.LastActivity()) < *idleTimeout) {
 				resetIdle()
 				continue
 			}
 			fmt.Fprintln(os.Stderr, "wifitransfer: idle timeout reached, closing server and exiting")
 			return
 		case <-eventCh:
+			// Coalesce burst upload/action events into a single e-ink redraw.
+		drainEvents:
+			for {
+				select {
+				case <-eventCh:
+				default:
+					break drainEvents
+				}
+			}
 			resetIdle()
 			layout = redraw(false)
 		case ev, ok := <-touch.Events():
@@ -216,8 +228,8 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		name string
 		img  *image.Gray
 	}{
-		{"wifitransfer-main.png", RenderScreen(fb, w, h, "http://192.168.1.42:8898", "/mnt/us/documents", "/mnt/us/screensavers", sampleHist, "").Canvas.Img},
-		{"wifitransfer-offline.png", RenderScreen(fb, w, h, "", "/mnt/us/documents", "/mnt/us/screensavers", nil, "未检测到局域网 Wi-Fi IP，请先连接 Wi-Fi").Canvas.Img},
+		{"wifitransfer-main.png", RenderScreen(fb, w, h, "http://192.168.1.42:8898", "/mnt/us/documents", "/mnt/us/screensavers", sampleHist, 2, "").Canvas.Img},
+		{"wifitransfer-offline.png", RenderScreen(fb, w, h, "", "/mnt/us/documents", "/mnt/us/screensavers", nil, 0, "未检测到局域网 Wi-Fi IP，请先连接 Wi-Fi").Canvas.Img},
 		{"wifitransfer-cover.png", RenderCoverIcon(fb, 600, 900).Img},
 	}
 	for _, s := range samples {
@@ -239,11 +251,16 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 func setPreventScreenSaver(prevent bool) {
 	lipc, err := exec.LookPath("lipc-set-prop")
 	if err != nil {
-		return
+		if _, stErr := os.Stat("/usr/bin/lipc-set-prop"); stErr != nil {
+			return
+		}
+		lipc = "/usr/bin/lipc-set-prop"
 	}
 	val := "0"
 	if prevent {
 		val = "1"
 	}
-	_ = exec.Command(lipc, "com.lab126.powerd", "preventScreenSaver", val).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, lipc, "com.lab126.powerd", "preventScreenSaver", val).Run()
 }

@@ -124,16 +124,29 @@ func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
 	ts, root := setupTestServer(t)
 	h := ts.handler()
 
+	postJSON := func(target, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// Non-JSON Content-Type on mutating endpoint must be rejected (CSRF guard)
+	badCT := httptest.NewRequest(http.MethodPost, "/api/mkdir", strings.NewReader(`{"path":"documents","name":"x"}`))
+	badCTRec := httptest.NewRecorder()
+	h.ServeHTTP(badCTRec, badCT)
+	if badCTRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for missing JSON content-type, got %d", badCTRec.Code)
+	}
+
 	// 1. Mkdir inside documents
-	body := `{"path":"documents","name":"科幻小说"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/mkdir", strings.NewReader(body))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := postJSON("/api/mkdir", `{"path":"documents","name":"科幻小说"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("mkdir failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Streaming upload a book + verify deduplication + verify .sh rejection
+	// 2. Streaming upload a book + 0-byte note + deduplication + .sh & zdroid rejection
 	uploadFile := func(targetPath, relpath, name string, data []byte) *httptest.ResponseRecorder {
 		var buf bytes.Buffer
 		mw := multipart.NewWriter(&buf)
@@ -161,6 +174,11 @@ func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "documents/科幻小说/三体 (1).epub")); err != nil {
 		t.Fatalf("expected deduplicated file 三体 (1).epub: %v", err)
 	}
+	// 0-byte file should succeed cleanly
+	wEmpty := uploadFile("documents/科幻小说", "", "empty.txt", nil)
+	if wEmpty.Code != http.StatusOK {
+		t.Fatalf("0-byte upload failed: %d %s", wEmpty.Code, wEmpty.Body.String())
+	}
 
 	// Folder upload with relpath
 	wFolder := uploadFile("documents", "三体合集/第一部/book1.txt", "book1.txt", []byte("hello"))
@@ -176,10 +194,14 @@ func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
 	if wSh.Code != http.StatusBadRequest {
 		t.Fatalf("expected .sh upload rejected (400), got %d", wSh.Code)
 	}
-	// Reject hard-blocked filename at root (e.g. zdroid*) and protected subdir in relpath
+	// Reject hard-blocked filename at root or nested (e.g. zdroid*) and protected subdir in relpath
 	wZd := uploadFile("", "", "zdroid-fake.img", []byte("x"))
 	if wZd.Code != http.StatusBadRequest {
 		t.Fatalf("expected zdroid* upload at root rejected (400), got %d", wZd.Code)
+	}
+	wZdNested := uploadFile("documents", "", "zdroid-nested.txt", []byte("x"))
+	if wZdNested.Code != http.StatusBadRequest {
+		t.Fatalf("expected zdroid* upload nested rejected (400), got %d", wZdNested.Code)
 	}
 	wBadSub := uploadFile("", "zdroid-kpw4/book.txt", "book.txt", []byte("x"))
 	if wBadSub.Code != http.StatusBadRequest {
@@ -187,11 +209,11 @@ func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
 	}
 
 	// 3. Download uploaded book
-	req = httptest.NewRequest(http.MethodGet, "/api/download?path=documents/%E7%A7%91%E5%B9%BB%E5%B0%8F%E8%AF%B4/%E4%B8%89%E4%BD%93.epub", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/download?path=documents/%E7%A7%91%E5%B9%BB%E5%B0%8F%E8%AF%B4/%E4%B8%89%E4%BD%93.epub", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != "epub-content-1" {
-		t.Fatalf("download mismatch: code=%d body=%q", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || rec.Body.String() != "epub-content-1" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("download mismatch: code=%d body=%q nosniff=%q", rec.Code, rec.Body.String(), rec.Header().Get("X-Content-Type-Options"))
 	}
 
 	// 4. Upload PNG and test /api/preview
@@ -208,30 +230,26 @@ func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
 		t.Fatalf("preview failed: code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
 	}
 
-	// 5. Rename file (and verify rename to .sh is blocked)
-	req = httptest.NewRequest(http.MethodPost, "/api/rename", strings.NewReader(`{"path":"screensavers/wall.png","newName":"evil.sh"}`))
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	// 5. Rename file (verify .sh blocked, case-only VFAT rename succeeds, normal rename succeeds)
+	rec = postJSON("/api/rename", `{"path":"screensavers/wall.png","newName":"evil.sh"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("rename to .sh should be 403, got %d", rec.Code)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/api/rename", strings.NewReader(`{"path":"screensavers/wall.png","newName":"mountain.png"}`))
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = postJSON("/api/rename", `{"path":"screensavers/wall.png","newName":"Wall.png"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("case-only rename failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = postJSON("/api/rename", `{"path":"screensavers/Wall.png","newName":"mountain.png"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("rename failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 6. Protected shortcut dir cannot be deleted; normal file can be deleted
-	req = httptest.NewRequest(http.MethodPost, "/api/delete", strings.NewReader(`{"path":"documents"}`))
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = postJSON("/api/delete", `{"path":"documents"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("deleting documents should be 403, got %d", rec.Code)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/api/delete", strings.NewReader(`{"path":"screensavers/mountain.png"}`))
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = postJSON("/api/delete", `{"path":"screensavers/mountain.png"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -239,17 +257,24 @@ func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
 		t.Fatalf("expected mountain.png deleted")
 	}
 
-	// 7. Directory containing a .sh script cannot be recursively deleted
+	// 7. Directory containing a .sh script cannot be recursively deleted or renamed
 	_ = os.MkdirAll(filepath.Join(root, "documents/with_script"), 0755)
 	_ = os.WriteFile(filepath.Join(root, "documents/with_script/keep.sh"), []byte("#!/bin/sh"), 0644)
-	req = httptest.NewRequest(http.MethodPost, "/api/delete", strings.NewReader(`{"path":"documents/with_script"}`))
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = postJSON("/api/delete", `{"path":"documents/with_script"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("deleting dir containing .sh should be 403, got %d", rec.Code)
 	}
+	rec = postJSON("/api/rename", `{"path":"documents/with_script","newName":"moved_script"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("renaming dir containing .sh should be 403, got %d", rec.Code)
+	}
 
-	// 8. Index serves HTML
+	// 8. TotalUploads tracks cumulative uploads independently of ring buffer
+	if ts.TotalUploads() != 5 {
+		t.Fatalf("expected TotalUploads=5, got %d", ts.TotalUploads())
+	}
+
+	// 9. Index serves HTML
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

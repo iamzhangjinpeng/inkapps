@@ -30,18 +30,37 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 echo $$ > "$LOCK_DIR/pid"
 
+CHILD_PID=""
+EXIT_CODE=0
+CLEANED=0
+PREV_SS=$(lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null || echo 0)
+
 cleanup() {
-    rm -rf "$LOCK_DIR" 2>/dev/null || true
-    if command -v xrefresh >/dev/null 2>&1; then
-        DISPLAY=:0 xrefresh 2>/dev/null || true
-    elif [ -x /usr/bin/xrefresh ]; then
-        DISPLAY=:0 /usr/bin/xrefresh 2>/dev/null || true
+    [ "$CLEANED" = "1" ] && return
+    CLEANED=1
+    if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
     fi
-    if command -v eips >/dev/null 2>&1; then
-        eips "" 2>/dev/null || true
+    if [ "$PREV_SS" = "0" ]; then
+        lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
+    fi
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    # Exit code 2 means power key was pressed; skip bookshelf refresh so sleep transition stays clean.
+    if [ "$EXIT_CODE" -ne 2 ]; then
+        if command -v xrefresh >/dev/null 2>&1; then
+            DISPLAY=:0 xrefresh 2>/dev/null || true
+        elif [ -x /usr/bin/xrefresh ]; then
+            DISPLAY=:0 /usr/bin/xrefresh 2>/dev/null || true
+        fi
+        if command -v eips >/dev/null 2>&1; then
+            eips "" 2>/dev/null || true
+        fi
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "missing binary: $BIN_SRC" > "$LOG_FILE" 2>&1
@@ -57,4 +76,7 @@ if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
     fi
 fi
 
-"$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1
+"$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1 &
+CHILD_PID=$!
+wait "$CHILD_PID"
+EXIT_CODE=$?

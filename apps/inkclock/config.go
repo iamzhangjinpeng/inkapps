@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -108,16 +109,41 @@ func (s *ClockStore) Save() {
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(s.dataDir, 0755)
+	if err := os.MkdirAll(s.dataDir, 0755); err != nil {
+		fmt.Fprintf(os.Stderr, "inkclock: mkdir config dir failed: %v\n", err)
+		return
+	}
 	b, err := json.MarshalIndent(s.cfg, "", "  ")
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "inkclock: marshal config failed: %v\n", err)
 		return
 	}
 	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	if os.WriteFile(tmp, b, 0644) == nil {
-		if os.Rename(tmp, p) != nil {
-			_ = os.Remove(tmp)
-		}
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "inkclock: create config tmp failed: %v\n", err)
+		return
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		fmt.Fprintf(os.Stderr, "inkclock: write config failed: %v\n", err)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		fmt.Fprintf(os.Stderr, "inkclock: sync config failed: %v\n", err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Fprintf(os.Stderr, "inkclock: close config failed: %v\n", err)
+		return
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Fprintf(os.Stderr, "inkclock: rename config failed: %v\n", err)
 	}
 }
 
@@ -313,20 +339,30 @@ type SleepGuard struct {
 	prevVal string
 }
 
+func resolveLipcBin(name string) string {
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	fb := filepath.Join("/usr/bin", name)
+	if _, err := os.Stat(fb); err == nil {
+		return fb
+	}
+	return ""
+}
+
 func AcquireSleepGuard() *SleepGuard {
 	g := &SleepGuard{}
 	if runtime.GOOS != "linux" {
 		return g
 	}
-	getProp, err := exec.LookPath("lipc-get-prop")
-	if err != nil {
+	getProp := resolveLipcBin("lipc-get-prop")
+	setProp := resolveLipcBin("lipc-set-prop")
+	if getProp == "" || setProp == "" {
 		return g
 	}
-	setProp, err := exec.LookPath("lipc-set-prop")
-	if err != nil {
-		return g
-	}
-	out, err := exec.Command(getProp, "com.lab126.powerd", "preventScreenSaver").Output()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	out, err := exec.CommandContext(ctx1, getProp, "com.lab126.powerd", "preventScreenSaver").Output()
+	cancel1()
 	prev := "0"
 	if err == nil {
 		if v := strings.TrimSpace(string(out)); v == "0" || v == "1" {
@@ -336,7 +372,10 @@ func AcquireSleepGuard() *SleepGuard {
 	if prev == "1" {
 		return g
 	}
-	if exec.Command(setProp, "com.lab126.powerd", "preventScreenSaver", "1").Run() == nil {
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	err = exec.CommandContext(ctx2, setProp, "com.lab126.powerd", "preventScreenSaver", "1").Run()
+	cancel2()
+	if err == nil {
 		g.changed = true
 		g.prevVal = prev
 	}
@@ -347,8 +386,10 @@ func (g *SleepGuard) Release() {
 	if g == nil || !g.changed {
 		return
 	}
-	if setProp, err := exec.LookPath("lipc-set-prop"); err == nil {
-		_ = exec.Command(setProp, "com.lab126.powerd", "preventScreenSaver", g.prevVal).Run()
+	if setProp := resolveLipcBin("lipc-set-prop"); setProp != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(ctx, setProp, "com.lab126.powerd", "preventScreenSaver", g.prevVal).Run()
+		cancel()
 	}
 	g.changed = false
 }

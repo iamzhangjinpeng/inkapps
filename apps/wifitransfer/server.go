@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -118,8 +119,11 @@ type TransferServer struct {
 	fwOpened  bool
 
 	mu            sync.Mutex
+	writeMu       sync.Mutex
 	history       []TransferEvent
 	activeUploads atomic.Int32
+	totalUploads  atomic.Int32
+	lastActivity  atomic.Int64
 	onChange      func(ev TransferEvent)
 }
 
@@ -193,12 +197,14 @@ func newTransferServer(booksDir, photosDir string, onChange func(ev TransferEven
 	booksRel := relUnderRoot(rootDir, cleanBooks, "documents")
 	photosRel := relUnderRoot(rootDir, cleanPhotos, "screensavers")
 
-	return &TransferServer{
+	ts := &TransferServer{
 		rootDir:   rootDir,
 		booksRel:  booksRel,
 		photosRel: photosRel,
 		onChange:  onChange,
 	}
+	ts.lastActivity.Store(time.Now().Unix())
+	return ts
 }
 
 func relUnderRoot(rootDir, target, fallback string) string {
@@ -221,6 +227,24 @@ func (ts *TransferServer) ActiveUploads() int {
 		return 0
 	}
 	return int(ts.activeUploads.Load())
+}
+
+func (ts *TransferServer) TotalUploads() int {
+	if ts == nil {
+		return 0
+	}
+	return int(ts.totalUploads.Load())
+}
+
+func (ts *TransferServer) LastActivity() time.Time {
+	if ts == nil {
+		return time.Time{}
+	}
+	sec := ts.lastActivity.Load()
+	if sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
 }
 
 func (ts *TransferServer) History() []TransferEvent {
@@ -253,7 +277,9 @@ func (ts *TransferServer) Close() {
 	}
 	if ts.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = ts.srv.Shutdown(ctx)
+		if err := ts.srv.Shutdown(ctx); err != nil {
+			_ = ts.srv.Close()
+		}
 		cancel()
 	}
 	if ts.fwOpened {
@@ -273,7 +299,10 @@ func (ts *TransferServer) handler() http.Handler {
 	mux.HandleFunc("/api/mkdir", ts.handleMkdir)
 	mux.HandleFunc("/api/rename", ts.handleRename)
 	mux.HandleFunc("/api/delete", ts.handleDelete)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ts.lastActivity.Store(time.Now().Unix())
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (ts *TransferServer) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -474,16 +503,13 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		finalName := uniqueFileName(subDirAbs, cleanName)
-		finalAbs := filepath.Join(subDirAbs, finalName)
-		tmpPath := finalAbs + ".inktmp"
-
-		f, err := os.Create(tmpPath)
+		f, err := os.CreateTemp(subDirAbs, ".wt-*.inktmp")
 		if err != nil {
 			_ = part.Close()
 			warnings = append(warnings, cleanName+": 创建文件失败")
 			continue
 		}
+		tmpPath := f.Name()
 
 		limited := io.LimitReader(part, maxUploadSize+1)
 		n, copyErr := io.CopyBuffer(f, limited, buf)
@@ -491,7 +517,7 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		closeErr := f.Close()
 		_ = part.Close()
 
-		if copyErr != nil || syncErr != nil || closeErr != nil || n == 0 || n > maxUploadSize {
+		if copyErr != nil || syncErr != nil || closeErr != nil || n > maxUploadSize {
 			_ = os.Remove(tmpPath)
 			if n > maxUploadSize {
 				warnings = append(warnings, cleanName+": 文件超过 200MB 限制")
@@ -501,7 +527,12 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if err := os.Rename(tmpPath, finalAbs); err != nil {
+		ts.writeMu.Lock()
+		finalName := uniqueFileName(subDirAbs, cleanName)
+		finalAbs := filepath.Join(subDirAbs, finalName)
+		renErr := os.Rename(tmpPath, finalAbs)
+		ts.writeMu.Unlock()
+		if renErr != nil {
 			_ = os.Remove(tmpPath)
 			warnings = append(warnings, cleanName+": 保存失败")
 			continue
@@ -511,6 +542,7 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		if subDirRel != "" {
 			itemRel = subDirRel + "/" + finalName
 		}
+		ts.totalUploads.Add(1)
 		uploaded = append(uploaded, uploadedItem{Name: finalName, Path: itemRel, Size: n})
 		ts.recordEvent(TransferEvent{
 			Action:   "upload",
@@ -562,23 +594,28 @@ func (ts *TransferServer) handleDownload(w http.ResponseWriter, r *http.Request)
 
 	base := filepath.Base(abs)
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s", base, url.PathEscape(base)))
+	if cd := mime.FormatMediaType("attachment", map[string]string{"filename": base}); cd != "" {
+		w.Header().Set("Content-Disposition", cd)
+	} else {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(base)))
+	}
 
 	ts.activeUploads.Add(1)
 	defer ts.activeUploads.Add(-1)
 
 	buf := make([]byte, streamBufSize)
-	_, _ = io.CopyBuffer(w, f, buf)
-
-	ts.recordEvent(TransferEvent{
-		Action:   "download",
-		RelPath:  rel,
-		FileName: base,
-		Size:     st.Size(),
-		Category: classifyFile(base),
-		Time:     time.Now(),
-	})
+	if _, err := io.CopyBuffer(w, f, buf); err == nil {
+		ts.recordEvent(TransferEvent{
+			Action:   "download",
+			RelPath:  rel,
+			FileName: base,
+			Size:     st.Size(),
+			Category: classifyFile(base),
+			Time:     time.Now(),
+		})
+	}
 }
 
 func (ts *TransferServer) handlePreview(w http.ResponseWriter, r *http.Request) {
@@ -600,13 +637,26 @@ func (ts *TransferServer) handlePreview(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "不支持预览该格式", http.StatusUnsupportedMediaType)
 		return
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	http.ServeFile(w, r, abs)
+}
+
+func requireJSON(w http.ResponseWriter, r *http.Request) bool {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "仅支持 JSON 请求"})
+		return false
+	}
+	return true
 }
 
 func (ts *TransferServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireJSON(w, r) {
 		return
 	}
 	var req struct {
@@ -655,6 +705,9 @@ func (ts *TransferServer) handleRename(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !requireJSON(w, r) {
+		return
+	}
 	var req struct {
 		Path    string `json:"path"`
 		NewName string `json:"newName"`
@@ -676,6 +729,10 @@ func (ts *TransferServer) handleRename(w http.ResponseWriter, r *http.Request) {
 	oldBase := filepath.Base(oldAbs)
 	if !ts.canMutatePath(oldRel, oldBase, st.IsDir()) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "受保护项目禁止重命名"})
+		return
+	}
+	if st.IsDir() && dirContainsProtectedFiles(oldAbs) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "该目录包含受保护的系统/启动脚本，禁止重命名"})
 		return
 	}
 
@@ -712,13 +769,33 @@ func (ts *TransferServer) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": newRel, "name": newBase})
 		return
 	}
-	if _, err := os.Stat(newAbs); err == nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "同名文件或文件夹已存在"})
-		return
-	}
-	if err := os.Rename(oldAbs, newAbs); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "重命名失败"})
-		return
+	// Handle case-only rename on case-insensitive filesystems (e.g. Kindle VFAT /mnt/us),
+	// while still refusing to overwrite a distinct file on case-sensitive filesystems.
+	caseOnly := strings.EqualFold(oldBase, newBase)
+	if !caseOnly {
+		if _, err := os.Stat(newAbs); err == nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "同名文件或文件夹已存在"})
+			return
+		}
+		if err := os.Rename(oldAbs, newAbs); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "重命名失败"})
+			return
+		}
+	} else {
+		if newSt, err := os.Stat(newAbs); err == nil && !os.SameFile(st, newSt) {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "同名文件或文件夹已存在"})
+			return
+		}
+		tmpAbs := fmt.Sprintf("%s.%d.inktmp", oldAbs, time.Now().UnixNano())
+		if err := os.Rename(oldAbs, tmpAbs); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "重命名失败"})
+			return
+		}
+		if err := os.Rename(tmpAbs, newAbs); err != nil {
+			_ = os.Rename(tmpAbs, oldAbs)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "重命名失败"})
+			return
+		}
 	}
 	ts.recordEvent(TransferEvent{
 		Action:   "rename",
@@ -733,6 +810,9 @@ func (ts *TransferServer) handleRename(w http.ResponseWriter, r *http.Request) {
 func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireJSON(w, r) {
 		return
 	}
 	var req struct {
@@ -803,6 +883,9 @@ func (ts *TransferServer) resolveSafePath(raw string, allowRoot bool) (string, s
 		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
 			return "", "", fmt.Errorf("禁止访问隐藏或系统路径")
 		}
+		if strings.HasPrefix(strings.ToLower(seg), "zdroid") {
+			return "", "", fmt.Errorf("受保护的系统目录禁止访问")
+		}
 		if i == 0 && ts.isHardBlockedTop(seg) {
 			return "", "", fmt.Errorf("受保护的系统目录禁止访问")
 		}
@@ -857,6 +940,11 @@ func (ts *TransferServer) isHardBlocked(rel, name string, isDir bool) bool {
 		return true
 	}
 	segs := strings.Split(rel, "/")
+	for _, seg := range segs {
+		if strings.HasPrefix(strings.ToLower(seg), "zdroid") {
+			return true
+		}
+	}
 	if len(segs) > 0 && ts.isHardBlockedTop(segs[0]) {
 		return true
 	}
@@ -895,8 +983,12 @@ func (ts *TransferServer) canMutatePath(rel, name string, isDir bool) bool {
 		}
 		return true
 	}
-	// Never allow deleting/renaming top-level shortcut dirs or configured books/photos roots.
-	if rel == ts.booksRel || rel == ts.photosRel {
+	// Never allow deleting/renaming top-level shortcut dirs, configured books/photos roots, or their ancestors.
+	relLow := strings.ToLower(rel)
+	booksLow := strings.ToLower(ts.booksRel)
+	photosLow := strings.ToLower(ts.photosRel)
+	if relLow == booksLow || relLow == photosLow ||
+		strings.HasPrefix(booksLow, relLow+"/") || strings.HasPrefix(photosLow, relLow+"/") {
 		return false
 	}
 	if !strings.Contains(rel, "/") && protectedShortcutDirs[low] {
@@ -908,11 +1000,16 @@ func (ts *TransferServer) canMutatePath(rel, name string, isDir bool) bool {
 func dirContainsProtectedFiles(dir string) bool {
 	found := false
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || found {
-			return nil
+		if found {
+			return filepath.SkipAll
+		}
+		if err != nil {
+			found = true
+			return filepath.SkipAll
 		}
 		low := strings.ToLower(d.Name())
-		if strings.HasPrefix(low, "zdroid") || (!d.IsDir() && strings.HasSuffix(low, ".sh")) {
+		if strings.HasPrefix(low, "zdroid") ||
+			(!d.IsDir() && (strings.HasSuffix(low, ".sh") || low == "spidercat.azw3" || low == "jailbroken.txt")) {
 			found = true
 			return filepath.SkipAll
 		}
@@ -996,6 +1093,9 @@ func sanitizeUploadFilename(raw string) string {
 		return ""
 	}
 	ext := filepath.Ext(s)
+	if len(ext) > 16 || strings.Contains(ext, " ") {
+		ext = ""
+	}
 	stem := strings.TrimSuffix(s, ext)
 	if r := []rune(stem); len(r) > 60 {
 		stem = string(r[:60])
