@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"time"
 
@@ -14,64 +15,55 @@ import (
 type clockPalette struct {
 	bg          uint8
 	cardFill    uint8
-	cardBorder  uint8
 	cardShadow  uint8
 	digitColor  uint8
 	splitLine   uint8
-	hingeColor  uint8
 	textPrimary uint8
 	textMuted   uint8
-	btnFill     uint8
-	btnText     uint8
-	btnSecFill  uint8
-	btnSecText  uint8
-	btnBorder   uint8
-	trackBg     uint8
-	trackFill   uint8
+	hairline    uint8
+	ringTrack   uint8
+	ringFill    uint8
+	pillFill    uint8
+	pillText    uint8
 }
 
 func paletteForTheme(theme string) clockPalette {
 	if theme == ThemeDark {
 		return clockPalette{
-			bg:          0x12,
-			cardFill:    0x24,
-			cardBorder:  0x48,
+			bg:          0x0C,
+			cardFill:    0x1E,
 			cardShadow:  0x06,
-			digitColor:  0xF5,
-			splitLine:   0x10,
-			hingeColor:  0x66,
-			textPrimary: 0xEE,
-			textMuted:   0x99,
-			btnFill:     0xEE,
-			btnText:     0x11,
-			btnSecFill:  0x24,
-			btnSecText:  0xEE,
-			btnBorder:   0x66,
-			trackBg:     0x33,
-			trackFill:   0xEE,
+			digitColor:  0xF4,
+			splitLine:   0x0C,
+			textPrimary: 0xEC,
+			textMuted:   0x88,
+			hairline:    0x2E,
+			ringTrack:   0x2C,
+			ringFill:    0xF2,
+			pillFill:    0xF0,
+			pillText:    0x10,
 		}
 	}
 	return clockPalette{
-		bg:          0xF0,
+		bg:          0xEA,
 		cardFill:    0xFF,
-		cardBorder:  0x1A,
-		cardShadow:  0xC4,
-		digitColor:  0x11,
-		splitLine:   0xD8,
-		hingeColor:  0x99,
-		textPrimary: 0x11,
-		textMuted:   0x55,
-		btnFill:     0x11,
-		btnText:     0xFF,
-		btnSecFill:  0xFF,
-		btnSecText:  0x11,
-		btnBorder:   0x22,
-		trackBg:     0xD4,
-		trackFill:   0x11,
+		cardShadow:  0xD0,
+		digitColor:  0x12,
+		splitLine:   0xE6,
+		textPrimary: 0x14,
+		textMuted:   0x66,
+		hairline:    0xCC,
+		ringTrack:   0xD2,
+		ringFill:    0x14,
+		pillFill:    0x14,
+		pillText:    0xFF,
 	}
 }
 
-var weekdayZH = []string{"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"}
+var (
+	weekdayZH = []string{"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"}
+	weekdayEN = []string{"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"}
+)
 
 type HitRegion struct {
 	Action string
@@ -108,167 +100,23 @@ func RenderClockScreen(
 
 	c := ui.NewCanvas(w, h, pal.bg)
 
-	// Top badges (× left, ≡ right)
-	badgeSz := scale(34)
-	margin := scale(16)
-	exitX, exitY := margin, margin
-	menuX, menuY := w-margin-badgeSz, margin
-	c.DrawCloseBadge(exitX, exitY, badgeSz)
-	c.DrawMenuBadge(menuX, menuY, badgeSz)
+	// Minimalist, unobtrusive hairline corner icons (generous touch hitboxes, zero visual clutter)
+	margin := scale(22)
+	iconSz := scale(20)
+	drawMinimalClose(c, margin, margin, iconSz, pal.textMuted)
+	drawMinimalMenu(c, w-margin-iconSz, margin, iconSz, pal.textMuted)
 
-	padHit := scale(16)
+	padHit := scale(24)
 	layout := &ScreenLayout{
 		Canvas:   c,
-		ExitRect: image.Rect(exitX-padHit, exitY-padHit, exitX+badgeSz+padHit, exitY+badgeSz+padHit),
-		MenuRect: image.Rect(menuX-padHit, menuY-padHit, menuX+badgeSz+padHit, menuY+badgeSz+padHit),
+		ExitRect: image.Rect(margin-padHit, margin-padHit, margin+iconSz+padHit, margin+iconSz+padHit),
+		MenuRect: image.Rect(w-margin-iconSz-padHit, margin-padHit, w-margin+padHit, margin+iconSz+padHit),
 	}
-
-	// Top centered status header (date/weekday in clock mode; phase + completed tomatoes in pomodoro mode)
-	hdrFace := ui.MustFace(fb, ui.FontSans, scale(15))
-	localNow := now.In(beijingLoc)
-	var hdrText string
-	if store.Mode() == ModeClock {
-		hdrText = fmt.Sprintf("%04d.%02d.%02d  ·  %s", localNow.Year(), int(localNow.Month()), localNow.Day(), weekdayZH[int(localNow.Weekday())])
-	} else {
-		phaseLabel := "专注时间"
-		if pomo.Phase == PhaseBreak {
-			phaseLabel = "休息时间"
-		}
-		hdrText = fmt.Sprintf("%s  ·  今日已完成 %d 个番茄", phaseLabel, store.CompletedToday())
-	}
-	if batteryPct >= 0 {
-		hdrText += fmt.Sprintf("  ·  电量 %d%%", batteryPct)
-	}
-	hw := ui.MeasureString(hdrFace, hdrText)
-	c.DrawText(hdrFace, hdrText, (w-hw)/2, exitY+(badgeSz-hdrFace.Metrics().Height.Ceil())/2, pal.textMuted, 1)
-
-	// Compute two digits strings
-	var leftStr, rightStr string
-	if store.Mode() == ModeClock {
-		leftStr = fmt.Sprintf("%02d", localNow.Hour())
-		rightStr = fmt.Sprintf("%02d", localNow.Minute())
-	} else {
-		sec := int(math.Ceil(pomo.Remaining.Seconds()))
-		if sec < 0 {
-			sec = 0
-		}
-		leftStr = fmt.Sprintf("%02d", sec/60)
-		rightStr = fmt.Sprintf("%02d", sec%60)
-	}
-
-	// Reserve top & bottom bands
-	topBand := exitY + badgeSz + scale(18)
-	bottomBand := scale(72)
-	if store.Mode() == ModePomodoro {
-		bottomBand = scale(104)
-	}
-	availH := h - topBand - bottomBand
-
-	isLandscape := w > h
-	if isLandscape {
-		// Side-by-side split-flap cards
-		gap := scale(26)
-		sideMargin := scale(34)
-		cardW := (w - 2*sideMargin - gap) / 2
-		cardH := min(availH, int(float64(cardW)*0.94))
-		if cardH < availH*72/100 {
-			cardW = int(float64(cardH) / 0.94)
-		}
-		totalW := 2*cardW + gap
-		startX := (w - totalW) / 2
-		startY := topBand + (availH-cardH)/2
-
-		drawFlipCard(c, fb, startX, startY, cardW, cardH, leftStr, pal)
-		drawFlipCard(c, fb, startX+cardW+gap, startY, cardW, cardH, rightStr, pal)
-
-		// Subtle center colon dots
-		dotR := max(4, scale(5))
-		cx := w / 2
-		cy := startY + cardH/2
-		c.FillRoundedRect(cx-dotR, cy-cardH/6-dotR, 2*dotR, 2*dotR, dotR, pal.textMuted)
-		c.FillRoundedRect(cx-dotR, cy+cardH/6-dotR, 2*dotR, 2*dotR, dotR, pal.textMuted)
-	} else {
-		// Stacked split-flap cards for portrait desk stand
-		gap := scale(22)
-		cardH := (availH - gap) / 2
-		cardW := min(int(float64(w)*0.78), int(float64(cardH)*1.12))
-		startX := (w - cardW) / 2
-		startY := topBand + (availH-(2*cardH+gap))/2
-
-		drawFlipCard(c, fb, startX, startY, cardW, cardH, leftStr, pal)
-		drawFlipCard(c, fb, startX, startY+cardH+gap, cardW, cardH, rightStr, pal)
-	}
-
-	// Bottom interactive controls
-	btnFace := ui.MustFace(fb, ui.FontSans, scale(14))
-	subFace := ui.MustFace(fb, ui.FontSans, scale(13))
-	btnH := scale(40)
-	btnY := h - scale(18) - btnH
 
 	if store.Mode() == ModeClock {
-		// Quick mode switcher pill at bottom center
-		pillW := scale(132)
-		gap := scale(12)
-		totalW := 2*pillW + gap
-		px := (w - totalW) / 2
-
-		drawActionBtn(c, btnFace, px, btnY, pillW, btnH, scale(12), "翻页时钟", true, pal)
-		layout.ActionHits = append(layout.ActionHits, HitRegion{Action: "mode:clock", Rect: image.Rect(px, btnY, px+pillW, btnY+btnH)})
-
-		drawActionBtn(c, btnFace, px+pillW+gap, btnY, pillW, btnH, scale(12), "番茄专注钟", false, pal)
-		layout.ActionHits = append(layout.ActionHits, HitRegion{Action: "mode:pomodoro", Rect: image.Rect(px+pillW+gap, btnY, px+totalW, btnY+btnH)})
+		renderMinimalFlipClock(c, fb, w, h, scale, now, batteryPct, pal, layout)
 	} else {
-		// Progress bar + completion banner above buttons
-		barW := int(float64(w) * 0.72)
-		barH := scale(8)
-		barX := (w - barW) / 2
-		barY := btnY - scale(28)
-
-		c.FillRoundedRect(barX, barY, barW, barH, barH/2, pal.trackBg)
-		progress := 0.0
-		if pomo.Total > 0 {
-			progress = 1.0 - float64(pomo.Remaining)/float64(pomo.Total)
-			if progress < 0 {
-				progress = 0
-			} else if progress > 1 {
-				progress = 1
-			}
-		}
-		fillW := int(math.Round(float64(barW) * progress))
-		if fillW > 0 {
-			c.FillRoundedRect(barX, barY, max(barH, fillW), barH, barH/2, pal.trackFill)
-		}
-
-		if pomo.JustDone != "" {
-			jw := ui.MeasureString(subFace, pomo.JustDone)
-			c.DrawText(subFace, pomo.JustDone, (w-jw)/2, barY-subFace.Metrics().Height.Ceil()-scale(8), pal.textPrimary, 1)
-		}
-
-		// Three buttons: Start/Pause, Reset, Back to Clock
-		gap := scale(10)
-		b1W := scale(138)
-		b2W := scale(86)
-		b3W := scale(102)
-		totalW := b1W + b2W + b3W + 2*gap
-		bx := (w - totalW) / 2
-
-		startLabel := "开始专注"
-		if pomo.Phase == PhaseBreak {
-			startLabel = "开始休息"
-		}
-		if pomo.Running {
-			startLabel = "暂停"
-		}
-		drawActionBtn(c, btnFace, bx, btnY, b1W, btnH, scale(12), startLabel, true, pal)
-		layout.ActionHits = append(layout.ActionHits, HitRegion{Action: "pomo:toggle", Rect: image.Rect(bx, btnY, bx+b1W, btnY+btnH)})
-
-		bx2 := bx + b1W + gap
-		drawActionBtn(c, btnFace, bx2, btnY, b2W, btnH, scale(12), "重置", false, pal)
-		layout.ActionHits = append(layout.ActionHits, HitRegion{Action: "pomo:reset", Rect: image.Rect(bx2, btnY, bx2+b2W, btnY+btnH)})
-
-		bx3 := bx2 + b2W + gap
-		drawActionBtn(c, btnFace, bx3, btnY, b3W, btnH, scale(12), "切时钟", false, pal)
-		layout.ActionHits = append(layout.ActionHits, HitRegion{Action: "mode:clock", Rect: image.Rect(bx3, btnY, bx3+b3W, btnY+btnH)})
+		renderMinimalPomodoro(c, fb, w, h, scale, store, pomo, batteryPct, pal, layout)
 	}
 
 	if showMenu {
@@ -277,49 +125,316 @@ func RenderClockScreen(
 	return layout
 }
 
-func drawFlipCard(c *ui.Canvas, fb *ui.FontBook, x, y, w, h int, digits string, pal clockPalette) {
-	rad := max(14, min(w, h)/12)
-	shadowOff := max(4, min(w, h)/48)
+func renderMinimalFlipClock(
+	c *ui.Canvas,
+	fb *ui.FontBook,
+	w, h int,
+	scale func(int) int,
+	now time.Time,
+	batteryPct int,
+	pal clockPalette,
+	layout *ScreenLayout,
+) {
+	localNow := now.In(beijingLoc)
+	hhStr := fmt.Sprintf("%02d", localNow.Hour())
+	mmStr := fmt.Sprintf("%02d", localNow.Minute())
+	ampm := "AM"
+	if localNow.Hour() >= 12 {
+		ampm = "PM"
+	}
 
-	// Card drop shadow & body
+	// Generous quiet margins; flip cards dominate ~75% of the screen (Fliqlo / Braun proportions)
+	topPad := scale(56)
+	footH := scale(54)
+	availH := h - topPad - footH
+
+	if w > h {
+		// Landscape widescreen: two large borderless flip-cards side by side
+		sidePad := scale(36)
+		gap := scale(22)
+		cardW := (w - 2*sidePad - gap) / 2
+		cardH := min(availH-scale(16), int(float64(cardW)*0.96))
+		totalW := 2*cardW + gap
+		startX := (w - totalW) / 2
+		startY := topPad + (availH-cardH)/2
+
+		drawFliqloCard(c, fb, startX, startY, cardW, cardH, hhStr, ampm, pal)
+		drawFliqloCard(c, fb, startX+cardW+gap, startY, cardW, cardH, mmStr, "", pal)
+	} else {
+		// Portrait: two bold stacked borderless flip-cards
+		gap := scale(18)
+		cardH := (availH - gap - scale(20)) / 2
+		cardW := min(int(float64(w)*0.82), int(float64(cardH)*1.08))
+		startX := (w - cardW) / 2
+		startY := topPad + (availH-(2*cardH+gap))/2
+
+		drawFliqloCard(c, fb, startX, startY, cardW, cardH, hhStr, ampm, pal)
+		drawFliqloCard(c, fb, startX, startY+cardH+gap, cardW, cardH, mmStr, "", pal)
+	}
+
+	// Editorial minimal footer bar (hairline rule + quiet left date & right mode switch)
+	sidePad := scale(36)
+	footY := h - footH
+	c.DrawHLine(sidePad, footY, w-2*sidePad, 1, pal.hairline)
+
+	metaFace := ui.MustFace(fb, ui.FontSans, scale(13))
+	dateText := fmt.Sprintf("%04d.%02d.%02d   %s   %s", localNow.Year(), int(localNow.Month()), localNow.Day(), weekdayEN[int(localNow.Weekday())], weekdayZH[int(localNow.Weekday())])
+	ty := footY + (footH-metaFace.Metrics().Height.Ceil())/2
+	c.DrawText(metaFace, dateText, sidePad, ty, pal.textMuted, 1)
+
+	rightText := "番茄专注"
+	if batteryPct >= 0 {
+		rightText = fmt.Sprintf("番茄专注   ·   %d%%", batteryPct)
+	}
+	rw := ui.MeasureString(metaFace, rightText)
+	rx := w - sidePad - rw
+	c.DrawText(metaFace, rightText, rx, ty, pal.textPrimary, 1)
+	layout.ActionHits = append(layout.ActionHits, HitRegion{
+		Action: "mode:pomodoro",
+		Rect:   image.Rect(rx-scale(20), footY-scale(10), w-sidePad+scale(16), h),
+	})
+}
+
+func renderMinimalPomodoro(
+	c *ui.Canvas,
+	fb *ui.FontBook,
+	w, h int,
+	scale func(int) int,
+	store *ClockStore,
+	pomo *PomodoroState,
+	batteryPct int,
+	pal clockPalette,
+	layout *ScreenLayout,
+) {
+	// Top subtle status
+	topFace := ui.MustFace(fb, ui.FontSans, scale(12))
+	topText := fmt.Sprintf("TODAY  %d  TOMATOES", store.CompletedToday())
+	if batteryPct >= 0 {
+		topText += fmt.Sprintf("   ·   %d%%", batteryPct)
+	}
+	c.DrawText(topFace, topText, (w-ui.MeasureString(topFace, topText))/2, scale(24), pal.textMuted, 1)
+
+	// Center minimalist Braun-inspired radial ring dial
+	bottomZone := scale(108)
+	topZone := scale(64)
+	availH := h - topZone - bottomZone
+	dialDiam := min(int(float64(w)*0.72), int(float64(availH)*0.86))
+	dcx := w / 2
+	dcy := topZone + availH/2
+	ringR := float64(dialDiam) / 2.0
+
+	progress := 0.0
+	if pomo.Total > 0 {
+		progress = 1.0 - float64(pomo.Remaining)/float64(pomo.Total)
+		if progress < 0 {
+			progress = 0
+		} else if progress > 1 {
+			progress = 1
+		}
+	}
+
+	// Anti-aliased subtle track ring + crisp bold progress arc starting at 12 o'clock
+	drawProgressDial(c, float64(dcx), float64(dcy), ringR, float64(max(3, scale(2))), float64(max(8, scale(6))), progress, pal)
+
+	// Inside the dial: uppercase phase label + giant bold MM:SS + subtle status
+	phaseTag := "F O C U S"
+	if pomo.Phase == PhaseBreak {
+		phaseTag = "B R E A K"
+	}
+	tagFace := ui.MustFace(fb, ui.FontSans, scale(13))
+	sec := int(math.Ceil(pomo.Remaining.Seconds()))
+	if sec < 0 {
+		sec = 0
+	}
+	timeStr := fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+
+	timePx := int(float64(dialDiam) * 0.25)
+	timeFace := ui.MustFace(fb, ui.FontSans, timePx)
+	for timePx > 40 && ui.MeasureString(timeFace, timeStr) > int(float64(dialDiam)*0.72) {
+		timePx -= 6
+		timeFace = ui.MustFace(fb, ui.FontSans, timePx)
+	}
+
+	tw := ui.MeasureString(timeFace, timeStr)
+	tAsc := timeFace.Metrics().Ascent.Ceil()
+	timeY := dcy - tAsc/2 - timeFace.Metrics().Descent.Ceil()/3
+	drawBoldText(c, timeFace, timeStr, dcx-tw/2, timeY, pal.digitColor, 3)
+
+	c.DrawText(tagFace, phaseTag, dcx-ui.MeasureString(tagFace, phaseTag)/2, timeY-tagFace.Metrics().Height.Ceil()-scale(16), pal.textMuted, 1)
+
+	subFace := ui.MustFace(fb, ui.FontSans, scale(12))
+	subText := fmt.Sprintf("%d 分钟专注  /  %d 分钟休息", store.WorkMins(), store.BreakMins())
+	if pomo.JustDone != "" {
+		subText = pomo.JustDone
+	} else if pomo.Running {
+		subText = "专注进行中..."
+		if pomo.Phase == PhaseBreak {
+			subText = "放松休息中..."
+		}
+	}
+	c.DrawText(subFace, subText, dcx-ui.MeasureString(subFace, subText)/2, timeY+tAsc+scale(22), pal.textMuted, 1)
+
+	// Quiet bottom control strip: single clean pill primary button flanked by minimal text actions
+	pillH := scale(42)
+	pillW := scale(140)
+	pillX := (w - pillW) / 2
+	pillY := h - scale(34) - pillH
+
+	btnFace := ui.MustFace(fb, ui.FontSans, scale(14))
+	startLabel := "开始专注"
+	if pomo.Phase == PhaseBreak {
+		startLabel = "开始休息"
+	}
+	if pomo.Running {
+		startLabel = "暂停"
+	}
+	c.FillRoundedRect(pillX, pillY, pillW, pillH, pillH/2, pal.pillFill)
+	c.DrawText(btnFace, startLabel, pillX+(pillW-ui.MeasureString(btnFace, startLabel))/2, pillY+(pillH-btnFace.Metrics().Height.Ceil())/2, pal.pillText, 1)
+	layout.ActionHits = append(layout.ActionHits, HitRegion{
+		Action: "pomo:toggle",
+		Rect:   image.Rect(pillX-scale(8), pillY-scale(8), pillX+pillW+scale(8), pillY+pillH+scale(8)),
+	})
+
+	// Left minimal text action: 重置
+	sideFace := ui.MustFace(fb, ui.FontSans, scale(13))
+	resetLabel := "重置"
+	rw := ui.MeasureString(sideFace, resetLabel)
+	rx := pillX - scale(34) - rw
+	ry := pillY + (pillH-sideFace.Metrics().Height.Ceil())/2
+	c.DrawText(sideFace, resetLabel, rx, ry, pal.textMuted, 1)
+	layout.ActionHits = append(layout.ActionHits, HitRegion{
+		Action: "pomo:reset",
+		Rect:   image.Rect(rx-scale(22), pillY-scale(8), rx+rw+scale(22), pillY+pillH+scale(8)),
+	})
+
+	// Right minimal text action: 翻页时钟
+	clkLabel := "翻页时钟"
+	cw := ui.MeasureString(sideFace, clkLabel)
+	cx2 := pillX + pillW + scale(34)
+	c.DrawText(sideFace, clkLabel, cx2, ry, pal.textMuted, 1)
+	layout.ActionHits = append(layout.ActionHits, HitRegion{
+		Action: "mode:clock",
+		Rect:   image.Rect(cx2-scale(22), pillY-scale(8), cx2+cw+scale(22), pillY+pillH+scale(8)),
+	})
+}
+
+// drawFliqloCard renders a clean, borderless Fliqlo-inspired split-flap card with full-bodied bold numerals.
+func drawFliqloCard(c *ui.Canvas, fb *ui.FontBook, x, y, w, h int, digits, cornerTag string, pal clockPalette) {
+	rad := max(18, min(w, h)/11)
+	shadowOff := max(5, min(w, h)/44)
+
+	// Soft single shadow + borderless card surface (no harsh outline!)
 	c.FillRoundedRect(x, y+shadowOff, w, h, rad, pal.cardShadow)
-	c.StrokeRoundedRect(x, y, w, h, rad, 3, pal.cardBorder, pal.cardFill)
+	c.FillRoundedRect(x, y, w, h, rad, pal.cardFill)
 
-	// Big bold digits centered in card (auto-fit width & height)
-	fontPx := int(float64(h) * 0.68)
+	// Optional quiet AM/PM corner mark
+	if cornerTag != "" {
+		tagFace := ui.MustFace(fb, ui.FontSans, max(14, min(w, h)/16))
+		pad := max(18, min(w, h)/14)
+		c.DrawText(tagFace, cornerTag, x+pad, y+pad, pal.textMuted, 1)
+	}
+
+	// Giant bold numerals filling the card cleanly
+	fontPx := int(float64(h) * 0.74)
 	face := ui.MustFace(fb, ui.FontSans, fontPx)
-	for fontPx > 48 && ui.MeasureString(face, digits) > int(float64(w)*0.84) {
+	for fontPx > 56 && ui.MeasureString(face, digits) > int(float64(w)*0.86) {
 		fontPx -= 8
 		face = ui.MustFace(fb, ui.FontSans, fontPx)
 	}
 	dw := ui.MeasureString(face, digits)
 	asc := face.Metrics().Ascent.Ceil()
-	// Center visually using ascent (numeric glyphs sit on baseline with no descenders)
 	dx := x + (w-dw)/2
 	dy := y + (h-asc)/2 - face.Metrics().Descent.Ceil()/3
-	c.DrawText(face, digits, dx, dy, pal.digitColor, 3)
+	drawBoldText(c, face, digits, dx, dy, pal.digitColor, max(3, fontPx/80))
 
-	// Classic mechanical split-flap horizontal seam + left/right hinges
+	// Single razor-sharp horizontal split-flap seam (pure Fliqlo minimalism, no clunky hinges)
 	midY := y + h/2
-	seamH := max(3, h/110)
-	c.FillRect(x+4, midY-seamH/2, w-8, seamH, pal.splitLine)
-
-	hingeW := max(8, w/34)
-	hingeH := max(22, h/10)
-	c.FillRoundedRect(x+6, midY-hingeH/2, hingeW, hingeH, 3, pal.hingeColor)
-	c.FillRoundedRect(x+w-6-hingeW, midY-hingeH/2, hingeW, hingeH, 3, pal.hingeColor)
+	seamH := max(4, h/90)
+	c.FillRect(x, midY-seamH/2, w, seamH, pal.splitLine)
 }
 
-func drawActionBtn(c *ui.Canvas, face font.Face, x, y, w, h, rad int, label string, primary bool, pal clockPalette) {
-	fill := pal.btnSecFill
-	fg := pal.btnSecText
-	if primary {
-		fill = pal.btnFill
-		fg = pal.btnText
+// drawBoldText thickens strokes symmetrically for substantial, architectural clock numerals.
+func drawBoldText(c *ui.Canvas, face font.Face, s string, x, y int, col uint8, weight int) {
+	for dy := 0; dy <= weight/2; dy++ {
+		for dx := -weight / 2; dx <= weight/2; dx++ {
+			c.DrawText(face, s, x+dx, y+dy, col, 0)
+		}
 	}
-	c.StrokeRoundedRect(x, y, w, h, rad, 2, pal.btnBorder, fill)
-	tw := ui.MeasureString(face, label)
-	c.DrawText(face, label, x+(w-tw)/2, y+(h-face.Metrics().Height.Ceil())/2, fg, 1)
+}
+
+func drawProgressDial(c *ui.Canvas, cx, cy, r, trackThick, fillThick, progress float64, pal clockPalette) {
+	b := c.Img.Bounds()
+	outer := int(math.Ceil(r + fillThick + 2))
+	x0, x1 := max(b.Min.X, int(cx)-outer), min(b.Max.X-1, int(cx)+outer)
+	y0, y1 := max(b.Min.Y, int(cy)-outer), min(b.Max.Y-1, int(cy)+outer)
+
+	halfTrack := trackThick / 2.0
+	halfFill := fillThick / 2.0
+	endAngle := -math.Pi/2.0 + progress*2.0*math.Pi
+
+	startCapX, startCapY := cx, cy-r
+	endCapX, endCapY := cx+r*math.Cos(endAngle), cy+r*math.Sin(endAngle)
+
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			var sumCol float64
+			for sy := 0; sy < 2; sy++ {
+				for sx := 0; sx < 2; sx++ {
+					px := float64(x) + 0.25 + 0.5*float64(sx)
+					py := float64(y) + 0.25 + 0.5*float64(sy)
+					dist := math.Hypot(px-cx, py-cy)
+					v := float64(pal.bg)
+					if math.Abs(dist-r) <= halfTrack {
+						v = float64(pal.ringTrack)
+					}
+					if progress > 0.001 {
+						inArc := false
+						if math.Abs(dist-r) <= halfFill {
+							ang := math.Atan2(py-cy, px-cx)
+							rel := ang + math.Pi/2.0
+							if rel < 0 {
+								rel += 2.0 * math.Pi
+							}
+							if rel <= progress*2.0*math.Pi {
+								inArc = true
+							}
+						}
+						if !inArc && (math.Hypot(px-startCapX, py-startCapY) <= halfFill || math.Hypot(px-endCapX, py-endCapY) <= halfFill) {
+							inArc = true
+						}
+						if inArc {
+							v = float64(pal.ringFill)
+						}
+					}
+					sumCol += v
+				}
+			}
+			c.Img.SetGray(x, y, color.Gray{Y: uint8(math.Round(sumCol / 4.0))})
+		}
+	}
+}
+
+func drawMinimalClose(c *ui.Canvas, x, y, sz int, col uint8) {
+	b := c.Img.Bounds()
+	thick := max(2, sz/10)
+	for i := 0; i < sz; i++ {
+		for t := -thick / 2; t <= thick/2; t++ {
+			px1, py1 := x+i, y+i+t
+			if px1 >= b.Min.X && px1 < b.Max.X && py1 >= b.Min.Y && py1 < b.Max.Y {
+				c.Img.SetGray(px1, py1, color.Gray{Y: col})
+			}
+			px2, py2 := x+sz-1-i, y+i+t
+			if px2 >= b.Min.X && px2 < b.Max.X && py2 >= b.Min.Y && py2 < b.Max.Y {
+				c.Img.SetGray(px2, py2, color.Gray{Y: col})
+			}
+		}
+	}
+}
+
+func drawMinimalMenu(c *ui.Canvas, x, y, sz int, col uint8) {
+	h := max(2, sz/10)
+	c.FillRect(x, y+sz/4, sz, h, col)
+	c.FillRect(x, y+sz*3/4-h, sz, h, col)
 }
 
 func drawClockSettings(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int, store *ClockStore) ([]HitRegion, image.Rectangle) {
@@ -466,7 +581,7 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	num := "09"
 	nw := ui.MeasureString(numFace, num)
 	asc := numFace.Metrics().Ascent.Ceil()
-	c.DrawText(numFace, num, fx+(fw-nw)/2, fy+(fh-asc)/2-numFace.Metrics().Descent.Ceil()/3, iconDark, 3)
+	drawBoldText(c, numFace, num, fx+(fw-nw)/2, fy+(fh-asc)/2-numFace.Metrics().Descent.Ceil()/3, iconDark, 3)
 
 	// Classic horizontal split-flap seam
 	midY := fy + fh/2
