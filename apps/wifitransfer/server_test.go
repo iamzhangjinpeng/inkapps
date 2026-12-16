@@ -176,6 +176,15 @@ func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
 	if wSh.Code != http.StatusBadRequest {
 		t.Fatalf("expected .sh upload rejected (400), got %d", wSh.Code)
 	}
+	// Reject hard-blocked filename at root (e.g. zdroid*) and protected subdir in relpath
+	wZd := uploadFile("", "", "zdroid-fake.img", []byte("x"))
+	if wZd.Code != http.StatusBadRequest {
+		t.Fatalf("expected zdroid* upload at root rejected (400), got %d", wZd.Code)
+	}
+	wBadSub := uploadFile("", "zdroid-kpw4/book.txt", "book.txt", []byte("x"))
+	if wBadSub.Code != http.StatusBadRequest {
+		t.Fatalf("expected protected relpath upload rejected (400), got %d", wBadSub.Code)
+	}
 
 	// 3. Download uploaded book
 	req = httptest.NewRequest(http.MethodGet, "/api/download?path=documents/%E7%A7%91%E5%B9%BB%E5%B0%8F%E8%AF%B4/%E4%B8%89%E4%BD%93.epub", nil)

@@ -441,10 +441,14 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			cleanSub := path.Dir(strings.ReplaceAll(pendingRelSubdir, "\\", "/"))
 			pendingRelSubdir = ""
 			if cleanSub != "" && cleanSub != "." && cleanSub != "/" {
-				if joinedRel, joinedAbs, jerr := ts.ensureSafeSubdir(relDir, cleanSub); jerr == nil {
-					subDirRel = joinedRel
-					subDirAbs = joinedAbs
+				joinedRel, joinedAbs, jerr := ts.ensureSafeSubdir(relDir, cleanSub)
+				if jerr != nil {
+					_ = part.Close()
+					warnings = append(warnings, rawName+": 目标子目录受保护或无效")
+					continue
 				}
+				subDirRel = joinedRel
+				subDirAbs = joinedAbs
 			}
 		}
 
@@ -458,6 +462,15 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		if ext == ".sh" {
 			_ = part.Close()
 			warnings = append(warnings, cleanName+": 安全限制，禁止上传 .sh 脚本")
+			continue
+		}
+		candRel := cleanName
+		if subDirRel != "" {
+			candRel = subDirRel + "/" + cleanName
+		}
+		if ts.isHardBlocked(candRel, cleanName, false) {
+			_ = part.Close()
+			warnings = append(warnings, cleanName+": 安全限制，系统保留文件名禁止上传")
 			continue
 		}
 
