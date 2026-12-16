@@ -22,6 +22,9 @@ const (
 
 	OrientLandscape = "landscape"
 	OrientPortrait  = "portrait"
+
+	RingFill  = "fill"  // 0% -> 100% gradually closes
+	RingDrain = "drain" // 100% -> 0% gradually drains
 )
 
 var beijingLoc = time.FixedZone("CST", 8*3600)
@@ -32,6 +35,7 @@ type ClockConfig struct {
 	Orientation    string `json:"orientation"` // landscape | portrait
 	WorkMins       int    `json:"work_mins"`   // 25 | 45
 	BreakMins      int    `json:"break_mins"`  // 5 | 10
+	RingStyle      string `json:"ring_style"`  // fill | drain
 	StatsDate      string `json:"stats_date"`  // YYYYMMDD
 	CompletedToday int    `json:"completed_today"`
 }
@@ -50,6 +54,7 @@ func NewClockStore(dataDir string) *ClockStore {
 			Orientation: OrientLandscape,
 			WorkMins:    25,
 			BreakMins:   5,
+			RingStyle:   RingFill,
 			StatsDate:   todayDateStr(),
 		},
 	}
@@ -95,6 +100,9 @@ func (s *ClockStore) Load() {
 	}
 	if c.BreakMins != 10 {
 		c.BreakMins = 5
+	}
+	if c.RingStyle != RingDrain {
+		c.RingStyle = RingFill
 	}
 	today := todayDateStr()
 	if c.StatsDate != today {
@@ -152,6 +160,12 @@ func (s *ClockStore) Theme() string       { return s.cfg.Theme }
 func (s *ClockStore) Orientation() string { return s.cfg.Orientation }
 func (s *ClockStore) WorkMins() int       { return s.cfg.WorkMins }
 func (s *ClockStore) BreakMins() int      { return s.cfg.BreakMins }
+func (s *ClockStore) RingStyle() string {
+	if s.cfg.RingStyle == RingDrain {
+		return RingDrain
+	}
+	return RingFill
+}
 
 func (s *ClockStore) CompletedToday() int {
 	today := todayDateStr()
@@ -186,6 +200,14 @@ func (s *ClockStore) SetTheme(t string) {
 		t = ThemeLight
 	}
 	s.cfg.Theme = t
+	s.Save()
+}
+
+func (s *ClockStore) SetRingStyle(r string) {
+	if r != RingDrain {
+		r = RingFill
+	}
+	s.cfg.RingStyle = r
 	s.Save()
 }
 

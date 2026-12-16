@@ -235,7 +235,11 @@ func renderMinimalPomodoro(
 
 	progress := 0.0
 	if pomo.Total > 0 {
-		progress = 1.0 - float64(pomo.Remaining)/float64(pomo.Total)
+		if store.RingStyle() == RingDrain {
+			progress = float64(pomo.Remaining) / float64(pomo.Total)
+		} else {
+			progress = 1.0 - float64(pomo.Remaining)/float64(pomo.Total)
+		}
 		if progress < 0 {
 			progress = 0
 		} else if progress > 1 {
@@ -562,6 +566,13 @@ func drawClockSettings(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) 
 			items: []rowItem{
 				{"25 / 5 分钟", "preset:25", store.WorkMins() == 25},
 				{"45 / 10 分钟", "preset:45", store.WorkMins() == 45},
+			},
+		},
+		{
+			title: "番茄钟进度环",
+			items: []rowItem{
+				{"逐渐闭合", "ring:fill", store.RingStyle() == RingFill},
+				{"逐渐减少", "ring:drain", store.RingStyle() == RingDrain},
 			},
 		},
 	}

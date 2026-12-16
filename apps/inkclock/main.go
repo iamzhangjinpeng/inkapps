@@ -244,6 +244,10 @@ drainInit:
 						case "preset:45":
 							store.SetPreset(45, 10)
 							pomo.Reset(PhaseWork, 45)
+						case "ring:fill":
+							store.SetRingStyle(RingFill)
+						case "ring:drain":
+							store.SetRingStyle(RingDrain)
 						case "close_menu":
 							showMenu = false
 						case "exit":

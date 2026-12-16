@@ -41,11 +41,12 @@ func TestClockStorePersistenceAndDailyReset(t *testing.T) {
 	s.SetTheme(ThemeDark)
 	s.SetOrientation(OrientPortrait)
 	s.SetPreset(45, 10)
+	s.SetRingStyle(RingDrain)
 	s.IncrementCompleted()
 	s.IncrementCompleted()
 
 	s2 := NewClockStore(dir)
-	if s2.Mode() != ModePomodoro || s2.Theme() != ThemeDark || s2.Orientation() != OrientPortrait || s2.WorkMins() != 45 || s2.CompletedToday() != 2 {
+	if s2.Mode() != ModePomodoro || s2.Theme() != ThemeDark || s2.Orientation() != OrientPortrait || s2.WorkMins() != 45 || s2.RingStyle() != RingDrain || s2.CompletedToday() != 2 {
 		t.Fatalf("reloaded config mismatch: %+v", s2.cfg)
 	}
 
