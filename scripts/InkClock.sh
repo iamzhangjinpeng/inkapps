@@ -45,6 +45,7 @@ cleanup() {
     if [ "$PREV_SS" = "0" ]; then
         lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
     fi
+    rm -f "$BIN_RUN" "$BIN_RUN.tmp" 2>/dev/null || true
     rm -rf "$LOCK_DIR" 2>/dev/null || true
     # Exit code 2 means power key was pressed; skip bookshelf refresh so sleep transition stays clean.
     if [ "$EXIT_CODE" -ne 2 ]; then
@@ -67,11 +68,26 @@ if [ ! -f "$BIN_SRC" ]; then
     exit 1
 fi
 
-# /mnt/us is mounted noexec on Kindle; stage the static binary into /tmp tmpfs
+# /mnt/us is mounted noexec on Kindle; reclaim unused /tmp binaries before staging
+for _b in /tmp/inkapps-*; do
+    [ -f "$_b" ] || continue
+    [ "$_b" = "$BIN_RUN" ] && continue
+    _inuse=0
+    for _p in /proc/[0-9]*/exe; do
+        _t=$(readlink "$_p" 2>/dev/null || true)
+        if [ "$_t" = "$_b" ]; then
+            _inuse=1
+            break
+        fi
+    done
+    [ "$_inuse" = "0" ] && rm -f "$_b" 2>/dev/null || true
+done
+
 if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
-    if ! (cp -f "$BIN_SRC" "$BIN_RUN.tmp" && chmod 755 "$BIN_RUN.tmp" && mv -f "$BIN_RUN.tmp" "$BIN_RUN"); then
+    rm -f "$BIN_RUN" "$BIN_RUN.tmp" 2>/dev/null || true
+    if ! (cp -f "$BIN_SRC" "$BIN_RUN.tmp" && chmod 755 "$BIN_RUN.tmp" && mv -f "$BIN_RUN.tmp" "$BIN_RUN") 2>"$LOG_FILE"; then
         rm -f "$BIN_RUN.tmp"
-        echo "failed to stage binary to $BIN_RUN" > "$LOG_FILE" 2>&1
+        echo "failed to stage binary to $BIN_RUN" >> "$LOG_FILE" 2>&1
         exit 1
     fi
 fi
