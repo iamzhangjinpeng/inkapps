@@ -113,10 +113,14 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 
+	photosRoot := filepath.Dir(filepath.Clean(photosDir))
+	if strings.HasPrefix(filepath.Clean(photosDir), "/mnt/us/") {
+		photosRoot = "/mnt/us"
+	}
 	ts := &TransferServer{
 		booksDir:   booksDir,
 		photosDir:  photosDir,
-		photosRoot: filepath.Dir(filepath.Clean(photosDir)),
+		photosRoot: photosRoot,
 		url:        fmt.Sprintf("http://%s:%d", ip, port),
 		port:       port,
 		fwOpened:   openKindleFirewallPort(port),
@@ -132,7 +136,6 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 	ts.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      120 * time.Second,
 	}
 	go func() {
 		_ = ts.srv.Serve(ln)
@@ -299,10 +302,14 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		uploaded = append(uploaded, savedName)
+		displayName := savedName
+		if relDir != "" {
+			displayName = relDir + "/" + savedName
+		}
 		ts.recordEvent(TransferEvent{
 			Mode:     mode,
 			Action:   "upload",
-			FileName: savedName,
+			FileName: displayName,
 			Size:     written,
 			Time:     time.Now(),
 		})
@@ -442,7 +449,7 @@ func sanitizeFolderName(raw string) (string, error) {
 		}
 		b.WriteRune(r)
 	}
-	name := strings.TrimSpace(b.String())
+	name := strings.TrimRight(strings.TrimSpace(b.String()), ". ")
 	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".sdr") {
 		return "", fmt.Errorf("名称不合法")
 	}
