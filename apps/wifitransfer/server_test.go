@@ -143,3 +143,68 @@ func TestResolvePhotosDirInheritsLocalssConfig(t *testing.T) {
 		t.Errorf("ResolvePhotosDir = %q, want %q", got, customDir)
 	}
 }
+
+func TestTargetDirSelectionAndSecurity(t *testing.T) {
+	kindleRoot := t.TempDir()
+	booksDir := filepath.Join(kindleRoot, "documents")
+	photosDir := filepath.Join(kindleRoot, "screensavers")
+	_ = os.MkdirAll(booksDir, 0755)
+	_ = os.MkdirAll(photosDir, 0755)
+	_ = os.MkdirAll(filepath.Join(kindleRoot, "wallpapers"), 0755)
+	_ = os.MkdirAll(filepath.Join(kindleRoot, "zdroid-kpw4"), 0755)
+	_ = os.MkdirAll(filepath.Join(kindleRoot, "system"), 0755)
+	_ = os.MkdirAll(filepath.Join(booksDir, "科幻"), 0755)
+	_ = os.MkdirAll(filepath.Join(booksDir, "Book.sh.sdr"), 0755)
+
+	ts := &TransferServer{
+		booksDir:   booksDir,
+		photosDir:  photosDir,
+		photosRoot: kindleRoot,
+	}
+
+	// Books dir listing includes 科幻 but excludes .sdr
+	bDirs := ts.listTargetDirs(ModeBooks, "科幻")
+	foundSciFi := false
+	for _, d := range bDirs {
+		if d.Value == "科幻" && d.Selected {
+			foundSciFi = true
+		}
+		if strings.HasSuffix(d.Value, ".sdr") {
+			t.Errorf(".sdr dir leaked into books list: %+v", d)
+		}
+	}
+	if !foundSciFi {
+		t.Errorf("expected 科幻 in books dirs, got %+v", bDirs)
+	}
+
+	// Photos dir listing includes wallpapers but excludes zdroid-kpw4 and system
+	pDirs := ts.listTargetDirs(ModePhotos, "wallpapers")
+	foundWall := false
+	for _, d := range pDirs {
+		if d.Value == "wallpapers" && d.Selected {
+			foundWall = true
+		}
+		if d.Value == "zdroid-kpw4" || d.Value == "system" {
+			t.Errorf("reserved dir leaked into photos list: %+v", d)
+		}
+	}
+	if !foundWall {
+		t.Errorf("expected wallpapers in photos dirs, got %+v", pDirs)
+	}
+
+	// Security: reject traversal and reserved system/zdroid dirs
+	for _, bad := range []string{"../etc", "a/b", "system", "zdroid-kpw4", "inkapps", ".hidden"} {
+		if _, _, err := ts.resolveTargetDir(ModePhotos, bad); err == nil {
+			t.Errorf("expected photo dir %q to be rejected", bad)
+		}
+	}
+
+	// Create subfolder via /mkdir and upload into it
+	reqMk := httptest.NewRequest(http.MethodPost, "/mkdir?tab=books", strings.NewReader(url.Values{"folder": {"小说"}}.Encode()))
+	reqMk.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recMk := httptest.NewRecorder()
+	ts.handleMkdir(recMk, reqMk)
+	if _, err := os.Stat(filepath.Join(booksDir, "小说")); err != nil {
+		t.Fatalf("expected 小说 folder to be created: %v", err)
+	}
+}

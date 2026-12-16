@@ -59,16 +59,23 @@ type FileEntry struct {
 }
 
 type TransferServer struct {
-	booksDir  string
-	photosDir string
-	srv       *http.Server
-	url       string
-	port      int
-	fwOpened  bool
+	booksDir   string
+	photosDir  string
+	photosRoot string // jail root for photo target folders (e.g. /mnt/us)
+	srv        *http.Server
+	url        string
+	port       int
+	fwOpened   bool
 
 	mu       sync.Mutex
 	history  []TransferEvent
 	onChange func(ev TransferEvent)
+}
+
+type DirOption struct {
+	Value    string // relative path under jail root ("" for books root)
+	Label    string
+	Selected bool
 }
 
 // ResolvePhotosDir checks if localss has a custom images_dir configured, falling back to defaultDir.
@@ -107,18 +114,20 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	ts := &TransferServer{
-		booksDir:  booksDir,
-		photosDir: photosDir,
-		url:       fmt.Sprintf("http://%s:%d", ip, port),
-		port:      port,
-		fwOpened:  openKindleFirewallPort(port),
-		onChange:  onChange,
+		booksDir:   booksDir,
+		photosDir:  photosDir,
+		photosRoot: filepath.Dir(filepath.Clean(photosDir)),
+		url:        fmt.Sprintf("http://%s:%d", ip, port),
+		port:       port,
+		fwOpened:   openKindleFirewallPort(port),
+		onChange:   onChange,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", ts.handleIndex)
 	mux.HandleFunc("/upload", ts.handleUpload)
 	mux.HandleFunc("/delete", ts.handleDelete)
+	mux.HandleFunc("/mkdir", ts.handleMkdir)
 
 	ts.srv = &http.Server{
 		Handler:           mux,
@@ -179,18 +188,23 @@ func (ts *TransferServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if mode != ModePhotos {
 		mode = ModeBooks
 	}
+	reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	msg := r.URL.Query().Get("msg")
 	errMsg := r.URL.Query().Get("err")
 
-	var files []FileEntry
-	var targetLabel string
-	if mode == ModePhotos {
-		files = listDirFiles(ts.photosDir, allowedPhotoExts)
-		targetLabel = shortenKindlePath(ts.photosDir)
-	} else {
-		files = listDirFiles(ts.booksDir, allowedBookExts)
-		targetLabel = shortenKindlePath(ts.booksDir)
+	targetDir, relDir, err := ts.resolveTargetDir(mode, reqDir)
+	if err != nil {
+		// Fall back to default dir if query dir was invalid
+		targetDir, relDir, _ = ts.resolveTargetDir(mode, "")
 	}
+
+	var files []FileEntry
+	if mode == ModePhotos {
+		files = listDirFiles(targetDir, allowedPhotoExts)
+	} else {
+		files = listDirFiles(targetDir, allowedBookExts)
+	}
+	dirs := ts.listTargetDirs(mode, relDir)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = transferPageTmpl.Execute(w, struct {
@@ -199,7 +213,9 @@ func (ts *TransferServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 		IsPhotos    bool
 		Msg         string
 		ErrMsg      string
+		SelectedDir string
 		TargetLabel string
+		Dirs        []DirOption
 		Files       []FileEntry
 		FileCount   int
 	}{
@@ -208,7 +224,9 @@ func (ts *TransferServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 		IsPhotos:    mode == ModePhotos,
 		Msg:         msg,
 		ErrMsg:      errMsg,
-		TargetLabel: targetLabel,
+		SelectedDir: relDir,
+		TargetLabel: shortenKindlePath(targetDir),
+		Dirs:        dirs,
 		Files:       files,
 		FileCount:   len(files),
 	})
@@ -223,24 +241,29 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if mode != ModePhotos {
 		mode = ModeBooks
 	}
+	reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	isXHR := r.Header.Get("X-Requested-With") == "XMLHttpRequest"
 
-	targetDir := ts.booksDir
+	targetDir, relDir, dirErr := ts.resolveTargetDir(mode, reqDir)
+	if dirErr != nil {
+		writeUploadResponse(w, r, mode, "", isXHR, "", "目标目录无效："+dirErr.Error())
+		return
+	}
+
 	allowedExts := allowedBookExts
 	maxSize := int64(maxBookBytes)
 	if mode == ModePhotos {
-		targetDir = ts.photosDir
 		allowedExts = allowedPhotoExts
 		maxSize = int64(maxPhotoBytes)
 	}
 
 	mr, err := r.MultipartReader()
 	if err != nil {
-		writeUploadResponse(w, r, mode, isXHR, "", "上传格式无效："+err.Error())
+		writeUploadResponse(w, r, mode, relDir, isXHR, "", "上传格式无效："+err.Error())
 		return
 	}
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		writeUploadResponse(w, r, mode, isXHR, "", "创建目标目录失败："+err.Error())
+		writeUploadResponse(w, r, mode, relDir, isXHR, "", "创建目标目录失败："+err.Error())
 		return
 	}
 
@@ -287,7 +310,7 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	var okMsg, errMsg string
 	if len(uploaded) > 0 {
-		okMsg = fmt.Sprintf("成功传输 %d 个文件：%s", len(uploaded), strings.Join(uploaded, "、"))
+		okMsg = fmt.Sprintf("成功传输 %d 个文件到 %s：%s", len(uploaded), shortenKindlePath(targetDir), strings.Join(uploaded, "、"))
 	}
 	if len(errs) > 0 {
 		errMsg = strings.Join(errs, "；")
@@ -295,10 +318,10 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if okMsg == "" && errMsg == "" {
 		errMsg = "未选择任何文件"
 	}
-	writeUploadResponse(w, r, mode, isXHR, okMsg, errMsg)
+	writeUploadResponse(w, r, mode, relDir, isXHR, okMsg, errMsg)
 }
 
-func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
+func (ts *TransferServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	mode := r.URL.Query().Get("tab")
 	if mode != ModePhotos {
 		mode = ModeBooks
@@ -308,20 +331,55 @@ func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	rawName := strings.TrimSpace(r.FormValue("folder"))
+	folder, err := sanitizeFolderName(rawName)
+	if err != nil {
+		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("文件夹名无效："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	targetDir, relDir, err := ts.resolveTargetDir(mode, folder)
+	if err != nil {
+		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("无法创建该目录："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("创建目录失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	q := "/?tab=" + mode + "&dir=" + template.URLQueryEscaper(relDir) + "&msg=" + template.URLQueryEscaper("已创建并切换至目录："+shortenKindlePath(targetDir))
+	http.Redirect(w, r, q, http.StatusSeeOther)
+}
+
+func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
+	mode := r.URL.Query().Get("tab")
+	if mode != ModePhotos {
+		mode = ModeBooks
+	}
+	reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/?tab="+mode, http.StatusSeeOther)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	name := strings.TrimSpace(r.FormValue("name"))
 
-	// Only allow deleting photos (safe basename check inside photosDir) to avoid accidental book/script deletion.
+	// Only allow deleting photos (safe basename check inside selected photo dir) to avoid accidental book/script deletion.
 	if mode != ModePhotos {
 		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("为安全起见，仅支持在网页端删除屏保图片"), http.StatusSeeOther)
 		return
 	}
-	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") || !allowedPhotoExts[strings.ToLower(filepath.Ext(name))] {
-		http.Redirect(w, r, "/?tab=photos&err="+template.URLQueryEscaper("非法文件名"), http.StatusSeeOther)
+	targetDir, relDir, dirErr := ts.resolveTargetDir(ModePhotos, reqDir)
+	if dirErr != nil {
+		http.Redirect(w, r, "/?tab=photos&err="+template.URLQueryEscaper("非法目录"), http.StatusSeeOther)
 		return
 	}
-	fullPath := filepath.Join(ts.photosDir, name)
+	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") || !allowedPhotoExts[strings.ToLower(filepath.Ext(name))] {
+		http.Redirect(w, r, "/?tab=photos&dir="+template.URLQueryEscaper(relDir)+"&err="+template.URLQueryEscaper("非法文件名"), http.StatusSeeOther)
+		return
+	}
+	fullPath := filepath.Join(targetDir, name)
 	if err := os.Remove(fullPath); err != nil {
-		http.Redirect(w, r, "/?tab=photos&err="+template.URLQueryEscaper("删除失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/?tab=photos&dir="+template.URLQueryEscaper(relDir)+"&err="+template.URLQueryEscaper("删除失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	ts.recordEvent(TransferEvent{
@@ -330,20 +388,24 @@ func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 		FileName: name,
 		Time:     time.Now(),
 	})
-	http.Redirect(w, r, "/?tab=photos&msg="+template.URLQueryEscaper("已删除："+name), http.StatusSeeOther)
+	http.Redirect(w, r, "/?tab=photos&dir="+template.URLQueryEscaper(relDir)+"&msg="+template.URLQueryEscaper("已删除："+name), http.StatusSeeOther)
 }
 
-func writeUploadResponse(w http.ResponseWriter, r *http.Request, mode string, isXHR bool, okMsg, errMsg string) {
+func writeUploadResponse(w http.ResponseWriter, r *http.Request, mode, relDir string, isXHR bool, okMsg, errMsg string) {
 	if isXHR {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":  errMsg == "" || okMsg != "",
 			"msg": okMsg,
 			"err": errMsg,
+			"dir": relDir,
 		})
 		return
 	}
 	q := "/?tab=" + mode
+	if relDir != "" {
+		q += "&dir=" + template.URLQueryEscaper(relDir)
+	}
 	if okMsg != "" {
 		q += "&msg=" + template.URLQueryEscaper(okMsg)
 	}
@@ -351,6 +413,148 @@ func writeUploadResponse(w http.ResponseWriter, r *http.Request, mode string, is
 		q += "&err=" + template.URLQueryEscaper(errMsg)
 	}
 	http.Redirect(w, r, q, http.StatusSeeOther)
+}
+
+func isReservedKindleDir(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" || strings.HasPrefix(low, ".") || strings.HasSuffix(low, ".sdr") || strings.HasPrefix(low, "zdroid") {
+		return true
+	}
+	switch low {
+	case "system", "inkapps", "koreader", "extensions", "documents", "audible", "fonts", "dk_system", "kual", "mrpackages", "usbnet", "linkss":
+		return true
+	}
+	return false
+}
+
+func sanitizeFolderName(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("名称不能为空")
+	}
+	if strings.ContainsAny(raw, `/\`) || strings.Contains(raw, "..") {
+		return "", fmt.Errorf("不能包含路径分隔符或 ..")
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsControl(r) || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	name := strings.TrimSpace(b.String())
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".sdr") {
+		return "", fmt.Errorf("名称不合法")
+	}
+	if len([]rune(name)) > 40 {
+		name = string([]rune(name)[:40])
+	}
+	return name, nil
+}
+
+func (ts *TransferServer) photoJailRoot() string {
+	if ts.photosRoot != "" {
+		return filepath.Clean(ts.photosRoot)
+	}
+	return filepath.Dir(filepath.Clean(ts.photosDir))
+}
+
+// resolveTargetDir safely resolves a user-selected relative folder inside the mode's jail root.
+func (ts *TransferServer) resolveTargetDir(mode, relDir string) (absPath string, cleanRel string, err error) {
+	relDir = strings.TrimSpace(relDir)
+	if mode == ModePhotos {
+		root := ts.photoJailRoot()
+		if relDir == "" {
+			defRel, rErr := filepath.Rel(root, filepath.Clean(ts.photosDir))
+			if rErr != nil || defRel == "." || strings.HasPrefix(defRel, "..") {
+				return filepath.Clean(ts.photosDir), filepath.Base(ts.photosDir), nil
+			}
+			return filepath.Clean(ts.photosDir), defRel, nil
+		}
+		name, sErr := sanitizeFolderName(relDir)
+		if sErr != nil {
+			return "", "", sErr
+		}
+		if isReservedKindleDir(name) {
+			return "", "", fmt.Errorf("禁止使用系统目录 %q", name)
+		}
+		cand := filepath.Join(root, name)
+		rel, rErr := filepath.Rel(root, cand)
+		if rErr != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, string(filepath.Separator)) {
+			return "", "", fmt.Errorf("路径越界")
+		}
+		return cand, rel, nil
+	}
+
+	// ModeBooks: jailed inside ts.booksDir ("" means root documents/ itself; 1-level subfolder allowed)
+	root := filepath.Clean(ts.booksDir)
+	if relDir == "" {
+		return root, "", nil
+	}
+	name, sErr := sanitizeFolderName(relDir)
+	if sErr != nil {
+		return "", "", sErr
+	}
+	cand := filepath.Join(root, name)
+	rel, rErr := filepath.Rel(root, cand)
+	if rErr != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, string(filepath.Separator)) {
+		return "", "", fmt.Errorf("路径越界")
+	}
+	return cand, rel, nil
+}
+
+func (ts *TransferServer) listTargetDirs(mode, selectedRel string) []DirOption {
+	var out []DirOption
+	seen := map[string]bool{}
+	add := func(val, label string) {
+		if seen[val] {
+			return
+		}
+		seen[val] = true
+		out = append(out, DirOption{
+			Value:    val,
+			Label:    label,
+			Selected: val == selectedRel,
+		})
+	}
+
+	if mode == ModeBooks {
+		rootLabel := shortenKindlePath(ts.booksDir)
+		add("", rootLabel+"（默认根目录）")
+		if entries, err := os.ReadDir(ts.booksDir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				name := ent.Name()
+				if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".sdr") {
+					continue
+				}
+				add(name, rootLabel+name+"/")
+			}
+		}
+		return out
+	}
+
+	// ModePhotos: default photosDir first, then any safe 1-level sibling directories under photosRoot
+	root := ts.photoJailRoot()
+	defRel, _ := filepath.Rel(root, filepath.Clean(ts.photosDir))
+	if defRel != "" && defRel != "." && !strings.HasPrefix(defRel, "..") {
+		add(defRel, defRel+"/（当前屏保目录）")
+	}
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if isReservedKindleDir(name) {
+				continue
+			}
+			add(name, name+"/")
+		}
+	}
+	return out
 }
 
 // sanitizeUploadFilename strips path components & unsafe control chars and enforces extension allowlist.
@@ -590,6 +794,12 @@ h1{font-size:20px;margin:0 0 12px;display:flex;align-items:center;justify-conten
 .tab.active{background:#111;color:#fff}
 .msg{background:#edf7ed;border:1px solid #b7dfb9;color:#1b5e20;padding:10px 12px;border-radius:10px;margin-bottom:12px;font-size:14px;word-break:break-all}
 .err{background:#fdecea;border:1px solid #f5c2c0;color:#b71c1c;padding:10px 12px;border-radius:10px;margin-bottom:12px;font-size:14px;word-break:break-all}
+.dir-row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+.dir-row label{font-size:13px;color:#555;white-space:nowrap}
+select{flex:1;padding:9px 10px;border:1px solid #ccc;border-radius:8px;font-size:14px;background:#fff;color:#111}
+form.mkdir{display:flex;gap:8px;margin-bottom:12px}
+form.mkdir input[type=text]{flex:1;padding:8px 10px;border:1px solid #ddd;border-radius:8px;font-size:14px}
+button.sec{padding:8px 12px;border:none;border-radius:8px;background:#e9e9e9;color:#111;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
 .drop{border:2px dashed #bbb;border-radius:12px;padding:22px 14px;text-align:center;background:#fafafa;margin-bottom:12px}
 .drop p{margin:0 0 10px;font-size:14px;color:#444}
 input[type=file]{width:100%;font-size:14px}
@@ -616,7 +826,19 @@ li:last-child{border-bottom:none}
   </div>
   {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
   {{if .ErrMsg}}<div class="err">{{.ErrMsg}}</div>{{end}}
-  <form id="upForm" method="post" action="/upload?tab={{.Mode}}" enctype="multipart/form-data">
+  <div class="dir-row">
+    <label for="dirSel">目标目录</label>
+    <select id="dirSel" onchange="window.location.href='/?tab={{.Mode}}&dir='+encodeURIComponent(this.value)">
+      {{range .Dirs}}
+      <option value="{{.Value}}" {{if .Selected}}selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+  </div>
+  <form class="mkdir" method="post" action="/mkdir?tab={{.Mode}}">
+    <input type="text" name="folder" placeholder="{{if .IsBooks}}新建书架子文件夹（可选）{{else}}新建屏保图片文件夹（可选）{{end}}" maxlength="40">
+    <button class="sec" type="submit">新建</button>
+  </form>
+  <form id="upForm" method="post" action="/upload?tab={{.Mode}}&dir={{.SelectedDir}}" enctype="multipart/form-data">
     <div class="drop">
       {{if .IsBooks}}
       <p>支持 .azw3 / .mobi / .epub / .pdf / .txt 等（可多选，单本最大 200MB）</p>
@@ -641,7 +863,7 @@ li:last-child{border-bottom:none}
       <span class="fname">{{.Name}}</span>
       <span class="fsize">{{.SizeStr}}</span>
       {{if $.IsPhotos}}
-      <form method="post" action="/delete?tab=photos"><input type="hidden" name="name" value="{{.Name}}"><button class="del" type="submit">删除</button></form>
+      <form method="post" action="/delete?tab=photos&dir={{$.SelectedDir}}"><input type="hidden" name="name" value="{{.Name}}"><button class="del" type="submit">删除</button></form>
       {{end}}
     </li>
     {{end}}
@@ -681,6 +903,7 @@ li:last-child{border-bottom:none}
       try {
         var res = JSON.parse(xhr.responseText);
         var q = '/?tab={{.Mode}}';
+        if (res.dir) q += '&dir=' + encodeURIComponent(res.dir);
         if (res.msg) q += '&msg=' + encodeURIComponent(res.msg);
         if (res.err) q += '&err=' + encodeURIComponent(res.err);
         window.location.href = q;
