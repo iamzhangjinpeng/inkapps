@@ -21,13 +21,15 @@ inkapps/
 │   ├── localss/           # 独立原生「本地屏保」（自定义目录 + 触屏选目录 + 16 级抖动）
 │   ├── danxiangli/        # 独立原生「单向历」锁屏（OWSPACE 每日日历 + 去四角线 + 全屏/圆角/直角）
 │   ├── onepage/           # 独立原生「ONE壁纸」锁屏（ONE · 一个每日图文 + 三样式 + 圆角/直角）
-│   └── artistwallpaper/   # 独立原生「摇滚封面」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
+│   ├── artistwallpaper/   # 独立原生「摇滚封面」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
+│   └── inkclock/          # 独立原生「墨水时钟」（机械翻页时钟 + 番茄专注钟，横竖屏 + 深浅双主题）
 ├── scripts/
 │   ├── BookOfAnswers.sh   # 《答案之书》书架入口（含精装封面）
 │   ├── LocalScreensaver.sh# 《本地屏保》书架入口（含相册封面）
 │   ├── DanXiangLi.sh      # 《单向历》书架入口（含 OWSPACE 封面）
 │   ├── ONEWallpaper.sh    # 《ONE壁纸》书架入口（含 ONE · 一个封面）
-│   └── ArtistWallpaper.sh # 《摇滚封面》书架入口（含墨水屏音乐图标封面）
+│   ├── ArtistWallpaper.sh # 《摇滚封面》书架入口（含墨水屏音乐图标封面）
+│   └── InkClock.sh        # 《墨水时钟》书架入口（含翻页时钟封面）
 └── Makefile
 ```
 
@@ -89,6 +91,16 @@ inkapps/
 | :---: | :---: | :---: |
 | <img src="docs/images/rockcover-full.png" width="240" alt="摇滚封面全屏" /> | <img src="docs/images/rockcover-card.png" width="240" alt="摇滚封面白底卡" /> | <img src="docs/images/rockcover-qr.png" width="240" alt="摇滚封面扫码管理" /> |
 
+### 6. `inkclock`（墨水时钟 · 翻页时钟 / 番茄专注钟）
+
+- **桌搭摆件双模式**：一键在 **极简机械翻页时钟** 与 **番茄专注钟**（25/5 与 45/10 预设、进度条、今日完成番茄计数）间切换，支持 **横屏 / 竖屏** 与 **浅纸白 / 极夜黑** 双主题。
+- **低功耗防残影**：时钟模式精准对齐整分钟局刷（0% 空闲 CPU），整点自动全刷消残影；番茄钟正常倒计时每 10 秒刷新一次、最后 10 秒逐秒倒数，兼顾流畅与省电。
+- **自动防息屏与安全退出**：运行期间通过 LIPC 临时禁止自动休眠，点退出或按电源键立即恢复原生休眠策略，0 后台常驻。
+
+| 横屏翻页时钟（极夜黑） | 竖屏番茄专注钟（浅纸白） |
+| :---: | :---: |
+| <img src="docs/images/inkclock-clock.png" width="320" alt="墨水时钟横屏" /> | <img src="docs/images/inkclock-pomo.png" width="220" alt="番茄专注钟竖屏" /> |
+
 ## 安装方式
 
 ### 方式一：免命令行拖拽安装（推荐，适合所有用户）
@@ -101,6 +113,7 @@ inkapps/
    - `DanXiangLi.zip` — 「单向历」
    - `ONEWallpaper.zip` — 「ONE壁纸」
    - `RockCover.zip` — 「摇滚封面」
+   - `InkClock.zip` — 「墨水时钟」
 2. 解压后可看到 `inkapps` 和 `documents` 两个文件夹；
 3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹**直接拖进 Kindle U 盘根目录**（系统提示文件夹已存在时选「合并 / 替换」）；
 4. 安全弹出 Kindle 并拔线，书架上即可看到对应封面图标，点击即用。
@@ -123,4 +136,5 @@ make deploy-localss KINDLE=/Volumes/Kindle         # 部署《本地屏保》
 make deploy-danxiangli KINDLE=/Volumes/Kindle      # 部署《单向历》
 make deploy-onepage KINDLE=/Volumes/Kindle         # 部署《ONE壁纸》
 make deploy-artistwallpaper KINDLE=/Volumes/Kindle # 部署《摇滚封面》
+make deploy-inkclock KINDLE=/Volumes/Kindle        # 部署《墨水时钟》
 ```

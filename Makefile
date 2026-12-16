@@ -1,5 +1,5 @@
 APP := bookofanswers
-APPS := bookofanswers localss danxiangli onepage artistwallpaper
+APPS := bookofanswers localss danxiangli onepage artistwallpaper inkclock
 DIST := dist
 PREVIEW := preview
 KINDLE ?= /Volumes/Kindle
@@ -7,11 +7,11 @@ KINDLE ?= /Volumes/Kindle
 # Avoid GOROOT mismatch when Homebrew go coexists with an older /usr/local/go
 unexport GOROOT
 
-.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper clean
+.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-inkclock release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-inkclock clean
 
 all: build-all
 
-build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper
+build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-inkclock
 
 build-kindle:
 	@mkdir -p $(DIST)
@@ -43,6 +43,12 @@ build-artistwallpaper:
 		go build -trimpath -ldflags="-s -w" -o $(DIST)/artistwallpaper ./apps/artistwallpaper
 	@ls -lh $(DIST)/artistwallpaper
 
+build-inkclock:
+	@mkdir -p $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
+		go build -trimpath -ldflags="-s -w" -o $(DIST)/inkclock ./apps/inkclock
+	@ls -lh $(DIST)/inkclock
+
 preview:
 	@mkdir -p $(PREVIEW)
 	go run ./apps/bookofanswers -preview-dir $(PREVIEW)
@@ -50,11 +56,12 @@ preview:
 	go run ./apps/danxiangli -preview-dir $(PREVIEW)
 	go run ./apps/onepage -preview-dir $(PREVIEW)
 	go run ./apps/artistwallpaper -preview-dir $(PREVIEW)
+	go run ./apps/inkclock -preview-dir $(PREVIEW)
 
 test:
 	go test ./...
 
-deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper
+deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-inkclock
 	@sync
 
 deploy-usb: build-kindle
@@ -112,6 +119,17 @@ deploy-artistwallpaper: build-artistwallpaper
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
 	@echo "Deployed artistwallpaper (摇滚封面) to $(KINDLE)."
 
+deploy-inkclock: build-inkclock
+	@if [ ! -d "$(KINDLE)/documents" ]; then \
+		echo "Error: Kindle not mounted at $(KINDLE)"; exit 1; \
+	fi
+	@mkdir -p "$(KINDLE)/inkapps/bin" "$(KINDLE)/inkapps/inkclock"
+	COPYFILE_DISABLE=1 cp -f "$(DIST)/inkclock" "$(KINDLE)/inkapps/bin/inkclock"
+	COPYFILE_DISABLE=1 cp -f "scripts/InkClock.sh" "$(KINDLE)/documents/InkClock.sh"
+	@rm -rf "$(KINDLE)/documents/InkClock.sh.sdr" "$(KINDLE)/documents/._InkClock.sh"
+	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
+	@echo "Deployed inkclock (墨水时钟) to $(KINDLE)."
+
 release-zips: build-all
 	@rm -rf $(DIST)/release $(DIST)/stage
 	@mkdir -p $(DIST)/release
@@ -130,6 +148,7 @@ release-zips: build-all
 	pack "DanXiangLi" "danxiangli" "DanXiangLi.sh" ""; \
 	pack "ONEWallpaper" "onepage" "ONEWallpaper.sh" ""; \
 	pack "RockCover" "artistwallpaper" "ArtistWallpaper.sh" ""; \
+	pack "InkClock" "inkclock" "InkClock.sh" ""; \
 	rm -rf $(DIST)/stage; \
 	(cd $(DIST)/release && (sha256sum *.zip 2>/dev/null || shasum -a 256 *.zip) > SHA256SUMS.txt)
 	@ls -lh $(DIST)/release/
