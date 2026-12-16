@@ -265,9 +265,6 @@ drainInit:
 				continue
 			}
 
-			if pt.In(layout.ExitRect) {
-				return 0
-			}
 			if pt.In(layout.MenuRect) {
 				showMenu = true
 				layout = redraw(store.Theme() == ThemeDark)

@@ -72,7 +72,6 @@ type HitRegion struct {
 
 type ScreenLayout struct {
 	Canvas       *ui.Canvas
-	ExitRect     image.Rectangle
 	MenuRect     image.Rectangle
 	PanelRect    image.Rectangle
 	ActionHits   []HitRegion
@@ -100,16 +99,14 @@ func RenderClockScreen(
 
 	c := ui.NewCanvas(w, h, pal.bg)
 
-	// Minimalist, unobtrusive hairline corner icons (generous touch hitboxes, zero visual clutter)
+	// Minimalist, unobtrusive hairline top-right menu icon (exit via menu to avoid accidental taps)
 	margin := scale(22)
 	iconSz := scale(20)
-	drawMinimalClose(c, margin, margin, iconSz, pal.textMuted)
 	drawMinimalMenu(c, w-margin-iconSz, margin, iconSz, pal.textMuted)
 
 	padHit := scale(24)
 	layout := &ScreenLayout{
 		Canvas:   c,
-		ExitRect: image.Rect(margin-padHit, margin-padHit, margin+iconSz+padHit, margin+iconSz+padHit),
 		MenuRect: image.Rect(w-margin-iconSz-padHit, margin-padHit, w-margin+padHit, margin+iconSz+padHit),
 	}
 
@@ -500,23 +497,6 @@ func drawProgressDial(c *ui.Canvas, cx, cy, r, trackThick, fillThick, progress f
 			}
 
 			c.Img.SetGray(x, y, color.Gray{Y: uint8(math.Round(val))})
-		}
-	}
-}
-
-func drawMinimalClose(c *ui.Canvas, x, y, sz int, col uint8) {
-	b := c.Img.Bounds()
-	thick := max(2, sz/10)
-	for i := 0; i < sz; i++ {
-		for t := -thick / 2; t <= thick/2; t++ {
-			px1, py1 := x+i, y+i+t
-			if px1 >= b.Min.X && px1 < b.Max.X && py1 >= b.Min.Y && py1 < b.Max.Y {
-				c.Img.SetGray(px1, py1, color.Gray{Y: col})
-			}
-			px2, py2 := x+sz-1-i, y+i+t
-			if px2 >= b.Min.X && px2 < b.Max.X && py2 >= b.Min.Y && py2 < b.Max.Y {
-				c.Img.SetGray(px2, py2, color.Gray{Y: col})
-			}
 		}
 	}
 }
