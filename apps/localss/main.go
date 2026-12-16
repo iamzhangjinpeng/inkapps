@@ -107,6 +107,7 @@ func main() {
 		curName = images[curIdx]
 		src, err := screensaver.DecodeImageFile(curName)
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "localss: decode %s failed: %v\n", curName, err)
 			curPreview = nil
 			return
 		}
@@ -202,7 +203,7 @@ drainInit:
 						case hit.Action == "ss:enable":
 							if len(images) == 0 {
 								notice = "当前目录内暂无 PNG/JPG 图片，请切换目录或放入图片"
-							} else if screensaver.QueryStatus().IsOwnedBy(appID) {
+							} else if screensaver.QueryStatus().IsCurrentOwner(appID) {
 								notice = "本地屏保已在运行中，按电源键锁屏即可生效"
 							} else if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir, "-images-dir", store.ImagesDir()); err != nil {
 								notice = err.Error()

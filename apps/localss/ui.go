@@ -70,6 +70,9 @@ func RenderScreen(
 	if previewImg != nil {
 		// Fullscreen photo preview
 		copyGray(c.Img, previewImg)
+	} else if imageCount > 0 {
+		// Current file exists but could not be decoded
+		drawDecodeErrorCard(c, fb, w, h, scale, imageName, imageCount)
 	} else {
 		// Clean empty-state card
 		drawEmptyCard(c, fb, w, h, scale, store.ImagesDir())
@@ -143,6 +146,53 @@ func drawEmptyCard(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	cy += boxH + scale(22)
 
 	tip := "放入图片后重新打开本程序，点右上角菜单即可开启系统锁屏。"
+	tipLines := ui.WrapText(bodyFace, tip, iw)
+	c.DrawWrappedText(bodyFace, tipLines, ix, cy, 1.4, grayLightMuted, 0)
+}
+
+func drawDecodeErrorCard(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int, imageName string, imageCount int) {
+	cardW := int(float64(w) * 0.84)
+	cardH := int(float64(h) * 0.52)
+	cardX := (w - cardW) / 2
+	cardY := (h - cardH) / 2
+	rad := scale(24)
+
+	c.FillRoundedRect(cardX, cardY+scale(6), cardW, cardH, rad, grayShadowDark)
+	c.StrokeRoundedRect(cardX, cardY, cardW, cardH, rad, 2, grayLightBorder, grayWhite)
+
+	pad := scale(32)
+	ix := cardX + pad
+	iw := cardW - 2*pad
+	cy := cardY + scale(44)
+
+	titleFace := mustFace(fb, ui.FontSerif, scale(24))
+	bodyFace := mustFace(fb, ui.FontSans, scale(15))
+	monoFace := mustFace(fb, ui.FontSans, scale(14))
+
+	c.DrawText(titleFace, "当前图片无法解码", ix, cy, grayBlack, 2)
+	cy += titleFace.Metrics().Height.Ceil() + scale(14)
+	c.DrawHLine(ix, cy, iw, 2, grayLightDivider)
+	cy += scale(24)
+
+	msg := "该文件可能已损坏，或不是标准的 PNG / JPG 图片："
+	lines := ui.WrapText(bodyFace, msg, iw)
+	cy += c.DrawWrappedText(bodyFace, lines, ix, cy, 1.45, grayBlack, 0)
+	cy += scale(18)
+
+	boxH := scale(40)
+	c.StrokeRoundedRect(ix, cy, iw, boxH, scale(10), 2, grayLightBorder, grayBackdrop)
+	nameText := truncateRunes(filepath.Base(imageName), 28)
+	if nameText == "" || nameText == "." {
+		nameText = "(未知文件)"
+	}
+	nw := ui.MeasureString(monoFace, nameText)
+	c.DrawText(monoFace, nameText, ix+(iw-nw)/2, cy+(boxH-monoFace.Metrics().Height.Ceil())/2, grayBlack, 1)
+	cy += boxH + scale(22)
+
+	tip := "请检查文件格式，或点右上角菜单切换其他含图目录。"
+	if imageCount > 1 {
+		tip = "左右滑动或轻点屏幕可切换下一张图片，后台锁屏也会自动跳过无法解码的文件。"
+	}
 	tipLines := ui.WrapText(bodyFace, tip, iw)
 	c.DrawWrappedText(bodyFace, tipLines, ix, cy, 1.4, grayLightMuted, 0)
 }

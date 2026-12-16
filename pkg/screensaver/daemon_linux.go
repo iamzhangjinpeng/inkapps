@@ -47,6 +47,9 @@ func QueryStatus() Status {
 			st.OwnerApp = owner.App
 			st.OwnerName = owner.Name
 		}
+		if exe, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe")); err == nil && strings.HasSuffix(exe, " (deleted)") {
+			st.BinaryUpdated = true
+		}
 		return st
 	}
 

@@ -228,7 +228,7 @@ func main() {
 								startAsyncFetch(true)
 								break
 							}
-							if screensaver.QueryStatus().IsOwnedBy(appID) {
+							if screensaver.QueryStatus().IsCurrentOwner(appID) {
 								notice = "单向历屏保已在运行中，按电源键锁屏即可生效"
 							} else if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 								notice = err.Error()

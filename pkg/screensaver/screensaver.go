@@ -29,6 +29,7 @@ type Status struct {
 	OwnerApp         string
 	OwnerName        string
 	PID              int
+	BinaryUpdated    bool
 	ExternalConflict bool
 	BlanketModules   string
 }
@@ -36,6 +37,11 @@ type Status struct {
 // IsOwnedBy reports whether the given inkapps appID currently owns the lockscreen.
 func (s Status) IsOwnedBy(appID string) bool {
 	return s.Active && s.OwnerApp == appID
+}
+
+// IsCurrentOwner reports whether appID owns the lockscreen and is already running the latest staged binary.
+func (s Status) IsCurrentOwner(appID string) bool {
+	return s.IsOwnedBy(appID) && !s.BinaryUpdated
 }
 
 // SummaryZH returns a concise Chinese status line suitable for e-ink settings panels.

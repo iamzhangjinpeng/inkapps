@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/image/font"
+
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
@@ -124,6 +126,7 @@ func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h 
 	if !isCard && meta.ImageAuthor != "" {
 		catLabel = catLabel + " · " + meta.ImageAuthor
 	}
+	catLabel = truncateToWidth(catFace, catLabel, maxInt(40, cw-2*pad))
 	content.DrawText(catFace, catLabel, pad, photoH+(catH-catFace.Metrics().Height.Ceil())/2, pal.catText, 1)
 
 	// 3. Info (quote) panel on the left + vertical rule + Date panel on the right
@@ -244,6 +247,7 @@ func RenderOneWallpaper(fb *ui.FontBook, photo image.Image, meta *OneMeta, w, h 
 		footFace := mustFace(fb, ui.FontSans, maxInt(11, roundInt(float64(w)*0.017)))
 		footText := buildFooterText(meta)
 		if footText != "" {
+			footText = truncateToWidth(footFace, footText, cardRect.Dx())
 			fw := ui.MeasureString(footFace, footText)
 			c.DrawText(footFace, footText, (w-fw)/2, footerY+(footerH-footFace.Metrics().Height.Ceil())/2, pal.rule, 1)
 		}
@@ -320,4 +324,19 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func truncateToWidth(face font.Face, s string, maxW int) string {
+	if ui.MeasureString(face, s) <= maxW {
+		return s
+	}
+	runes := []rune(s)
+	for len(runes) > 1 {
+		runes = runes[:len(runes)-1]
+		cand := string(runes) + "…"
+		if ui.MeasureString(face, cand) <= maxW {
+			return cand
+		}
+	}
+	return "…"
 }
