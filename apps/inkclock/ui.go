@@ -558,7 +558,7 @@ func drawClockSettings(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) 
 	return hits, image.Rect(px, py, px+panelW, py+totalH)
 }
 
-// RenderCoverIcon draws a crisp phone-app-style split-flap clock cover for "墨水时钟".
+// RenderCoverIcon draws an ultra-minimalist SF-Symbols-style alarm clock cover for "墨水时钟".
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
 		bgCanvas   uint8 = 0xF4
@@ -578,27 +578,30 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	iconSz := w * 58 / 100
 	iconX := cx - iconSz/2
 	iconY := h * 20 / 100
-	iconRad := iconSz * 22 / 100
+	iconRad := iconSz * 23 / 100
 
 	c.FillRoundedRect(iconX, iconY+max(4, h*10/900), iconSz, iconSz, iconRad, shadowGray)
 	c.FillRoundedRect(iconX, iconY, iconSz, iconSz, iconRad, iconDark)
 
-	// Inner white split-flap card displaying "09"
-	pad := iconSz * 16 / 100
-	fx, fy := iconX+pad, iconY+pad
-	fw, fh := iconSz-2*pad, iconSz-2*pad
-	c.FillRoundedRect(fx, fy, fw, fh, iconRad/2, 0xFF)
+	// Ultra-minimalist alarm clock glyph (pure white on dark squircle):
+	// just a clean dial ring, two crisp angled bell arcs at top, and two clean hands.
+	fcx := float64(cx)
+	fcy := float64(iconY) + float64(iconSz)*0.525
+	dialR := float64(iconSz) * 0.285
+	stroke := float64(iconSz) * 0.048
 
-	numFace := ui.MustFace(fb, ui.FontSans, fh*66/100)
-	num := "09"
-	nw := ui.MeasureString(numFace, num)
-	asc := numFace.Metrics().Ascent.Ceil()
-	drawBoldText(c, numFace, num, fx+(fw-nw)/2, fy+(fh-asc)/2-numFace.Metrics().Descent.Ceil()/3, iconDark, 3)
+	// 1. Clean circular dial ring (white stroke, dark interior)
+	strokeAACircle(c.Img, fcx, fcy, dialR, stroke, 0xFF)
 
-	// Classic horizontal split-flap seam
-	midY := fy + fh/2
-	seamH := max(4, fh/32)
-	c.FillRect(fx, midY-seamH/2, fw, seamH, iconDark)
+	// 2. Two crisp minimal bell arcs at top-left (-148°..-114°) and top-right (-66°..-32°)
+	bellArcR := dialR + stroke*2.05
+	strokeAAArc(c.Img, fcx, fcy, bellArcR, -148, -116, stroke*0.92, 0xFF)
+	strokeAAArc(c.Img, fcx, fcy, bellArcR, -64, -32, stroke*0.92, 0xFF)
+
+	// 3. Minimalist hands: vertical 12-o'clock minute hand + angled 4-o'clock hour hand
+	drawAACapsule(c.Img, fcx, fcy, fcx, fcy-dialR*0.56, stroke*0.46, 0xFF)
+	hAng := 34.0 * math.Pi / 180.0
+	drawAACapsule(c.Img, fcx, fcy, fcx+math.Cos(hAng)*dialR*0.44, fcy+math.Sin(hAng)*dialR*0.44, stroke*0.46, 0xFF)
 
 	titleFace := ui.MustFace(fb, ui.FontSans, w*64/600)
 	title := "墨水时钟"
@@ -613,4 +616,108 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	c.DrawText(subFace, sub, cx-sw/2, subY, subGray, 1)
 
 	return c
+}
+
+func blendGrayPixel(img *image.Gray, x, y int, col uint8, alpha float64) {
+	if alpha <= 0 {
+		return
+	}
+	b := img.Bounds()
+	if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+		return
+	}
+	if alpha >= 1 {
+		img.SetGray(x, y, color.Gray{Y: col})
+		return
+	}
+	cur := float64(img.GrayAt(x, y).Y)
+	out := cur*(1-alpha) + float64(col)*alpha
+	img.SetGray(x, y, color.Gray{Y: uint8(math.Round(out))})
+}
+
+func strokeAACircle(img *image.Gray, cx, cy, r, thickness float64, col uint8) {
+	half := thickness * 0.5
+	outer := r + half
+	minX := int(math.Floor(cx - outer - 1))
+	maxX := int(math.Ceil(cx + outer + 1))
+	minY := int(math.Floor(cy - outer - 1))
+	maxY := int(math.Ceil(cy + outer + 1))
+	for y := minY; y <= maxY; y++ {
+		dy := float64(y) + 0.5 - cy
+		for x := minX; x <= maxX; x++ {
+			dx := float64(x) + 0.5 - cx
+			d := math.Abs(math.Hypot(dx, dy)-r) - half
+			if d < 0.5 {
+				alpha := math.Max(0, math.Min(1, 0.5-d))
+				blendGrayPixel(img, x, y, col, alpha)
+			}
+		}
+	}
+}
+
+// strokeAAArc draws an anti-aliased rounded-cap circular arc from startDeg to endDeg (degrees, 0 = right, -90 = up).
+func strokeAAArc(img *image.Gray, cx, cy, r, startDeg, endDeg, thickness float64, col uint8) {
+	half := thickness * 0.5
+	outer := r + half
+	minX := int(math.Floor(cx - outer - 1))
+	maxX := int(math.Ceil(cx + outer + 1))
+	minY := int(math.Floor(cy - outer - 1))
+	maxY := int(math.Ceil(cy + outer + 1))
+
+	a0 := startDeg * math.Pi / 180.0
+	a1 := endDeg * math.Pi / 180.0
+	x0, y0 := cx+math.Cos(a0)*r, cy+math.Sin(a0)*r
+	x1, y1 := cx+math.Cos(a1)*r, cy+math.Sin(a1)*r
+
+	for y := minY; y <= maxY; y++ {
+		py := float64(y) + 0.5
+		dy := py - cy
+		for x := minX; x <= maxX; x++ {
+			px := float64(x) + 0.5
+			dx := px - cx
+			ang := math.Atan2(dy, dx)
+			var d float64
+			if ang >= a0 && ang <= a1 {
+				d = math.Abs(math.Hypot(dx, dy)-r) - half
+			} else {
+				d0 := math.Hypot(px-x0, py-y0) - half
+				d1 := math.Hypot(px-x1, py-y1) - half
+				d = math.Min(d0, d1)
+			}
+			if d < 0.5 {
+				alpha := math.Max(0, math.Min(1, 0.5-d))
+				blendGrayPixel(img, x, y, col, alpha)
+			}
+		}
+	}
+}
+
+func drawAACapsule(img *image.Gray, x0, y0, x1, y1, r float64, col uint8) {
+	minX := int(math.Floor(math.Min(x0, x1) - r - 1))
+	maxX := int(math.Ceil(math.Max(x0, x1) + r + 1))
+	minY := int(math.Floor(math.Min(y0, y1) - r - 1))
+	maxY := int(math.Ceil(math.Max(y0, y1) + r + 1))
+	vx, vy := x1-x0, y1-y0
+	l2 := vx*vx + vy*vy
+	for y := minY; y <= maxY; y++ {
+		py := float64(y) + 0.5
+		for x := minX; x <= maxX; x++ {
+			px := float64(x) + 0.5
+			var t float64
+			if l2 > 1e-6 {
+				t = ((px-x0)*vx + (py-y0)*vy) / l2
+				if t < 0 {
+					t = 0
+				} else if t > 1 {
+					t = 1
+				}
+			}
+			qx, qy := x0+t*vx, y0+t*vy
+			d := math.Hypot(px-qx, py-qy) - r
+			if d < 0.5 {
+				alpha := math.Max(0, math.Min(1, 0.5-d))
+				blendGrayPixel(img, x, y, col, alpha)
+			}
+		}
+	}
 }
