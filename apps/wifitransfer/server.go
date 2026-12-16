@@ -115,8 +115,9 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	photosRoot := filepath.Dir(filepath.Clean(photosDir))
-	if strings.HasPrefix(filepath.Clean(photosDir), "/mnt/us/") {
+	cleanPhotos := filepath.Clean(photosDir)
+	photosRoot := filepath.Dir(cleanPhotos)
+	if cleanPhotos == "/mnt/us" || strings.HasPrefix(cleanPhotos, "/mnt/us/") {
 		photosRoot = "/mnt/us"
 	}
 	ts := &TransferServer{
@@ -460,12 +461,13 @@ func sanitizeFolderName(raw string) (string, error) {
 		}
 		b.WriteRune(r)
 	}
-	name := strings.TrimRight(strings.TrimSpace(b.String()), ". ")
-	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".sdr") {
-		return "", fmt.Errorf("名称不合法")
-	}
+	name := strings.TrimSpace(b.String())
 	if len([]rune(name)) > 40 {
 		name = string([]rune(name)[:40])
+	}
+	name = strings.TrimRight(strings.TrimSpace(name), ". ")
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".sdr") {
+		return "", fmt.Errorf("名称不合法")
 	}
 	return name, nil
 }
@@ -482,12 +484,13 @@ func (ts *TransferServer) resolveTargetDir(mode, relDir string) (absPath string,
 	relDir = strings.TrimSpace(relDir)
 	if mode == ModePhotos {
 		root := ts.photoJailRoot()
-		if relDir == "" {
-			defRel, rErr := filepath.Rel(root, filepath.Clean(ts.photosDir))
-			if rErr != nil || defRel == "." || strings.HasPrefix(defRel, "..") {
-				return filepath.Clean(ts.photosDir), filepath.Base(ts.photosDir), nil
-			}
-			return filepath.Clean(ts.photosDir), defRel, nil
+		cleanDefault := filepath.Clean(ts.photosDir)
+		defRel, rErr := filepath.Rel(root, cleanDefault)
+		if rErr != nil || defRel == "." || strings.HasPrefix(defRel, "..") {
+			defRel = filepath.Base(cleanDefault)
+		}
+		if relDir == "" || relDir == defRel {
+			return cleanDefault, defRel, nil
 		}
 		name, sErr := sanitizeFolderName(relDir)
 		if sErr != nil {
