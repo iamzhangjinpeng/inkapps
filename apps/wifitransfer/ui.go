@@ -123,7 +123,7 @@ func RenderScreen(
 	}
 
 	// Online state: QR + URL + target paths + live transfer log
-	desc := "手机与 Kindle 连同一 Wi-Fi（或手机热点），扫码即可传书或传屏保图："
+	desc := "手机与 Kindle 连同一 Wi-Fi（或手机热点），扫码即可无线管理文件、传书或传屏保图："
 	descLines := ui.WrapText(bodyFace, desc, cw)
 	cy += c.DrawWrappedText(bodyFace, descLines, cx, cy, 1.4, grayBlack, 0)
 	cy += scale(14)
@@ -166,19 +166,31 @@ func RenderScreen(
 		maxRows = 5
 	}
 	if len(history) == 0 {
-		c.DrawText(smallFace, "等待手机端上传文件...", cx, cy, grayLightMuted, 0)
+		c.DrawText(smallFace, "等待手机端扫码连接与操作...", cx, cy, grayLightMuted, 0)
 	} else {
 		for i := 0; i < len(history) && i < maxRows; i++ {
 			ev := history[i]
-			tag := "[书]"
-			if ev.Mode == ModePhotos {
-				tag = "[图]"
-			}
 			var row string
-			if ev.Action == "delete" {
-				row = fmt.Sprintf("%s 已删除 %s (%s)", tag, ev.FileName, ev.Time.Format("15:04"))
-			} else {
-				row = fmt.Sprintf("%s %s  %s  (%s)", tag, ev.FileName, formatBytes(ev.Size), ev.Time.Format("15:04"))
+			tm := ev.Time.Format("15:04")
+			switch ev.Action {
+			case "upload":
+				tag := "[上传]"
+				if ev.Category == "book" {
+					tag = "[传书]"
+				} else if ev.Category == "image" {
+					tag = "[传图]"
+				}
+				row = fmt.Sprintf("%s %s  %s  (%s)", tag, ev.FileName, formatBytes(ev.Size), tm)
+			case "download":
+				row = fmt.Sprintf("[下载] %s  %s  (%s)", ev.FileName, formatBytes(ev.Size), tm)
+			case "mkdir":
+				row = fmt.Sprintf("[新建] %s  (%s)", ev.FileName, tm)
+			case "rename":
+				row = fmt.Sprintf("[改名] %s  (%s)", ev.FileName, tm)
+			case "delete":
+				row = fmt.Sprintf("[删除] %s  (%s)", ev.FileName, tm)
+			default:
+				row = fmt.Sprintf("[操作] %s  (%s)", ev.FileName, tm)
 			}
 			row = truncateToWidth(smallFace, row, cw)
 			c.DrawText(smallFace, row, cx, cy, grayBlack, 0)

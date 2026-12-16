@@ -4,80 +4,123 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html/template"
-	"image"
-	_ "image/jpeg"
-	_ "image/png"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
-	"unicode"
 )
 
 const (
-	ModeBooks  = "books"
-	ModePhotos = "photos"
-
-	maxBookBytes   = 200 * 1024 * 1024 // 200MB per book (streamed to disk, O(1) RAM)
-	maxPhotoBytes  = 15 * 1024 * 1024  // 15MB per screensaver photo
-	maxPhotoEdge   = 8192
-	maxPhotoPixels = 12_000_000
+	maxUploadSize int64 = 200 << 20 // 200 MB per file (streamed with 32KB buffer)
+	maxHistoryLen       = 24
+	streamBufSize       = 32 * 1024
 )
 
-var (
-	allowedBookExts = map[string]bool{
-		".azw3": true, ".mobi": true, ".epub": true, ".pdf": true,
-		".txt": true, ".kfx": true, ".prc": true, ".azw": true,
-		".doc": true, ".docx": true, ".cbz": true,
-	}
-	allowedPhotoExts = map[string]bool{
-		".jpg": true, ".jpeg": true, ".png": true,
-	}
-)
+var bookExts = map[string]bool{
+	".azw": true, ".azw3": true, ".mobi": true, ".epub": true,
+	".pdf": true, ".txt": true, ".kfx": true, ".prc": true,
+	".fb2": true, ".cbz": true, ".cbr": true, ".djvu": true,
+	".rtf": true, ".doc": true, ".docx": true,
+}
+
+var imageExts = map[string]bool{
+	".jpg": true, ".jpeg": true, ".png": true,
+	".webp": true, ".gif": true, ".bmp": true,
+}
+
+var textExts = map[string]bool{
+	".md": true, ".json": true, ".csv": true,
+	".cfg": true, ".ini": true, ".yaml": true, ".yml": true,
+}
+
+// Always hidden & blocked from all file operations to protect Kindle OS & ZDroid.
+var hardBlockedTopDirs = map[string]bool{
+	"system":                    true,
+	"extensions":                true,
+	"libkh":                     true,
+	"kmc":                       true,
+	"kterm":                     true,
+	"audible":                   true,
+	"voice":                     true,
+	"dictionaries":              true,
+	"lost+found":                true,
+	"system volume information": true,
+}
+
+// Hidden in Safe Mode (still accessible when user disables Safe Mode, except inkapps/bin).
+var safeHiddenTopDirs = map[string]bool{
+	"inkapps":  true,
+	"koreader": true,
+	"fonts":    true,
+}
+
+// Top-level directories that can be browsed/written into but never deleted or renamed themselves.
+var protectedShortcutDirs = map[string]bool{
+	"documents":    true,
+	"screensavers": true,
+	"books":        true,
+	"wallpaper":    true,
+	"screenshots":  true,
+	"inkapps":      true,
+	"koreader":     true,
+	"fonts":        true,
+}
 
 type TransferEvent struct {
-	Mode     string // books | photos
-	Action   string // upload | delete
-	FileName string
-	Size     int64
-	Time     time.Time
+	Action   string    `json:"action"` // "upload", "download", "mkdir", "rename", "delete"
+	RelPath  string    `json:"path"`
+	FileName string    `json:"name"`
+	Size     int64     `json:"size"`
+	Category string    `json:"category"`
+	Time     time.Time `json:"time"`
 }
 
 type FileEntry struct {
-	Name    string
-	SizeStr string
-	ModTime time.Time
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	IsDir     bool   `json:"isDir"`
+	Size      int64  `json:"size"`
+	ModTime   int64  `json:"modTime"`
+	Category  string `json:"category"` // "folder", "book", "image", "text", "other"
+	CanDelete bool   `json:"canDelete"`
+	CanRename bool   `json:"canRename"`
+}
+
+type Breadcrumb struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type DiskInfo struct {
+	Total uint64 `json:"total"`
+	Free  uint64 `json:"free"`
+	Used  uint64 `json:"used"`
 }
 
 type TransferServer struct {
-	booksDir   string
-	photosDir  string
-	photosRoot string // jail root for photo target folders (e.g. /mnt/us)
-	srv        *http.Server
-	url        string
-	port       int
-	fwOpened   bool
+	rootDir   string
+	booksRel  string
+	photosRel string
+	srv       *http.Server
+	url       string
+	port      int
+	fwOpened  bool
 
 	mu            sync.Mutex
 	history       []TransferEvent
 	activeUploads atomic.Int32
 	onChange      func(ev TransferEvent)
-}
-
-type DirOption struct {
-	Value    string // relative path under jail root ("" for books root)
-	Label    string
-	Selected bool
 }
 
 // ResolvePhotosDir checks if localss has a custom images_dir configured, falling back to defaultDir.
@@ -115,42 +158,55 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	cleanPhotos := filepath.Clean(photosDir)
-	photosRoot := filepath.Dir(cleanPhotos)
-	if cleanPhotos == "/mnt/us" || strings.HasPrefix(cleanPhotos, "/mnt/us/") {
-		photosRoot = "/mnt/us"
-	}
-	ts := &TransferServer{
-		booksDir:   booksDir,
-		photosDir:  photosDir,
-		photosRoot: photosRoot,
-		url:        fmt.Sprintf("http://%s:%d", ip, port),
-		port:       port,
-		fwOpened:   openKindleFirewallPort(port),
-		onChange:   onChange,
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", ts.handleIndex)
-	mux.HandleFunc("/upload", ts.handleUpload)
-	mux.HandleFunc("/delete", ts.handleDelete)
-	mux.HandleFunc("/mkdir", ts.handleMkdir)
+	ts := newTransferServer(booksDir, photosDir, onChange)
+	ts.port = port
+	ts.url = fmt.Sprintf("http://%s:%d", ip, port)
+	ts.fwOpened = openFirewallPort(port)
 
 	ts.srv = &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
+		Handler:           ts.handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		// No WriteTimeout so large downloads/uploads over slow Kindle Wi-Fi never time out.
+		IdleTimeout: 60 * time.Second,
 	}
+
 	go func() {
-		_ = ts.srv.Serve(ln)
+		if err := ts.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "wifitransfer: http serve error: %v\n", err)
+		}
 	}()
+
 	return ts, nil
 }
 
-func (ts *TransferServer) ActiveUploads() int32 {
-	if ts == nil {
-		return 0
+func newTransferServer(booksDir, photosDir string, onChange func(ev TransferEvent)) *TransferServer {
+	cleanBooks := filepath.Clean(booksDir)
+	cleanPhotos := filepath.Clean(photosDir)
+
+	rootDir := "/mnt/us"
+	if !strings.HasPrefix(cleanBooks, "/mnt/us") {
+		rootDir = filepath.Dir(cleanBooks)
 	}
-	return ts.activeUploads.Load()
+	_ = os.MkdirAll(cleanBooks, 0755)
+	_ = os.MkdirAll(cleanPhotos, 0755)
+
+	booksRel := relUnderRoot(rootDir, cleanBooks, "documents")
+	photosRel := relUnderRoot(rootDir, cleanPhotos, "screensavers")
+
+	return &TransferServer{
+		rootDir:   rootDir,
+		booksRel:  booksRel,
+		photosRel: photosRel,
+		onChange:  onChange,
+	}
+}
+
+func relUnderRoot(rootDir, target, fallback string) string {
+	rel, err := filepath.Rel(rootDir, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return fallback
+	}
+	return filepath.ToSlash(rel)
 }
 
 func (ts *TransferServer) URL() string {
@@ -160,22 +216,17 @@ func (ts *TransferServer) URL() string {
 	return ts.url
 }
 
-func (ts *TransferServer) Close() {
+func (ts *TransferServer) ActiveUploads() int {
 	if ts == nil {
-		return
+		return 0
 	}
-	if ts.srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = ts.srv.Shutdown(ctx)
-	}
-	if ts.fwOpened {
-		closeKindleFirewallPort(ts.port)
-		ts.fwOpened = false
-	}
+	return int(ts.activeUploads.Load())
 }
 
 func (ts *TransferServer) History() []TransferEvent {
+	if ts == nil {
+		return nil
+	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	out := make([]TransferEvent, len(ts.history))
@@ -186,8 +237,8 @@ func (ts *TransferServer) History() []TransferEvent {
 func (ts *TransferServer) recordEvent(ev TransferEvent) {
 	ts.mu.Lock()
 	ts.history = append([]TransferEvent{ev}, ts.history...)
-	if len(ts.history) > 30 {
-		ts.history = ts.history[:30]
+	if len(ts.history) > maxHistoryLen {
+		ts.history = ts.history[:maxHistoryLen]
 	}
 	cb := ts.onChange
 	ts.mu.Unlock()
@@ -196,95 +247,171 @@ func (ts *TransferServer) recordEvent(ev TransferEvent) {
 	}
 }
 
+func (ts *TransferServer) Close() {
+	if ts == nil {
+		return
+	}
+	if ts.srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = ts.srv.Shutdown(ctx)
+		cancel()
+	}
+	if ts.fwOpened {
+		closeFirewallPort(ts.port)
+		ts.fwOpened = false
+	}
+}
+
+func (ts *TransferServer) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", ts.handleIndex)
+	mux.HandleFunc("/api/info", ts.handleInfo)
+	mux.HandleFunc("/api/list", ts.handleList)
+	mux.HandleFunc("/api/upload", ts.handleUpload)
+	mux.HandleFunc("/api/download", ts.handleDownload)
+	mux.HandleFunc("/api/preview", ts.handlePreview)
+	mux.HandleFunc("/api/mkdir", ts.handleMkdir)
+	mux.HandleFunc("/api/rename", ts.handleRename)
+	mux.HandleFunc("/api/delete", ts.handleDelete)
+	return mux
+}
+
 func (ts *TransferServer) handleIndex(w http.ResponseWriter, r *http.Request) {
-	mode := r.URL.Query().Get("tab")
-	if mode != ModePhotos {
-		mode = ModeBooks
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
 	}
-	reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
-	msg := r.URL.Query().Get("msg")
-	errMsg := r.URL.Query().Get("err")
-
-	targetDir, relDir, err := ts.resolveTargetDir(mode, reqDir)
-	if err != nil {
-		// Fall back to default dir if query dir was invalid
-		targetDir, relDir, _ = ts.resolveTargetDir(mode, "")
-	}
-
-	var files []FileEntry
-	if mode == ModePhotos {
-		files = listDirFiles(targetDir, allowedPhotoExts)
-	} else {
-		files = listDirFiles(targetDir, allowedBookExts)
-	}
-	dirs := ts.listTargetDirs(mode, relDir)
-
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = transferPageTmpl.Execute(w, struct {
-		Mode        string
-		IsBooks     bool
-		IsPhotos    bool
-		Msg         string
-		ErrMsg      string
-		SelectedDir string
-		TargetLabel string
-		Dirs        []DirOption
-		Files       []FileEntry
-		FileCount   int
-	}{
-		Mode:        mode,
-		IsBooks:     mode == ModeBooks,
-		IsPhotos:    mode == ModePhotos,
-		Msg:         msg,
-		ErrMsg:      errMsg,
-		SelectedDir: relDir,
-		TargetLabel: shortenKindlePath(targetDir),
-		Dirs:        dirs,
-		Files:       files,
-		FileCount:   len(files),
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, webUIHTML)
+}
+
+func (ts *TransferServer) handleInfo(w http.ResponseWriter, r *http.Request) {
+	disk := queryDiskInfo(ts.rootDir)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rootLabel":  "Kindle 根目录",
+		"booksPath":  ts.booksRel,
+		"photosPath": ts.photosRel,
+		"disk":       disk,
+	})
+}
+
+func (ts *TransferServer) handleList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	safeMode := r.URL.Query().Get("safe") != "0"
+	rel, abs, err := ts.resolveSafePath(r.URL.Query().Get("path"), true)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil || !st.IsDir() {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "目录不存在"})
+		return
+	}
+
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "读取目录失败"})
+		return
+	}
+
+	items := make([]FileEntry, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		childRel := name
+		if rel != "" {
+			childRel = rel + "/" + name
+		}
+		if ts.isHardBlocked(childRel, name, e.IsDir()) {
+			continue
+		}
+		if safeMode && ts.isSafeHidden(childRel, name, e.IsDir()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		cat := "folder"
+		var sz int64
+		if !e.IsDir() {
+			cat = classifyFile(name)
+			sz = info.Size()
+		}
+		canMutate := ts.canMutatePath(childRel, name, e.IsDir())
+		items = append(items, FileEntry{
+			Name:      name,
+			Path:      childRel,
+			IsDir:     e.IsDir(),
+			Size:      sz,
+			ModTime:   info.ModTime().Unix(),
+			Category:  cat,
+			CanDelete: canMutate,
+			CanRename: canMutate,
+		})
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].IsDir != items[j].IsDir {
+			return items[i].IsDir
+		}
+		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+	})
+
+	parent := ""
+	if rel != "" {
+		if idx := strings.LastIndex(rel, "/"); idx > 0 {
+			parent = rel[:idx]
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"path":        rel,
+		"parent":      parent,
+		"breadcrumbs": buildBreadcrumbs(rel),
+		"items":       items,
+		"disk":        queryDiskInfo(ts.rootDir),
 	})
 }
 
 func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	relDir, absDir, err := ts.resolveSafePath(r.URL.Query().Get("path"), true)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if st, err := os.Stat(absDir); err != nil || !st.IsDir() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "目标目录不存在"})
+		return
+	}
+
 	ts.activeUploads.Add(1)
 	defer ts.activeUploads.Add(-1)
-	mode := r.URL.Query().Get("tab")
-	if mode != ModePhotos {
-		mode = ModeBooks
-	}
-	reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
-	isXHR := r.Header.Get("X-Requested-With") == "XMLHttpRequest"
-
-	targetDir, relDir, dirErr := ts.resolveTargetDir(mode, reqDir)
-	if dirErr != nil {
-		writeUploadResponse(w, r, mode, "", isXHR, "", "目标目录无效："+dirErr.Error())
-		return
-	}
-
-	allowedExts := allowedBookExts
-	maxSize := int64(maxBookBytes)
-	if mode == ModePhotos {
-		allowedExts = allowedPhotoExts
-		maxSize = int64(maxPhotoBytes)
-	}
 
 	mr, err := r.MultipartReader()
 	if err != nil {
-		writeUploadResponse(w, r, mode, relDir, isXHR, "", "上传格式无效："+err.Error())
-		return
-	}
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		writeUploadResponse(w, r, mode, relDir, isXHR, "", "创建目标目录失败："+err.Error())
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的上传请求"})
 		return
 	}
 
-	var uploaded []string
-	var errs []string
-	buf := make([]byte, 32*1024)
+	type uploadedItem struct {
+		Name string `json:"name"`
+		Path string `json:"path"`
+		Size int64  `json:"size"`
+	}
+	var uploaded []uploadedItem
+	var warnings []string
+	var pendingRelSubdir string
+	buf := make([]byte, streamBufSize)
 
 	for {
 		part, err := mr.NextPart()
@@ -292,387 +419,612 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if err != nil {
-			errs = append(errs, "读取上传流失败："+err.Error())
-			break
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取上传流中断"})
+			return
 		}
-		if part.FormName() != "files" {
+		if part.FormName() == "relpath" {
+			b, _ := io.ReadAll(io.LimitReader(part, 1024))
 			_ = part.Close()
+			pendingRelSubdir = strings.TrimSpace(string(b))
 			continue
 		}
 		rawName := part.FileName()
-		cleanName, ext, nErr := sanitizeUploadFilename(rawName, allowedExts)
-		if nErr != nil {
-			errs = append(errs, fmt.Sprintf("%s：%s", rawName, nErr.Error()))
+		if rawName == "" {
 			_ = part.Close()
 			continue
 		}
 
-		savedName, written, sErr := saveStreamedFile(targetDir, cleanName, ext, part, maxSize, mode == ModePhotos, buf)
-		_ = part.Close()
-		if sErr != nil {
-			errs = append(errs, fmt.Sprintf("%s：%s", cleanName, sErr.Error()))
+		// Optional folder-upload relative subdir (e.g. "MyFolder/sub/book.epub")
+		subDirRel := relDir
+		subDirAbs := absDir
+		if pendingRelSubdir != "" {
+			cleanSub := path.Dir(strings.ReplaceAll(pendingRelSubdir, "\\", "/"))
+			pendingRelSubdir = ""
+			if cleanSub != "" && cleanSub != "." && cleanSub != "/" {
+				if joinedRel, joinedAbs, jerr := ts.ensureSafeSubdir(relDir, cleanSub); jerr == nil {
+					subDirRel = joinedRel
+					subDirAbs = joinedAbs
+				}
+			}
+		}
+
+		cleanName := sanitizeUploadFilename(rawName)
+		if cleanName == "" {
+			_ = part.Close()
+			warnings = append(warnings, rawName+": 文件名无效")
 			continue
 		}
-		uploaded = append(uploaded, savedName)
-		displayName := savedName
-		if relDir != "" {
-			displayName = relDir + "/" + savedName
+		ext := strings.ToLower(filepath.Ext(cleanName))
+		if ext == ".sh" {
+			_ = part.Close()
+			warnings = append(warnings, cleanName+": 安全限制，禁止上传 .sh 脚本")
+			continue
 		}
+
+		finalName := uniqueFileName(subDirAbs, cleanName)
+		finalAbs := filepath.Join(subDirAbs, finalName)
+		tmpPath := finalAbs + ".inktmp"
+
+		f, err := os.Create(tmpPath)
+		if err != nil {
+			_ = part.Close()
+			warnings = append(warnings, cleanName+": 创建文件失败")
+			continue
+		}
+
+		limited := io.LimitReader(part, maxUploadSize+1)
+		n, copyErr := io.CopyBuffer(f, limited, buf)
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		_ = part.Close()
+
+		if copyErr != nil || syncErr != nil || closeErr != nil || n == 0 || n > maxUploadSize {
+			_ = os.Remove(tmpPath)
+			if n > maxUploadSize {
+				warnings = append(warnings, cleanName+": 文件超过 200MB 限制")
+			} else {
+				warnings = append(warnings, cleanName+": 写入失败")
+			}
+			continue
+		}
+
+		if err := os.Rename(tmpPath, finalAbs); err != nil {
+			_ = os.Remove(tmpPath)
+			warnings = append(warnings, cleanName+": 保存失败")
+			continue
+		}
+
+		itemRel := finalName
+		if subDirRel != "" {
+			itemRel = subDirRel + "/" + finalName
+		}
+		uploaded = append(uploaded, uploadedItem{Name: finalName, Path: itemRel, Size: n})
 		ts.recordEvent(TransferEvent{
-			Mode:     mode,
 			Action:   "upload",
-			FileName: displayName,
-			Size:     written,
+			RelPath:  itemRel,
+			FileName: finalName,
+			Size:     n,
+			Category: classifyFile(finalName),
 			Time:     time.Now(),
 		})
 	}
 
-	var okMsg, errMsg string
-	if len(uploaded) > 0 {
-		okMsg = fmt.Sprintf("成功传输 %d 个文件到 %s：%s", len(uploaded), shortenKindlePath(targetDir), strings.Join(uploaded, "、"))
+	if len(uploaded) == 0 {
+		msg := "没有可保存的文件"
+		if len(warnings) > 0 {
+			msg = strings.Join(warnings, "；")
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": msg})
+		return
 	}
-	if len(errs) > 0 {
-		errMsg = strings.Join(errs, "；")
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"uploaded": uploaded,
+		"warnings": warnings,
+	})
+}
+
+func (ts *TransferServer) handleDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
-	if okMsg == "" && errMsg == "" {
-		errMsg = "未选择任何文件"
+	rel, abs, err := ts.resolveSafePath(r.URL.Query().Get("path"), false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
 	}
-	writeUploadResponse(w, r, mode, relDir, isXHR, okMsg, errMsg)
+	st, err := os.Stat(abs)
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		http.Error(w, "无法读取文件", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+
+	base := filepath.Base(abs)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s", base, url.PathEscape(base)))
+
+	ts.activeUploads.Add(1)
+	defer ts.activeUploads.Add(-1)
+
+	buf := make([]byte, streamBufSize)
+	_, _ = io.CopyBuffer(w, f, buf)
+
+	ts.recordEvent(TransferEvent{
+		Action:   "download",
+		RelPath:  rel,
+		FileName: base,
+		Size:     st.Size(),
+		Category: classifyFile(base),
+		Time:     time.Now(),
+	})
+}
+
+func (ts *TransferServer) handlePreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	_, abs, err := ts.resolveSafePath(r.URL.Query().Get("path"), false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	if !imageExts[strings.ToLower(filepath.Ext(abs))] {
+		http.Error(w, "不支持预览该格式", http.StatusUnsupportedMediaType)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	http.ServeFile(w, r, abs)
 }
 
 func (ts *TransferServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
-	mode := r.URL.Query().Get("tab")
-	if mode != ModePhotos {
-		mode = ModeBooks
-	}
 	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/?tab="+mode, http.StatusSeeOther)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	rawName := strings.TrimSpace(r.FormValue("folder"))
-	folder, err := sanitizeFolderName(rawName)
+	var req struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		return
+	}
+	parentRel, parentAbs, err := ts.resolveSafePath(req.Path, true)
 	if err != nil {
-		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("文件夹名无效："+err.Error()), http.StatusSeeOther)
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	targetDir, relDir, err := ts.resolveTargetDir(mode, folder)
-	if err != nil {
-		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("无法创建该目录："+err.Error()), http.StatusSeeOther)
+	folderName := sanitizeFolderName(req.Name)
+	if folderName == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "文件夹名称无效"})
 		return
 	}
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("创建目录失败："+err.Error()), http.StatusSeeOther)
+	childRel := folderName
+	if parentRel != "" {
+		childRel = parentRel + "/" + folderName
+	}
+	if ts.isHardBlocked(childRel, folderName, true) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "该目录名为系统保留名称"})
 		return
 	}
-	q := "/?tab=" + mode + "&dir=" + template.URLQueryEscaper(relDir) + "&msg=" + template.URLQueryEscaper("已创建并切换至目录："+shortenKindlePath(targetDir))
-	http.Redirect(w, r, q, http.StatusSeeOther)
-}
-
-func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
-	mode := r.URL.Query().Get("tab")
-	if mode != ModePhotos {
-		mode = ModeBooks
-	}
-	reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
-	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/?tab="+mode, http.StatusSeeOther)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	name := strings.TrimSpace(r.FormValue("name"))
-
-	// Only allow deleting photos (safe basename check inside selected photo dir) to avoid accidental book/script deletion.
-	if mode != ModePhotos {
-		http.Redirect(w, r, "/?tab="+mode+"&err="+template.URLQueryEscaper("为安全起见，仅支持在网页端删除屏保图片"), http.StatusSeeOther)
-		return
-	}
-	targetDir, relDir, dirErr := ts.resolveTargetDir(ModePhotos, reqDir)
-	if dirErr != nil {
-		http.Redirect(w, r, "/?tab=photos&err="+template.URLQueryEscaper("非法目录"), http.StatusSeeOther)
-		return
-	}
-	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") || !allowedPhotoExts[strings.ToLower(filepath.Ext(name))] {
-		http.Redirect(w, r, "/?tab=photos&dir="+template.URLQueryEscaper(relDir)+"&err="+template.URLQueryEscaper("非法文件名"), http.StatusSeeOther)
-		return
-	}
-	fullPath := filepath.Join(targetDir, name)
-	if err := os.Remove(fullPath); err != nil {
-		http.Redirect(w, r, "/?tab=photos&dir="+template.URLQueryEscaper(relDir)+"&err="+template.URLQueryEscaper("删除失败："+err.Error()), http.StatusSeeOther)
+	targetAbs := filepath.Join(parentAbs, folderName)
+	if err := os.MkdirAll(targetAbs, 0755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "创建目录失败"})
 		return
 	}
 	ts.recordEvent(TransferEvent{
-		Mode:     ModePhotos,
-		Action:   "delete",
-		FileName: name,
+		Action:   "mkdir",
+		RelPath:  childRel,
+		FileName: folderName,
+		Category: "folder",
 		Time:     time.Now(),
 	})
-	http.Redirect(w, r, "/?tab=photos&dir="+template.URLQueryEscaper(relDir)+"&msg="+template.URLQueryEscaper("已删除："+name), http.StatusSeeOther)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": childRel, "name": folderName})
 }
 
-func writeUploadResponse(w http.ResponseWriter, r *http.Request, mode, relDir string, isXHR bool, okMsg, errMsg string) {
-	if isXHR {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":  errMsg == "" || okMsg != "",
-			"msg": okMsg,
-			"err": errMsg,
-			"dir": relDir,
-		})
+func (ts *TransferServer) handleRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	q := "/?tab=" + mode
-	if relDir != "" {
-		q += "&dir=" + template.URLQueryEscaper(relDir)
+	var req struct {
+		Path    string `json:"path"`
+		NewName string `json:"newName"`
 	}
-	if okMsg != "" {
-		q += "&msg=" + template.URLQueryEscaper(okMsg)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		return
 	}
-	if errMsg != "" {
-		q += "&err=" + template.URLQueryEscaper(errMsg)
+	oldRel, oldAbs, err := ts.resolveSafePath(req.Path, false)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+		return
 	}
-	http.Redirect(w, r, q, http.StatusSeeOther)
+	st, err := os.Stat(oldAbs)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "目标不存在"})
+		return
+	}
+	oldBase := filepath.Base(oldAbs)
+	if !ts.canMutatePath(oldRel, oldBase, st.IsDir()) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "受保护项目禁止重命名"})
+		return
+	}
+
+	var newBase string
+	if st.IsDir() {
+		newBase = sanitizeFolderName(req.NewName)
+	} else {
+		newBase = sanitizeUploadFilename(req.NewName)
+	}
+	if newBase == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "新名称无效"})
+		return
+	}
+	if !st.IsDir() && strings.ToLower(filepath.Ext(newBase)) == ".sh" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "安全限制，禁止重命名为 .sh"})
+		return
+	}
+
+	parentRel := ""
+	if idx := strings.LastIndex(oldRel, "/"); idx > 0 {
+		parentRel = oldRel[:idx]
+	}
+	newRel := newBase
+	if parentRel != "" {
+		newRel = parentRel + "/" + newBase
+	}
+	if ts.isHardBlocked(newRel, newBase, st.IsDir()) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "目标名称为系统保留名称"})
+		return
+	}
+
+	newAbs := filepath.Join(filepath.Dir(oldAbs), newBase)
+	if newAbs == oldAbs {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": newRel, "name": newBase})
+		return
+	}
+	if _, err := os.Stat(newAbs); err == nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "同名文件或文件夹已存在"})
+		return
+	}
+	if err := os.Rename(oldAbs, newAbs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "重命名失败"})
+		return
+	}
+	ts.recordEvent(TransferEvent{
+		Action:   "rename",
+		RelPath:  newRel,
+		FileName: oldBase + " -> " + newBase,
+		Category: classifyPath(newBase, st.IsDir()),
+		Time:     time.Now(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": newRel, "name": newBase})
 }
 
-func isReservedKindleDir(name string) bool {
-	low := strings.ToLower(strings.TrimSpace(name))
-	if low == "" || strings.HasPrefix(low, ".") || strings.HasSuffix(low, ".sdr") || strings.HasPrefix(low, "zdroid") {
+func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		return
+	}
+	rel, abs, err := ts.resolveSafePath(req.Path, false)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "目标不存在"})
+		return
+	}
+	base := filepath.Base(abs)
+	if !ts.canMutatePath(rel, base, st.IsDir()) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "受保护项目禁止删除"})
+		return
+	}
+	// Extra safety: never recursively delete a directory containing any .sh script.
+	if st.IsDir() && dirContainsProtectedFiles(abs) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "该目录包含受保护的系统/启动脚本，禁止直接删除"})
+		return
+	}
+	if err := os.RemoveAll(abs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "删除失败"})
+		return
+	}
+	ts.recordEvent(TransferEvent{
+		Action:   "delete",
+		RelPath:  rel,
+		FileName: base,
+		Category: classifyPath(base, st.IsDir()),
+		Time:     time.Now(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------------------------------------------------------------------
+// Security & path helpers
+// ---------------------------------------------------------------------------
+
+func (ts *TransferServer) resolveSafePath(raw string, allowRoot bool) (string, string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return "", "", fmt.Errorf("非法路径")
+	}
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", "", fmt.Errorf("禁止跨目录访问")
+		}
+	}
+	cleaned := strings.Trim(path.Clean("/"+norm), "/")
+	if cleaned == "" {
+		if !allowRoot {
+			return "", "", fmt.Errorf("不能操作根目录")
+		}
+		return "", ts.rootDir, nil
+	}
+
+	segs := strings.Split(cleaned, "/")
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return "", "", fmt.Errorf("禁止访问隐藏或系统路径")
+		}
+		if i == 0 && ts.isHardBlockedTop(seg) {
+			return "", "", fmt.Errorf("受保护的系统目录禁止访问")
+		}
+	}
+	// Always protect inkapps/bin from any web access.
+	if strings.EqualFold(segs[0], "inkapps") && len(segs) >= 2 && strings.EqualFold(segs[1], "bin") {
+		return "", "", fmt.Errorf("程序二进制目录受保护")
+	}
+
+	abs := filepath.Join(ts.rootDir, filepath.FromSlash(cleaned))
+	relCheck, err := filepath.Rel(ts.rootDir, abs)
+	if err != nil || strings.HasPrefix(relCheck, "..") {
+		return "", "", fmt.Errorf("路径越界")
+	}
+	return cleaned, abs, nil
+}
+
+func (ts *TransferServer) ensureSafeSubdir(baseRel, subRel string) (string, string, error) {
+	parts := strings.Split(strings.Trim(subRel, "/"), "/")
+	curRel := baseRel
+	for _, p := range parts {
+		cleanP := sanitizeFolderName(p)
+		if cleanP == "" {
+			continue
+		}
+		if curRel == "" {
+			curRel = cleanP
+		} else {
+			curRel = curRel + "/" + cleanP
+		}
+	}
+	rel, abs, err := ts.resolveSafePath(curRel, true)
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(abs, 0755); err != nil {
+		return "", "", err
+	}
+	return rel, abs, nil
+}
+
+func (ts *TransferServer) isHardBlockedTop(top string) bool {
+	low := strings.ToLower(top)
+	if strings.HasPrefix(low, "zdroid") {
 		return true
 	}
-	switch low {
-	case "system", "inkapps", "koreader", "extensions", "documents", "audible", "fonts", "dk_system", "kual", "mrpackages", "usbnet", "linkss":
+	return hardBlockedTopDirs[low]
+}
+
+func (ts *TransferServer) isHardBlocked(rel, name string, isDir bool) bool {
+	if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".inktmp") {
+		return true
+	}
+	segs := strings.Split(rel, "/")
+	if len(segs) > 0 && ts.isHardBlockedTop(segs[0]) {
+		return true
+	}
+	if len(segs) >= 2 && strings.EqualFold(segs[0], "inkapps") && strings.EqualFold(segs[1], "bin") {
 		return true
 	}
 	return false
 }
 
-func sanitizeFolderName(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", fmt.Errorf("名称不能为空")
-	}
-	if strings.ContainsAny(raw, `/\`) || strings.Contains(raw, "..") {
-		return "", fmt.Errorf("不能包含路径分隔符或 ..")
-	}
-	var b strings.Builder
-	for _, r := range raw {
-		if unicode.IsControl(r) || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
-			continue
+func (ts *TransferServer) isSafeHidden(rel, name string, isDir bool) bool {
+	low := strings.ToLower(name)
+	if isDir {
+		if strings.HasSuffix(low, ".sdr") {
+			return true
 		}
-		b.WriteRune(r)
+		if !strings.Contains(rel, "/") && safeHiddenTopDirs[low] {
+			return true
+		}
+		return false
 	}
-	name := strings.TrimSpace(b.String())
-	if len([]rune(name)) > 40 {
-		name = string([]rune(name)[:40])
+	if strings.HasSuffix(low, ".sh") || low == "spidercat.azw3" || low == "jailbroken.txt" {
+		return true
 	}
-	name = strings.TrimRight(strings.TrimSpace(name), ". ")
-	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".sdr") {
-		return "", fmt.Errorf("名称不合法")
-	}
-	return name, nil
+	cat := classifyFile(name)
+	return cat != "book" && cat != "image"
 }
 
-func (ts *TransferServer) photoJailRoot() string {
-	if ts.photosRoot != "" {
-		return filepath.Clean(ts.photosRoot)
+func (ts *TransferServer) canMutatePath(rel, name string, isDir bool) bool {
+	if rel == "" {
+		return false
 	}
-	return filepath.Dir(filepath.Clean(ts.photosDir))
+	low := strings.ToLower(name)
+	if !isDir {
+		if strings.HasSuffix(low, ".sh") || low == "spidercat.azw3" || low == "jailbroken.txt" {
+			return false
+		}
+		return true
+	}
+	// Never allow deleting/renaming top-level shortcut dirs or configured books/photos roots.
+	if rel == ts.booksRel || rel == ts.photosRel {
+		return false
+	}
+	if !strings.Contains(rel, "/") && protectedShortcutDirs[low] {
+		return false
+	}
+	return true
 }
 
-// resolveTargetDir safely resolves a user-selected relative folder inside the mode's jail root.
-func (ts *TransferServer) resolveTargetDir(mode, relDir string) (absPath string, cleanRel string, err error) {
-	relDir = strings.TrimSpace(relDir)
-	if mode == ModePhotos {
-		root := ts.photoJailRoot()
-		cleanDefault := filepath.Clean(ts.photosDir)
-		defRel, rErr := filepath.Rel(root, cleanDefault)
-		if rErr != nil || defRel == "." || strings.HasPrefix(defRel, "..") {
-			defRel = filepath.Base(cleanDefault)
+func dirContainsProtectedFiles(dir string) bool {
+	found := false
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || found {
+			return nil
 		}
-		if relDir == "" || relDir == defRel {
-			return cleanDefault, defRel, nil
+		low := strings.ToLower(d.Name())
+		if strings.HasPrefix(low, "zdroid") || (!d.IsDir() && strings.HasSuffix(low, ".sh")) {
+			found = true
+			return filepath.SkipAll
 		}
-		name, sErr := sanitizeFolderName(relDir)
-		if sErr != nil {
-			return "", "", sErr
-		}
-		if isReservedKindleDir(name) {
-			return "", "", fmt.Errorf("禁止使用系统目录 %q", name)
-		}
-		cand := filepath.Join(root, name)
-		rel, rErr := filepath.Rel(root, cand)
-		if rErr != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, string(filepath.Separator)) {
-			return "", "", fmt.Errorf("路径越界")
-		}
-		return cand, rel, nil
-	}
-
-	// ModeBooks: jailed inside ts.booksDir ("" means root documents/ itself; 1-level subfolder allowed)
-	root := filepath.Clean(ts.booksDir)
-	if relDir == "" {
-		return root, "", nil
-	}
-	name, sErr := sanitizeFolderName(relDir)
-	if sErr != nil {
-		return "", "", sErr
-	}
-	cand := filepath.Join(root, name)
-	rel, rErr := filepath.Rel(root, cand)
-	if rErr != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, string(filepath.Separator)) {
-		return "", "", fmt.Errorf("路径越界")
-	}
-	return cand, rel, nil
+		return nil
+	})
+	return found
 }
 
-func (ts *TransferServer) listTargetDirs(mode, selectedRel string) []DirOption {
-	var out []DirOption
-	seen := map[string]bool{}
-	add := func(val, label string) {
-		if seen[val] {
-			return
-		}
-		seen[val] = true
-		out = append(out, DirOption{
-			Value:    val,
-			Label:    label,
-			Selected: val == selectedRel,
-		})
+func classifyFile(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if bookExts[ext] {
+		return "book"
 	}
+	if imageExts[ext] {
+		return "image"
+	}
+	if textExts[ext] {
+		return "text"
+	}
+	return "other"
+}
 
-	if mode == ModeBooks {
-		rootLabel := shortenKindlePath(ts.booksDir)
-		add("", rootLabel+"（默认根目录）")
-		if entries, err := os.ReadDir(ts.booksDir); err == nil {
-			for _, ent := range entries {
-				if !ent.IsDir() {
-					continue
-				}
-				name := ent.Name()
-				if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".sdr") {
-					continue
-				}
-				add(name, rootLabel+name+"/")
-			}
-		}
+func classifyPath(name string, isDir bool) string {
+	if isDir {
+		return "folder"
+	}
+	return classifyFile(name)
+}
+
+func buildBreadcrumbs(rel string) []Breadcrumb {
+	out := []Breadcrumb{{Name: "根目录", Path: ""}}
+	if rel == "" {
 		return out
 	}
-
-	// ModePhotos: default photosDir first, then any safe 1-level sibling directories under photosRoot
-	root := ts.photoJailRoot()
-	defRel, _ := filepath.Rel(root, filepath.Clean(ts.photosDir))
-	if defRel != "" && defRel != "." && !strings.HasPrefix(defRel, "..") {
-		add(defRel, defRel+"/（当前屏保目录）")
-	}
-	if entries, err := os.ReadDir(root); err == nil {
-		for _, ent := range entries {
-			if !ent.IsDir() {
-				continue
-			}
-			name := ent.Name()
-			if isReservedKindleDir(name) {
-				continue
-			}
-			add(name, name+"/")
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for _, p := range parts {
+		if cur == "" {
+			cur = p
+		} else {
+			cur += "/" + p
 		}
+		out = append(out, Breadcrumb{Name: p, Path: cur})
 	}
 	return out
 }
 
-// sanitizeUploadFilename strips path components & unsafe control chars and enforces extension allowlist.
-func sanitizeUploadFilename(raw string, allowedExts map[string]bool) (string, string, error) {
+func queryDiskInfo(dir string) DiskInfo {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return DiskInfo{}
+	}
+	bsize := uint64(st.Bsize)
+	total := st.Blocks * bsize
+	free := st.Bavail * bsize
+	var used uint64
+	if total >= free {
+		used = total - free
+	}
+	return DiskInfo{Total: total, Free: free, Used: used}
+}
+
+func sanitizeUploadFilename(raw string) string {
 	raw = strings.ReplaceAll(raw, "\\", "/")
-	base := filepath.Base(strings.TrimSpace(raw))
-	if base == "" || base == "." || base == ".." {
-		return "", "", fmt.Errorf("文件名为空")
+	base := path.Base(strings.TrimSpace(raw))
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return ""
 	}
 	var b strings.Builder
 	for _, r := range base {
-		if unicode.IsControl(r) || r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
-			b.WriteByte('_')
-			continue
-		}
-		b.WriteRune(r)
-	}
-	clean := strings.TrimSpace(b.String())
-	if clean == "" || strings.HasPrefix(clean, ".") {
-		return "", "", fmt.Errorf("文件名无效")
-	}
-	ext := strings.ToLower(filepath.Ext(clean))
-	if ext == ".sh" || !allowedExts[ext] {
-		return "", "", fmt.Errorf("不支持的文件格式 (%s)", ext)
-	}
-	return clean, ext, nil
-}
-
-// saveStreamedFile streams src directly to a PID-scoped temp file, validates images if requested,
-// picks a non-colliding final filename, and atomically renames into targetDir.
-func saveStreamedFile(targetDir, cleanName, ext string, src io.Reader, maxBytes int64, validateImage bool, buf []byte) (string, int64, error) {
-	tmpPath := filepath.Join(targetDir, fmt.Sprintf(".upload.%d.%d.tmp", os.Getpid(), time.Now().UnixNano()))
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return "", 0, err
-	}
-
-	limited := io.LimitReader(src, maxBytes+1)
-	written, copyErr := io.CopyBuffer(f, limited, buf)
-	closeErr := f.Close()
-	if copyErr != nil {
-		_ = os.Remove(tmpPath)
-		return "", 0, copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmpPath)
-		return "", 0, closeErr
-	}
-	if written <= 0 {
-		_ = os.Remove(tmpPath)
-		return "", 0, fmt.Errorf("文件内容为空")
-	}
-	if written > maxBytes {
-		_ = os.Remove(tmpPath)
-		return "", 0, fmt.Errorf("超过大小限制（最大 %s）", formatBytes(maxBytes))
-	}
-
-	if validateImage {
-		if err := validateUploadedPhoto(tmpPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return "", 0, err
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`/:*?"<>|`, r) {
+			b.WriteRune('_')
+		} else {
+			b.WriteRune(r)
 		}
 	}
-
-	finalName := uniqueFileName(targetDir, cleanName, ext)
-	finalPath := filepath.Join(targetDir, finalName)
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", 0, err
+	s := strings.TrimSpace(b.String())
+	s = strings.TrimLeft(s, ".")
+	s = strings.TrimRight(s, " .")
+	if s == "" || s == "." || s == ".." {
+		return ""
 	}
-	return finalName, written, nil
+	ext := filepath.Ext(s)
+	stem := strings.TrimSuffix(s, ext)
+	if r := []rune(stem); len(r) > 60 {
+		stem = string(r[:60])
+	}
+	stem = strings.TrimRight(stem, " .")
+	if stem == "" {
+		stem = "file"
+	}
+	return stem + ext
 }
 
-func validateUploadedPhoto(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+func sanitizeFolderName(raw string) string {
+	raw = strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if strings.Contains(raw, "/") || raw == "" || raw == "." || raw == ".." {
+		return ""
 	}
-	defer f.Close()
-	cfg, _, err := image.DecodeConfig(f)
-	if err != nil {
-		return fmt.Errorf("无效的图片文件（仅支持 JPG/PNG）")
+	var b strings.Builder
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`/:*?"<>|`, r) {
+			b.WriteRune('_')
+		} else {
+			b.WriteRune(r)
+		}
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return fmt.Errorf("图片尺寸异常")
+	s := strings.TrimSpace(b.String())
+	s = strings.TrimLeft(s, ".")
+	s = strings.TrimRight(s, " .")
+	if s == "" || s == "." || s == ".." {
+		return ""
 	}
-	if cfg.Width > maxPhotoEdge || cfg.Height > maxPhotoEdge || int64(cfg.Width)*int64(cfg.Height) > maxPhotoPixels {
-		return fmt.Errorf("图片像素过大（%dx%d），请压缩后再传", cfg.Width, cfg.Height)
+	if rs := []rune(s); len(rs) > 40 {
+		s = strings.TrimRight(string(rs[:40]), " .")
 	}
-	return nil
+	return s
 }
 
-func uniqueFileName(dir, name, ext string) string {
+func uniqueFileName(dir, name string) string {
 	if _, err := os.Stat(filepath.Join(dir, name)); os.IsNotExist(err) {
 		return name
 	}
-	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
 	for i := 1; i < 1000; i++ {
 		cand := fmt.Sprintf("%s (%d)%s", stem, i, ext)
 		if _, err := os.Stat(filepath.Join(dir, cand)); os.IsNotExist(err) {
@@ -682,60 +1034,30 @@ func uniqueFileName(dir, name, ext string) string {
 	return fmt.Sprintf("%s_%d%s", stem, time.Now().Unix(), ext)
 }
 
-func listDirFiles(dir string, allowedExts map[string]bool) []FileEntry {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
+func shortenKindlePath(p string) string {
+	s := strings.TrimPrefix(filepath.Clean(p), "/mnt/us")
+	if s == "" {
+		return "/"
 	}
-	var out []FileEntry
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(name))
-		if !allowedExts[ext] {
-			continue
-		}
-		info, err := ent.Info()
-		if err != nil {
-			continue
-		}
-		out = append(out, FileEntry{
-			Name:    name,
-			SizeStr: formatBytes(info.Size()),
-			ModTime: info.ModTime(),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ModTime.After(out[j].ModTime)
-	})
-	if len(out) > 60 {
-		out = out[:60]
-	}
-	return out
+	return s
 }
 
 func formatBytes(n int64) string {
 	switch {
-	case n >= 1024*1024:
-		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
-	case n >= 1024:
-		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.0f KB", float64(n)/(1<<10))
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
 }
 
-func shortenKindlePath(p string) string {
-	p = strings.TrimPrefix(p, "/mnt/us/")
-	if p == "" {
-		return "/"
-	}
-	return p + "/"
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func localIPv4() string {
@@ -748,197 +1070,47 @@ func localIPv4() string {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		name := strings.ToLower(iface.Name)
-		if strings.HasPrefix(name, "usb") {
-			continue
-		}
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
 		}
 		for _, a := range addrs {
-			ipnet, ok := a.(*net.IPNet)
-			if !ok {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
 				continue
 			}
-			v4 := ipnet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
 				continue
 			}
-			ipStr := v4.String()
-			if strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wl") || strings.HasPrefix(name, "en") {
-				return ipStr
+			if strings.HasPrefix(iface.Name, "wlan") || strings.HasPrefix(iface.Name, "en") {
+				return ip4.String()
 			}
 			if fallback == "" {
-				fallback = ipStr
+				fallback = ip4.String()
 			}
 		}
 	}
 	return fallback
 }
 
-func openKindleFirewallPort(port int) bool {
-	if runtime.GOOS != "linux" || port <= 0 {
-		return false
-	}
-	iptablesPath, err := exec.LookPath("iptables")
+func openFirewallPort(port int) bool {
+	ipt, err := exec.LookPath("iptables")
 	if err != nil {
 		return false
 	}
-	return exec.Command(iptablesPath, "-I", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "ACCEPT").Run() == nil
+	p := strconv.Itoa(port)
+	if exec.Command(ipt, "-C", "INPUT", "-p", "tcp", "--dport", p, "-j", "ACCEPT").Run() == nil {
+		return false
+	}
+	return exec.Command(ipt, "-I", "INPUT", "1", "-p", "tcp", "--dport", p, "-j", "ACCEPT").Run() == nil
 }
 
-func closeKindleFirewallPort(port int) {
-	if runtime.GOOS != "linux" || port <= 0 {
-		return
-	}
-	iptablesPath, err := exec.LookPath("iptables")
+func closeFirewallPort(port int) {
+	ipt, err := exec.LookPath("iptables")
 	if err != nil {
 		return
 	}
-	_ = exec.Command(iptablesPath, "-D", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "ACCEPT").Run()
+	p := strconv.Itoa(port)
+	_ = exec.Command(ipt, "-D", "INPUT", "-p", "tcp", "--dport", p, "-j", "ACCEPT").Run()
 }
-
-var transferPageTmpl = template.Must(template.New("transfer").Parse(`<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Kindle 无线快传</title>
-<style>
-body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:520px;margin:20px auto;padding:0 16px 32px;color:#111;background:#f4f4f4}
-.card{background:#fff;border-radius:16px;padding:18px;box-shadow:0 2px 12px rgba(0,0,0,.06);margin-bottom:14px}
-h1{font-size:20px;margin:0 0 12px;display:flex;align-items:center;justify-content:space-between}
-.sub{font-size:12px;color:#666;font-weight:normal}
-.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px}
-.tab{display:block;text-align:center;padding:11px 0;border-radius:10px;text-decoration:none;font-size:15px;font-weight:600;background:#efefef;color:#333}
-.tab.active{background:#111;color:#fff}
-.msg{background:#edf7ed;border:1px solid #b7dfb9;color:#1b5e20;padding:10px 12px;border-radius:10px;margin-bottom:12px;font-size:14px;word-break:break-all}
-.err{background:#fdecea;border:1px solid #f5c2c0;color:#b71c1c;padding:10px 12px;border-radius:10px;margin-bottom:12px;font-size:14px;word-break:break-all}
-.dir-row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
-.dir-row label{font-size:13px;color:#555;white-space:nowrap}
-select{flex:1;padding:9px 10px;border:1px solid #ccc;border-radius:8px;font-size:14px;background:#fff;color:#111}
-form.mkdir{display:flex;gap:8px;margin-bottom:12px}
-form.mkdir input[type=text]{flex:1;padding:8px 10px;border:1px solid #ddd;border-radius:8px;font-size:14px}
-button.sec{padding:8px 12px;border:none;border-radius:8px;background:#e9e9e9;color:#111;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
-.drop{border:2px dashed #bbb;border-radius:12px;padding:22px 14px;text-align:center;background:#fafafa;margin-bottom:12px}
-.drop p{margin:0 0 10px;font-size:14px;color:#444}
-input[type=file]{width:100%;font-size:14px}
-button.primary{width:100%;padding:12px;border:none;border-radius:10px;background:#111;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
-button.primary:disabled{background:#888}
-button.del{padding:6px 10px;border:none;border-radius:8px;background:#efefef;color:#222;font-size:13px;cursor:pointer}
-.prog{display:none;margin-top:10px;height:8px;background:#e5e5e5;border-radius:4px;overflow:hidden}
-.prog-bar{height:100%;width:0%;background:#111;transition:width .15s}
-.prog-txt{display:none;margin-top:6px;font-size:12px;color:#555;text-align:center}
-ul{list-style:none;padding:0;margin:0}
-li{display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid #eee;gap:10px}
-li:last-child{border-bottom:none}
-.fname{font-size:14px;word-break:break-all;flex:1}
-.fsize{font-size:12px;color:#777;white-space:nowrap}
-.empty{color:#888;font-size:14px;text-align:center;padding:14px 0}
-</style>
-</head>
-<body>
-<div class="card">
-  <h1><span>Kindle 无线快传</span><span class="sub">目标：{{.TargetLabel}}</span></h1>
-  <div class="tabs">
-    <a class="tab {{if .IsBooks}}active{{end}}" href="/?tab=books">传书到书架</a>
-    <a class="tab {{if .IsPhotos}}active{{end}}" href="/?tab=photos">传图到屏保</a>
-  </div>
-  {{if .Msg}}<div class="msg">{{.Msg}}</div>{{end}}
-  {{if .ErrMsg}}<div class="err">{{.ErrMsg}}</div>{{end}}
-  <div class="dir-row">
-    <label for="dirSel">目标目录</label>
-    <select id="dirSel" onchange="window.location.href='/?tab={{.Mode}}&dir='+encodeURIComponent(this.value)">
-      {{range .Dirs}}
-      <option value="{{.Value}}" {{if .Selected}}selected{{end}}>{{.Label}}</option>
-      {{end}}
-    </select>
-  </div>
-  <form class="mkdir" method="post" action="/mkdir?tab={{.Mode}}">
-    <input type="text" name="folder" placeholder="{{if .IsBooks}}新建书架子文件夹（可选）{{else}}新建屏保图片文件夹（可选）{{end}}" maxlength="40">
-    <button class="sec" type="submit">新建</button>
-  </form>
-  <form id="upForm" method="post" action="/upload?tab={{.Mode}}&dir={{.SelectedDir}}" enctype="multipart/form-data">
-    <div class="drop">
-      {{if .IsBooks}}
-      <p>支持 .azw3 / .mobi / .epub / .pdf / .txt 等（可多选，单本最大 200MB）</p>
-      <input id="fileInput" type="file" name="files" multiple accept=".azw3,.mobi,.epub,.pdf,.txt,.kfx,.prc,.azw,.doc,.docx,.cbz">
-      {{else}}
-      <p>支持手机相册 JPG / PNG 屏保图（可多选，单张最大 15MB）</p>
-      <input id="fileInput" type="file" name="files" multiple accept="image/jpeg,image/png,.jpg,.jpeg,.png">
-      {{end}}
-    </div>
-    <button id="upBtn" class="primary" type="submit">{{if .IsBooks}}上传电子书到 Kindle{{else}}上传图片到屏保目录{{end}}</button>
-    <div id="prog" class="prog"><div id="progBar" class="prog-bar"></div></div>
-    <div id="progTxt" class="prog-txt"></div>
-  </form>
-</div>
-
-<div class="card">
-  <h1><span>{{if .IsBooks}}已有电子书（{{.FileCount}}）{{else}}已有屏保图片（{{.FileCount}}）{{end}}</span></h1>
-  {{if .Files}}
-  <ul>
-    {{range .Files}}
-    <li>
-      <span class="fname">{{.Name}}</span>
-      <span class="fsize">{{.SizeStr}}</span>
-      {{if $.IsPhotos}}
-      <form method="post" action="/delete?tab=photos&dir={{$.SelectedDir}}"><input type="hidden" name="name" value="{{.Name}}"><button class="del" type="submit">删除</button></form>
-      {{end}}
-    </li>
-    {{end}}
-  </ul>
-  {{else}}
-  <div class="empty">当前目录暂无文件</div>
-  {{end}}
-</div>
-
-<script>
-(function(){
-  var form = document.getElementById('upForm');
-  var input = document.getElementById('fileInput');
-  var btn = document.getElementById('upBtn');
-  var prog = document.getElementById('prog');
-  var bar = document.getElementById('progBar');
-  var txt = document.getElementById('progTxt');
-  form.addEventListener('submit', function(e){
-    if (!input.files || input.files.length === 0) return;
-    e.preventDefault();
-    var fd = new FormData();
-    for (var i = 0; i < input.files.length; i++) fd.append('files', input.files[i]);
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', form.action, true);
-    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-    btn.disabled = true;
-    prog.style.display = 'block';
-    txt.style.display = 'block';
-    xhr.upload.onprogress = function(ev){
-      if (ev.lengthComputable) {
-        var pct = Math.round(ev.loaded * 100 / ev.total);
-        bar.style.width = pct + '%';
-        txt.textContent = '正在传输 ' + pct + '% ...';
-      }
-    };
-    xhr.onload = function(){
-      try {
-        var res = JSON.parse(xhr.responseText);
-        var q = '/?tab={{.Mode}}';
-        if (res.dir) q += '&dir=' + encodeURIComponent(res.dir);
-        if (res.msg) q += '&msg=' + encodeURIComponent(res.msg);
-        if (res.err) q += '&err=' + encodeURIComponent(res.err);
-        window.location.href = q;
-      } catch(_) {
-        window.location.reload();
-      }
-    };
-    xhr.onerror = function(){
-      btn.disabled = false;
-      txt.textContent = '传输中断，请检查 Wi-Fi 连接';
-    };
-    xhr.send(fd);
-  });
-})();
-</script>
-</body>
-</html>`))

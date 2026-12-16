@@ -2,209 +2,265 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"image"
-	"image/color"
 	"image/png"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestSanitizeUploadFilename(t *testing.T) {
-	// Reject scriptlets, traversal, and disallowed extensions
-	for _, bad := range []string{"", ".", "..", "evil.sh", "../hack.sh", ".hidden.epub", "movie.mp4"} {
-		if _, _, err := sanitizeUploadFilename(bad, allowedBookExts); err == nil {
-			t.Errorf("expected %q to be rejected", bad)
+func setupTestServer(t *testing.T) (*TransferServer, string) {
+	t.Helper()
+	root := t.TempDir()
+	booksDir := filepath.Join(root, "documents")
+	photosDir := filepath.Join(root, "screensavers")
+	ts := newTransferServer(booksDir, photosDir, nil)
+	return ts, root
+}
+
+func TestSanitizeUploadAndFolderNames(t *testing.T) {
+	if got := sanitizeUploadFilename("../../evil.epub"); got != "evil.epub" {
+		t.Fatalf("got %q, want evil.epub", got)
+	}
+	if got := sanitizeUploadFilename("  a:b*c?.pdf  "); got != "a_b_c_.pdf" {
+		t.Fatalf("got %q, want a_b_c_.pdf", got)
+	}
+	if got := sanitizeUploadFilename("...hidden"); got != "hidden" {
+		t.Fatalf("got %q, want hidden", got)
+	}
+	// VFAT trailing dots must be stripped even after truncation
+	longWithDots := strings.Repeat("a", 39) + "....." + ".txt"
+	got := sanitizeUploadFilename(longWithDots)
+	if strings.HasSuffix(strings.TrimSuffix(got, ".txt"), ".") {
+		t.Fatalf("stem should not end with dot: %q", got)
+	}
+	if got := sanitizeFolderName("a/b"); got != "" {
+		t.Fatalf("slash in folder name should fail, got %q", got)
+	}
+	if got := sanitizeFolderName("  科幻小说... "); got != "科幻小说" {
+		t.Fatalf("got %q, want 科幻小说", got)
+	}
+}
+
+func TestListSafeModeAndHardBlockSecurity(t *testing.T) {
+	ts, root := setupTestServer(t)
+
+	// Create normal + protected + hidden dirs/files
+	mustMkdir := func(rel string) {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0755); err != nil {
+			t.Fatal(err)
 		}
 	}
-	// Strip path components safely
-	clean, ext, err := sanitizeUploadFilename("../../books/三体:全集.azw3", allowedBookExts)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	mustWrite := func(rel, data string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if clean != "三体_全集.azw3" || ext != ".azw3" {
-		t.Errorf("got (%q, %q), want (三体_全集.azw3, .azw3)", clean, ext)
-	}
-}
 
-func makeValidPNG(t *testing.T, w, h int) []byte {
-	t.Helper()
-	img := image.NewGray(image.Rect(0, 0, w, h))
-	for i := range img.Pix {
-		img.Pix[i] = uint8(i % 255)
-	}
-	img.SetGray(0, 0, color.Gray{Y: 0x80})
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
+	mustMkdir("zdroid-kpw4")
+	mustWrite("zdroid-kpw4-sys.img", "img")
+	mustMkdir("system")
+	mustMkdir("inkapps/bin")
+	mustWrite("inkapps/bin/wifitransfer", "bin")
+	mustWrite("documents/BookOfAnswers.sh", "#!/bin/sh")
+	mustWrite("documents/三体.epub", "bookdata")
+	mustWrite("documents/notes.bin", "raw")
+	mustMkdir("documents/BookOfAnswers.sh.sdr")
 
-func uploadMultipart(t *testing.T, ts *TransferServer, tab, filename string, data []byte) *httptest.ResponseRecorder {
-	t.Helper()
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	fw, err := mw.CreateFormFile("files", filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fw.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	mw.Close()
+	h := ts.handler()
 
-	req := httptest.NewRequest(http.MethodPost, "/upload?tab="+tab, &body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	// Root listing in safe mode: zdroid*, system, inkapps must NOT appear
+	req := httptest.NewRequest(http.MethodGet, "/api/list?path=&safe=1", nil)
 	rec := httptest.NewRecorder()
-	ts.handleUpload(rec, req)
-	return rec
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var res struct {
+		OK    bool        `json:"ok"`
+		Items []FileEntry `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range res.Items {
+		low := strings.ToLower(it.Name)
+		if strings.HasPrefix(low, "zdroid") || low == "system" || low == "inkapps" {
+			t.Fatalf("protected/hidden entry leaked in safe root list: %+v", it)
+		}
+	}
+
+	// Documents listing in safe mode: only 三体.epub visible (no .sh, no .sdr, no .bin)
+	req = httptest.NewRequest(http.MethodGet, "/api/list?path=documents&safe=1", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	if len(res.Items) != 1 || res.Items[0].Name != "三体.epub" {
+		t.Fatalf("unexpected safe documents items: %+v", res.Items)
+	}
+
+	// Direct access to zdroid, system, inkapps/bin, or traversal must return 403
+	for _, bad := range []string{"zdroid-kpw4", "system", "inkapps/bin", "../etc", "documents/../../etc"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/list?path="+bad, nil)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("path %q expected 403, got %d", bad, rec.Code)
+		}
+	}
 }
 
-func TestBookUploadAndDeduplication(t *testing.T) {
-	booksDir := t.TempDir()
-	photosDir := t.TempDir()
-	ts := &TransferServer{booksDir: booksDir, photosDir: photosDir}
+func TestUploadDownloadPreviewMkdirRenameDelete(t *testing.T) {
+	ts, root := setupTestServer(t)
+	h := ts.handler()
 
-	rec1 := uploadMultipart(t, ts, ModeBooks, "三体.epub", []byte("fake epub content 1"))
-	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "三体.epub") {
-		t.Fatalf("first upload failed: code=%d body=%s", rec1.Code, rec1.Body.String())
+	// 1. Mkdir inside documents
+	body := `{"path":"documents","name":"科幻小说"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/mkdir", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mkdir failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Second upload with same name should auto-rename to "三体 (1).epub"
-	rec2 := uploadMultipart(t, ts, ModeBooks, "三体.epub", []byte("fake epub content 2"))
-	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "三体 (1).epub") {
-		t.Fatalf("second upload did not deduplicate: code=%d body=%s", rec2.Code, rec2.Body.String())
+	// 2. Streaming upload a book + verify deduplication + verify .sh rejection
+	uploadFile := func(targetPath, relpath, name string, data []byte) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if relpath != "" {
+			_ = mw.WriteField("relpath", relpath)
+		}
+		fw, _ := mw.CreateFormFile("file", name)
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		r := httptest.NewRequest(http.MethodPost, "/api/upload?path="+targetPath, &buf)
+		r.Header.Set("Content-Type", mw.FormDataContentType())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
 	}
 
-	if _, err := os.Stat(filepath.Join(booksDir, "三体.epub")); err != nil {
-		t.Errorf("original book missing: %v", err)
+	w1 := uploadFile("documents/科幻小说", "", "三体.epub", []byte("epub-content-1"))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("upload 1 failed: %d %s", w1.Code, w1.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(booksDir, "三体 (1).epub")); err != nil {
-		t.Errorf("deduplicated book missing: %v", err)
+	w2 := uploadFile("documents/科幻小说", "", "三体.epub", []byte("epub-content-2"))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("upload 2 failed: %d %s", w2.Code, w2.Body.String())
 	}
-}
-
-func TestPhotoUploadValidationAndSafeDelete(t *testing.T) {
-	booksDir := t.TempDir()
-	photosDir := t.TempDir()
-	ts := &TransferServer{booksDir: booksDir, photosDir: photosDir}
-
-	// Corrupt image must be rejected
-	recBad := uploadMultipart(t, ts, ModePhotos, "corrupt.png", []byte("not a real png"))
-	if !strings.Contains(recBad.Body.String(), "无效的图片文件") {
-		t.Fatalf("expected corrupt image rejection, got: %s", recBad.Body.String())
+	if _, err := os.Stat(filepath.Join(root, "documents/科幻小说/三体 (1).epub")); err != nil {
+		t.Fatalf("expected deduplicated file 三体 (1).epub: %v", err)
 	}
 
-	// Valid PNG must succeed
-	recOK := uploadMultipart(t, ts, ModePhotos, "cover.png", makeValidPNG(t, 64, 64))
-	if !strings.Contains(recOK.Body.String(), "cover.png") {
-		t.Fatalf("valid photo upload failed: %s", recOK.Body.String())
+	// Folder upload with relpath
+	wFolder := uploadFile("documents", "三体合集/第一部/book1.txt", "book1.txt", []byte("hello"))
+	if wFolder.Code != http.StatusOK {
+		t.Fatalf("folder upload failed: %d %s", wFolder.Code, wFolder.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "documents/三体合集/第一部/book1.txt")); err != nil {
+		t.Fatalf("expected nested folder upload file: %v", err)
 	}
 
-	// Path-traversal delete attempt must be rejected
-	formBad := url.Values{"name": {"../cover.png"}}
-	reqDelBad := httptest.NewRequest(http.MethodPost, "/delete?tab=photos", strings.NewReader(formBad.Encode()))
-	reqDelBad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recDelBad := httptest.NewRecorder()
-	ts.handleDelete(recDelBad, reqDelBad)
-	if _, err := os.Stat(filepath.Join(photosDir, "cover.png")); err != nil {
-		t.Errorf("photo should still exist after rejected delete")
+	// Reject .sh upload
+	wSh := uploadFile("documents", "", "hack.sh", []byte("#!/bin/sh"))
+	if wSh.Code != http.StatusBadRequest {
+		t.Fatalf("expected .sh upload rejected (400), got %d", wSh.Code)
 	}
 
-	// Valid photo delete must succeed
-	formOK := url.Values{"name": {"cover.png"}}
-	reqDelOK := httptest.NewRequest(http.MethodPost, "/delete?tab=photos", strings.NewReader(formOK.Encode()))
-	reqDelOK.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recDelOK := httptest.NewRecorder()
-	ts.handleDelete(recDelOK, reqDelOK)
-	if _, err := os.Stat(filepath.Join(photosDir, "cover.png")); !os.IsNotExist(err) {
-		t.Errorf("expected cover.png to be deleted")
+	// 3. Download uploaded book
+	req = httptest.NewRequest(http.MethodGet, "/api/download?path=documents/%E7%A7%91%E5%B9%BB%E5%B0%8F%E8%AF%B4/%E4%B8%89%E4%BD%93.epub", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "epub-content-1" {
+		t.Fatalf("download mismatch: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 4. Upload PNG and test /api/preview
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, image.NewGray(image.Rect(0, 0, 8, 8)))
+	wImg := uploadFile("screensavers", "", "wall.png", pngBuf.Bytes())
+	if wImg.Code != http.StatusOK {
+		t.Fatalf("png upload failed: %d %s", wImg.Code, wImg.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/preview?path=screensavers/wall.png", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "image/") {
+		t.Fatalf("preview failed: code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	// 5. Rename file (and verify rename to .sh is blocked)
+	req = httptest.NewRequest(http.MethodPost, "/api/rename", strings.NewReader(`{"path":"screensavers/wall.png","newName":"evil.sh"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("rename to .sh should be 403, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/rename", strings.NewReader(`{"path":"screensavers/wall.png","newName":"mountain.png"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Protected shortcut dir cannot be deleted; normal file can be deleted
+	req = httptest.NewRequest(http.MethodPost, "/api/delete", strings.NewReader(`{"path":"documents"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("deleting documents should be 403, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/delete", strings.NewReader(`{"path":"screensavers/mountain.png"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "screensavers/mountain.png")); !os.IsNotExist(err) {
+		t.Fatalf("expected mountain.png deleted")
+	}
+
+	// 7. Directory containing a .sh script cannot be recursively deleted
+	_ = os.MkdirAll(filepath.Join(root, "documents/with_script"), 0755)
+	_ = os.WriteFile(filepath.Join(root, "documents/with_script/keep.sh"), []byte("#!/bin/sh"), 0644)
+	req = httptest.NewRequest(http.MethodPost, "/api/delete", strings.NewReader(`{"path":"documents/with_script"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("deleting dir containing .sh should be 403, got %d", rec.Code)
+	}
+
+	// 8. Index serves HTML
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	bodyBytes, _ := io.ReadAll(rec.Body)
+	if rec.Code != http.StatusOK || !strings.Contains(string(bodyBytes), "Kindle 无线快传") {
+		t.Fatalf("index HTML invalid: code=%d", rec.Code)
 	}
 }
 
 func TestResolvePhotosDirInheritsLocalssConfig(t *testing.T) {
-	dir := t.TempDir()
-	customDir := filepath.Join(dir, "my_photos")
-	if err := os.MkdirAll(customDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(cfgPath, []byte(`{"images_dir":"`+customDir+`"}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if got := ResolvePhotosDir(cfgPath, "/mnt/us/screensavers"); got != customDir {
-		t.Errorf("ResolvePhotosDir = %q, want %q", got, customDir)
-	}
-}
+	tmp := t.TempDir()
+	custom := filepath.Join(tmp, "wallpaper")
+	_ = os.MkdirAll(custom, 0755)
+	cfgPath := filepath.Join(tmp, "config.json")
+	_ = os.WriteFile(cfgPath, []byte(`{"images_dir":"`+custom+`"}`), 0644)
 
-func TestTargetDirSelectionAndSecurity(t *testing.T) {
-	kindleRoot := t.TempDir()
-	booksDir := filepath.Join(kindleRoot, "documents")
-	photosDir := filepath.Join(kindleRoot, "screensavers")
-	_ = os.MkdirAll(booksDir, 0755)
-	_ = os.MkdirAll(photosDir, 0755)
-	_ = os.MkdirAll(filepath.Join(kindleRoot, "wallpapers"), 0755)
-	_ = os.MkdirAll(filepath.Join(kindleRoot, "zdroid-kpw4"), 0755)
-	_ = os.MkdirAll(filepath.Join(kindleRoot, "system"), 0755)
-	_ = os.MkdirAll(filepath.Join(booksDir, "科幻"), 0755)
-	_ = os.MkdirAll(filepath.Join(booksDir, "Book.sh.sdr"), 0755)
-
-	ts := &TransferServer{
-		booksDir:   booksDir,
-		photosDir:  photosDir,
-		photosRoot: kindleRoot,
+	if got := ResolvePhotosDir(cfgPath, filepath.Join(tmp, "screensavers")); got != custom {
+		t.Fatalf("got %q, want %q", got, custom)
 	}
-
-	// Books dir listing includes 科幻 but excludes .sdr
-	bDirs := ts.listTargetDirs(ModeBooks, "科幻")
-	foundSciFi := false
-	for _, d := range bDirs {
-		if d.Value == "科幻" && d.Selected {
-			foundSciFi = true
-		}
-		if strings.HasSuffix(d.Value, ".sdr") {
-			t.Errorf(".sdr dir leaked into books list: %+v", d)
-		}
-	}
-	if !foundSciFi {
-		t.Errorf("expected 科幻 in books dirs, got %+v", bDirs)
-	}
-
-	// Photos dir listing includes wallpapers but excludes zdroid-kpw4 and system
-	pDirs := ts.listTargetDirs(ModePhotos, "wallpapers")
-	foundWall := false
-	for _, d := range pDirs {
-		if d.Value == "wallpapers" && d.Selected {
-			foundWall = true
-		}
-		if d.Value == "zdroid-kpw4" || d.Value == "system" {
-			t.Errorf("reserved dir leaked into photos list: %+v", d)
-		}
-	}
-	if !foundWall {
-		t.Errorf("expected wallpapers in photos dirs, got %+v", pDirs)
-	}
-
-	// Security: reject traversal and reserved system/zdroid dirs
-	for _, bad := range []string{"../etc", "a/b", "system", "zdroid-kpw4", "inkapps", ".hidden"} {
-		if _, _, err := ts.resolveTargetDir(ModePhotos, bad); err == nil {
-			t.Errorf("expected photo dir %q to be rejected", bad)
-		}
-	}
-
-	// Create subfolder via /mkdir and upload into it
-	reqMk := httptest.NewRequest(http.MethodPost, "/mkdir?tab=books", strings.NewReader(url.Values{"folder": {"小说"}}.Encode()))
-	reqMk.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recMk := httptest.NewRecorder()
-	ts.handleMkdir(recMk, reqMk)
-	if _, err := os.Stat(filepath.Join(booksDir, "小说")); err != nil {
-		t.Fatalf("expected 小说 folder to be created: %v", err)
+	if got := ResolvePhotosDir(filepath.Join(tmp, "missing.json"), filepath.Join(tmp, "screensavers")); got != filepath.Join(tmp, "screensavers") {
+		t.Fatalf("expected fallback default dir, got %q", got)
 	}
 }
