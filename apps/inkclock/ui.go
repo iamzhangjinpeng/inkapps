@@ -375,8 +375,20 @@ func drawProgressDial(c *ui.Canvas, cx, cy, r, trackThick, fillThick, progress f
 	startCapX, startCapY := cx, cy-r
 	endCapX, endCapY := cx+r*math.Cos(endAngle), cy+r*math.Sin(endAngle)
 
+	minR := math.Max(0, r-halfFill-2.0)
+	maxR := r + halfFill + 2.0
+	minR2 := minR * minR
+	maxR2 := maxR * maxR
+
 	for y := y0; y <= y1; y++ {
+		dyc := float64(y) + 0.5 - cy
+		dy2 := dyc * dyc
 		for x := x0; x <= x1; x++ {
+			dxc := float64(x) + 0.5 - cx
+			d2 := dxc*dxc + dy2
+			if d2 < minR2 || d2 > maxR2 {
+				continue
+			}
 			var sumCol float64
 			for sy := 0; sy < 2; sy++ {
 				for sx := 0; sx < 2; sx++ {

@@ -277,6 +277,12 @@ func (p *PomodoroState) NextTickDelay(now time.Time) time.Duration {
 		return 50 * time.Millisecond
 	}
 	if rem <= 10*time.Second {
+		if rem < time.Second {
+			if rem < 50*time.Millisecond {
+				return 50 * time.Millisecond
+			}
+			return rem
+		}
 		step := rem % time.Second
 		if step < 80*time.Millisecond {
 			return time.Second
@@ -287,7 +293,10 @@ func (p *PomodoroState) NextTickDelay(now time.Time) time.Duration {
 	if step < 150*time.Millisecond {
 		step = 10 * time.Second
 	}
-	if toFinalTen := rem - 10*time.Second; step > toFinalTen && toFinalTen >= 100*time.Millisecond {
+	if toFinalTen := rem - 10*time.Second; step > toFinalTen {
+		if toFinalTen < 50*time.Millisecond {
+			return 50 * time.Millisecond
+		}
 		return toFinalTen
 	}
 	return step
