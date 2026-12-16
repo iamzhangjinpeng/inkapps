@@ -112,9 +112,9 @@ inkapps/
 - **低功耗防残影**：时钟模式精准对齐整分钟局刷（0% 空闲 CPU），整点自动全刷消残影；番茄钟正常倒计时每 10 秒刷新一次、最后 10 秒逐秒倒数，兼顾流畅与省电。
 - **自动防息屏与安全退出**：运行期间通过 LIPC 临时禁止自动休眠，点退出或按电源键立即恢复原生休眠策略，0 后台常驻。
 
-| 横屏翻页时钟（极夜黑） | 竖屏番茄专注钟（浅纸白） |
-| :---: | :---: |
-| <img src="docs/images/inkclock-clock.png" width="320" alt="墨水时钟横屏" /> | <img src="docs/images/inkclock-pomo.png" width="220" alt="番茄专注钟竖屏" /> |
+| 横屏翻页时钟（极夜黑） | 横屏番茄专注钟（双栏大表盘） | 竖屏番茄专注钟（浅纸白） |
+| :---: | :---: | :---: |
+| <img src="docs/images/inkclock-clock.png" width="280" alt="墨水时钟横屏" /> | <img src="docs/images/inkclock-pomo-landscape.png" width="280" alt="番茄专注钟横屏双栏" /> | <img src="docs/images/inkclock-pomo.png" width="200" alt="番茄专注钟竖屏" /> |
 
 ## 安装方式
 
