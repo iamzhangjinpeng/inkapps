@@ -215,10 +215,10 @@ func renderMinimalPomodoro(
 	c.DrawText(topFace, topText, (w-ui.MeasureString(topFace, topText))/2, scale(24), pal.textMuted, 1)
 
 	// Center minimalist Braun-inspired radial ring dial
-	bottomZone := scale(108)
-	topZone := scale(64)
+	bottomZone := scale(104)
+	topZone := scale(60)
 	availH := h - topZone - bottomZone
-	dialDiam := min(int(float64(w)*0.72), int(float64(availH)*0.86))
+	dialDiam := min(int(float64(w)*0.80), int(float64(availH)*0.90))
 	dcx := w / 2
 	dcy := topZone + availH/2
 	ringR := float64(dialDiam) / 2.0
@@ -248,9 +248,9 @@ func renderMinimalPomodoro(
 	}
 	timeStr := fmt.Sprintf("%02d:%02d", sec/60, sec%60)
 
-	timePx := int(float64(dialDiam) * 0.25)
+	timePx := int(float64(dialDiam) * 0.36)
 	timeFace := ui.MustFace(fb, ui.FontSans, timePx)
-	for timePx > 40 && ui.MeasureString(timeFace, timeStr) > int(float64(dialDiam)*0.72) {
+	for timePx > 48 && ui.MeasureString(timeFace, timeStr) > int(float64(dialDiam)*0.80) {
 		timePx -= 6
 		timeFace = ui.MustFace(fb, ui.FontSans, timePx)
 	}
@@ -258,9 +258,9 @@ func renderMinimalPomodoro(
 	tw := ui.MeasureString(timeFace, timeStr)
 	tAsc := timeFace.Metrics().Ascent.Ceil()
 	timeY := dcy - tAsc/2 - timeFace.Metrics().Descent.Ceil()/3
-	drawBoldText(c, timeFace, timeStr, dcx-tw/2, timeY, pal.digitColor, 3)
+	drawBoldText(c, timeFace, timeStr, dcx-tw/2, timeY, pal.digitColor, max(4, timePx/50))
 
-	c.DrawText(tagFace, phaseTag, dcx-ui.MeasureString(tagFace, phaseTag)/2, timeY-tagFace.Metrics().Height.Ceil()-scale(16), pal.textMuted, 1)
+	c.DrawText(tagFace, phaseTag, dcx-ui.MeasureString(tagFace, phaseTag)/2, timeY-tagFace.Metrics().Height.Ceil()-scale(14), pal.textMuted, 1)
 
 	subFace := ui.MustFace(fb, ui.FontSans, scale(12))
 	subText := fmt.Sprintf("%d 分钟专注  /  %d 分钟休息", store.WorkMins(), store.BreakMins())
@@ -272,7 +272,7 @@ func renderMinimalPomodoro(
 			subText = "放松休息中..."
 		}
 	}
-	c.DrawText(subFace, subText, dcx-ui.MeasureString(subFace, subText)/2, timeY+tAsc+scale(22), pal.textMuted, 1)
+	c.DrawText(subFace, subText, dcx-ui.MeasureString(subFace, subText)/2, timeY+tAsc+scale(20), pal.textMuted, 1)
 
 	// Quiet bottom control strip: single clean pill primary button flanked by minimal text actions
 	pillH := scale(42)
