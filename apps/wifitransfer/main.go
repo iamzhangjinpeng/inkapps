@@ -246,5 +246,3 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 	}
 	return nil
 }
-
-

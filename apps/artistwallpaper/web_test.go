@@ -28,8 +28,13 @@ func TestWebManagerCSRFProtectionAndActions(t *testing.T) {
 		t.Fatalf("GET / status=%d", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, wm.csrfToken) || !strings.Contains(body, "赵雷") {
-		t.Fatalf("GET / missing csrf token or artist name")
+	// 1x /add + 2x /draw (2 artists) + 1x /del = 4 hidden CSRF inputs
+	csrfField := `<input type="hidden" name="csrf" value="` + wm.csrfToken + `">`
+	if got := strings.Count(body, csrfField); got != 4 {
+		t.Fatalf("GET / expected 4 csrf hidden inputs, got %d", got)
+	}
+	if !strings.Contains(body, "赵雷") {
+		t.Fatalf("GET / missing artist name")
 	}
 
 	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {

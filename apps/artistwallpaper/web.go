@@ -62,7 +62,7 @@ func (wm *WebManager) handler() http.Handler {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if !wm.validCSRF(r.FormValue("csrf")) {
-			http.Error(w, "invalid csrf token", http.StatusForbidden)
+			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
 		name := strings.TrimSpace(r.FormValue("name"))
@@ -93,7 +93,7 @@ func (wm *WebManager) handler() http.Handler {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if !wm.validCSRF(r.FormValue("csrf")) {
-			http.Error(w, "invalid csrf token", http.StatusForbidden)
+			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
 		name := strings.TrimSpace(r.FormValue("name"))
@@ -110,7 +110,7 @@ func (wm *WebManager) handler() http.Handler {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if !wm.validCSRF(r.FormValue("csrf")) {
-			http.Error(w, "invalid csrf token", http.StatusForbidden)
+			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
 		name := strings.TrimSpace(r.FormValue("name"))

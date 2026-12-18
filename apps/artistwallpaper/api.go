@@ -1339,7 +1339,6 @@ func (s *ArtistStore) generateForArtist(artistQuery, dateStr string, timeout tim
 	}, artBytes, nil
 }
 
-
 // ---------------------------------------------------------------------------
 // HTTP & validation helpers
 // ---------------------------------------------------------------------------

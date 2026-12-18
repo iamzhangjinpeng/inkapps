@@ -344,5 +344,3 @@ func (p *PomodoroState) NextTickDelay(now time.Time) time.Duration {
 	}
 	return step
 }
-
-
