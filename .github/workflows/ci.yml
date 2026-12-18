@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests (race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Static analysis (host & Kindle ARMv7)
+        run: |
+          go vet ./...
+          GOOS=linux GOARCH=arm GOARM=7 go vet ./...
+
+      - name: Validate launcher shell scripts
+        run: sh -n scripts/*.sh
+
+      - name: Verify ARMv7 cross-compilation
+        run: make build-all

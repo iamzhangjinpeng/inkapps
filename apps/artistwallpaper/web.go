@@ -2,29 +2,128 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"html/template"
 	"net"
 	"net/http"
-	"os/exec"
-	"runtime"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
 
 // WebManager runs a temporary local-Wi-Fi HTTP server so the user can add/validate/delete
 // artists using their phone keyboard, then shuts down immediately when closed.
 type WebManager struct {
-	srv      *http.Server
-	url      string
-	port     int
-	fwOpened bool
-	onChange func(triggerArtist string)
+	store     *ArtistStore
+	srv       *http.Server
+	url       string
+	port      int
+	fwOpened  bool
+	csrfToken string
+	onChange  func(triggerArtist string)
+}
+
+func generateCSRFToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano())
+}
+
+func newWebManager(store *ArtistStore, onChange func(triggerArtist string)) *WebManager {
+	return &WebManager{
+		store:     store,
+		csrfToken: generateCSRFToken(),
+		onChange:  onChange,
+	}
+}
+
+func (wm *WebManager) validCSRF(token string) bool {
+	if wm.csrfToken == "" || len(token) != len(wm.csrfToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(wm.csrfToken)) == 1
+}
+
+func (wm *WebManager) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		wm.renderPage(w, wm.store, r.URL.Query().Get("msg"))
+	})
+	mux.HandleFunc("/add", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if !wm.validCSRF(r.FormValue("csrf")) {
+			http.Error(w, "invalid csrf token", http.StatusForbidden)
+			return
+		}
+		name := strings.TrimSpace(r.FormValue("name"))
+		if name == "" {
+			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("请输入歌手或乐队名称"), http.StatusSeeOther)
+			return
+		}
+		canonical, count, err := ValidateArtistOnITunes(name, 10*time.Second)
+		if err != nil {
+			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("iTunes 校验失败："+err.Error()), http.StatusSeeOther)
+			return
+		}
+		saveName := name
+		if err := wm.store.AddArtist(saveName); err != nil {
+			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper(err.Error()), http.StatusSeeOther)
+			return
+		}
+		if wm.onChange != nil {
+			wm.onChange("")
+		}
+		msg := fmt.Sprintf("已添加「%s」（iTunes 匹配 %s，%d 首热门曲）", saveName, canonical, count)
+		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper(msg), http.StatusSeeOther)
+	})
+	mux.HandleFunc("/del", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if !wm.validCSRF(r.FormValue("csrf")) {
+			http.Error(w, "invalid csrf token", http.StatusForbidden)
+			return
+		}
+		name := strings.TrimSpace(r.FormValue("name"))
+		_ = wm.store.RemoveArtist(name)
+		if wm.onChange != nil {
+			wm.onChange("")
+		}
+		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已删除"), http.StatusSeeOther)
+	})
+	mux.HandleFunc("/draw", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if !wm.validCSRF(r.FormValue("csrf")) {
+			http.Error(w, "invalid csrf token", http.StatusForbidden)
+			return
+		}
+		name := strings.TrimSpace(r.FormValue("name"))
+		if wm.onChange != nil {
+			wm.onChange(name)
+		}
+		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已通知 Kindle 生成壁纸"), http.StatusSeeOther)
+	})
+	return mux
 }
 
 func StartWebManager(store *ArtistStore, onChange func(triggerArtist string)) (*WebManager, error) {
-	ip := localIPv4()
+	ip := screensaver.LocalIPv4()
 	if ip == "" {
 		return nil, fmt.Errorf("未检测到局域网 Wi-Fi IP，请先连接 Wi-Fi")
 	}
@@ -38,68 +137,13 @@ func StartWebManager(store *ArtistStore, onChange func(triggerArtist string)) (*
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	wm := &WebManager{
-		url:      fmt.Sprintf("http://%s:%d", ip, port),
-		port:     port,
-		fwOpened: openKindleFirewallPort(port),
-		onChange: onChange,
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		wm.renderPage(w, store, r.URL.Query().Get("msg"))
-	})
-	mux.HandleFunc("/add", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Redirect(w, r, "/", http.StatusSeeOther)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 4096)
-		name := strings.TrimSpace(r.FormValue("name"))
-		if name == "" {
-			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("请输入歌手或乐队名称"), http.StatusSeeOther)
-			return
-		}
-		canonical, count, err := ValidateArtistOnITunes(name, 10*time.Second)
-		if err != nil {
-			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("iTunes 校验失败："+err.Error()), http.StatusSeeOther)
-			return
-		}
-		saveName := name
-		if err := store.AddArtist(saveName); err != nil {
-			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper(err.Error()), http.StatusSeeOther)
-			return
-		}
-		if wm.onChange != nil {
-			wm.onChange("")
-		}
-		msg := fmt.Sprintf("已添加「%s」（iTunes 匹配 %s，%d 首热门曲）", saveName, canonical, count)
-		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper(msg), http.StatusSeeOther)
-	})
-	mux.HandleFunc("/del", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			r.Body = http.MaxBytesReader(w, r.Body, 4096)
-			name := strings.TrimSpace(r.FormValue("name"))
-			_ = store.RemoveArtist(name)
-			if wm.onChange != nil {
-				wm.onChange("")
-			}
-		}
-		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已删除"), http.StatusSeeOther)
-	})
-	mux.HandleFunc("/draw", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			r.Body = http.MaxBytesReader(w, r.Body, 4096)
-			name := strings.TrimSpace(r.FormValue("name"))
-			if wm.onChange != nil {
-				wm.onChange(name)
-			}
-		}
-		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已通知 Kindle 生成壁纸"), http.StatusSeeOther)
-	})
+	wm := newWebManager(store, onChange)
+	wm.url = fmt.Sprintf("http://%s:%d", ip, port)
+	wm.port = port
+	wm.fwOpened = screensaver.OpenFirewallPort(port)
 
 	wm.srv = &http.Server{
-		Handler:           mux,
+		Handler:           wm.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -127,31 +171,9 @@ func (wm *WebManager) Close() {
 		_ = wm.srv.Shutdown(ctx)
 	}
 	if wm.fwOpened {
-		closeKindleFirewallPort(wm.port)
+		screensaver.CloseFirewallPort(wm.port)
 		wm.fwOpened = false
 	}
-}
-
-func openKindleFirewallPort(port int) bool {
-	if runtime.GOOS != "linux" || port <= 0 {
-		return false
-	}
-	iptablesPath, err := exec.LookPath("iptables")
-	if err != nil {
-		return false
-	}
-	return exec.Command(iptablesPath, "-I", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "ACCEPT").Run() == nil
-}
-
-func closeKindleFirewallPort(port int) {
-	if runtime.GOOS != "linux" || port <= 0 {
-		return
-	}
-	iptablesPath, err := exec.LookPath("iptables")
-	if err != nil {
-		return
-	}
-	_ = exec.Command(iptablesPath, "-D", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "ACCEPT").Run()
 }
 
 var webPageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
@@ -302,6 +324,7 @@ button{cursor:pointer}
       <span class="add-hint">自动校验 iTunes 曲库</span>
     </div>
     <form class="add-form" id="addForm" method="post" action="/add">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input class="add-input" id="addInput" type="text" name="name" placeholder="输入乐队或歌手名，如 Pink Floyd" autocomplete="off" required>
       <button class="btn btn-primary add-btn" id="addBtn" type="submit">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -333,6 +356,7 @@ button{cursor:pointer}
       </div>
       <div class="acts">
         <form method="post" action="/draw" class="draw-form">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <input type="hidden" name="name" value="{{.}}">
           <button type="submit" class="btn btn-soft btn-gen">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -370,6 +394,7 @@ button{cursor:pointer}
     </div>
     <p class="sheet-desc">将从清单中移除 <strong id="delTargetName"></strong>，之后可随时重新添加。</p>
     <form method="post" action="/del" id="delForm">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="hidden" name="name" id="delInputName" value="">
       <div class="row2">
         <button type="button" class="btn" id="delCancel">取消</button>
@@ -525,6 +550,7 @@ button{cursor:pointer}
 func (wm *WebManager) renderPage(w http.ResponseWriter, store *ArtistStore, msg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	isErr := msg != "" &&
 		!strings.HasPrefix(msg, "已添加") &&
 		!strings.HasPrefix(msg, "已删除") &&
@@ -533,49 +559,11 @@ func (wm *WebManager) renderPage(w http.ResponseWriter, store *ArtistStore, msg 
 		Artists []string
 		Msg     string
 		IsErr   bool
+		CSRF    string
 	}{
 		Artists: store.ListArtists(),
 		Msg:     msg,
 		IsErr:   isErr,
+		CSRF:    wm.csrfToken,
 	})
-}
-
-func localIPv4() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ""
-	}
-	var fallback string
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		name := strings.ToLower(iface.Name)
-		if strings.HasPrefix(name, "usb") {
-			// Skip Kindle USB gadget network (usb0 192.168.15.x) so phones get the Wi-Fi IP
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			ipnet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			v4 := ipnet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
-				continue
-			}
-			ipStr := v4.String()
-			if strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wl") || strings.HasPrefix(name, "en") {
-				return ipStr
-			}
-			if fallback == "" {
-				fallback = ipStr
-			}
-		}
-	}
-	return fallback
 }

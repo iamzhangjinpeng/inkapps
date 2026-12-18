@@ -99,7 +99,7 @@ func run() int {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 	// Inhibit auto-sleep while acting as a desk clock; guaranteed to restore on exit.
-	sleepGuard := AcquireSleepGuard()
+	sleepGuard := screensaver.AcquireSleepGuard()
 	defer sleepGuard.Release()
 
 	if *startDelay > 0 {
@@ -117,7 +117,7 @@ func run() int {
 		if needRotate {
 			logW, logH = physH, physW
 		}
-		layout := RenderClockScreen(fb, logW, logH, time.Now(), store, pomo, ReadBatteryPercent(), showMenu)
+		layout := RenderClockScreen(fb, logW, logH, time.Now(), store, pomo, screensaver.ReadBatteryPercent(), showMenu)
 		img := layout.Canvas.Img
 		if needRotate {
 			img = screensaver.Rotate90CW(img)

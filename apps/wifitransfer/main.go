@@ -1,13 +1,11 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"image"
 	"image/png"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -15,6 +13,7 @@ import (
 
 	"github.com/iamzhangjinpeng/inkapps/pkg/epd"
 	"github.com/iamzhangjinpeng/inkapps/pkg/input"
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
 
@@ -70,8 +69,8 @@ func main() {
 
 	// Keep Kindle awake and Wi-Fi active while the transfer server is running;
 	// always restore native sleep policy on exit.
-	setPreventScreenSaver(true)
-	defer setPreventScreenSaver(false)
+	sleepGuard := screensaver.AcquireSleepGuard()
+	defer sleepGuard.Release()
 
 	if *startDelay > 0 {
 		time.Sleep(*startDelay)
@@ -248,19 +247,4 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 	return nil
 }
 
-func setPreventScreenSaver(prevent bool) {
-	lipc, err := exec.LookPath("lipc-set-prop")
-	if err != nil {
-		if _, stErr := os.Stat("/usr/bin/lipc-set-prop"); stErr != nil {
-			return
-		}
-		lipc = "/usr/bin/lipc-set-prop"
-	}
-	val := "0"
-	if prevent {
-		val = "1"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = exec.CommandContext(ctx, lipc, "com.lab126.powerd", "preventScreenSaver", val).Run()
-}
+
