@@ -20,6 +20,7 @@ type ConfigServer struct {
 	cfgPath  string
 	srv      *http.Server
 	url      string
+	host     string
 	port     int
 	fwOpened bool
 
@@ -45,6 +46,7 @@ func StartConfigServer(cfgPath string, onConfigSaved func(AppConfig), onOpenSite
 		cfgPath:       cfgPath,
 		port:          port,
 		url:           fmt.Sprintf("http://%s:%d", ip, port),
+		host:          fmt.Sprintf("%s:%d", ip, port),
 		fwOpened:      screensaver.OpenFirewallPort(port),
 		onConfigSaved: onConfigSaved,
 		onOpenSite:    onOpenSite,
@@ -121,6 +123,27 @@ func writeJSONResp(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// allowAPIWrite rejects cross-site browser requests and DNS-rebinding attempts against the
+// JSON write endpoints. A JSON Content-Type makes cross-origin fetch() take the CORS
+// preflight path (which this server never approves); the Host/Origin checks are a second
+// line of defence for clients that skip preflight or forge headers.
+func (cs *ConfigServer) allowAPIWrite(w http.ResponseWriter, r *http.Request) bool {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		writeJSONResp(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "仅支持 JSON 请求"})
+		return false
+	}
+	if cs.host != "" && !strings.EqualFold(r.Host, cs.host) {
+		writeJSONResp(w, http.StatusForbidden, map[string]any{"ok": false, "error": "请求来源无效"})
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !strings.EqualFold(origin, cs.url) {
+		writeJSONResp(w, http.StatusForbidden, map[string]any{"ok": false, "error": "请求来源无效"})
+		return false
+	}
+	return true
+}
+
 func (cs *ConfigServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -130,6 +153,9 @@ func (cs *ConfigServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSONResp(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
 
 	case http.MethodPost:
+		if !cs.allowAPIWrite(w, r) {
+			return
+		}
 		var req struct {
 			Config     AppConfig `json:"config"`
 			OpenSiteID string    `json:"open_site_id"`
@@ -181,6 +207,9 @@ func (cs *ConfigServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 func (cs *ConfigServer) handleOpen(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !cs.allowAPIWrite(w, r) {
 		return
 	}
 	var req struct {

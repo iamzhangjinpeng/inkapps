@@ -113,6 +113,82 @@ func TestConfigServerAPI(t *testing.T) {
 	}
 }
 
+func TestConfigServerRejectsCrossSiteWrites(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cs := &ConfigServer{
+		cfgPath: cfgPath,
+		url:     "http://192.168.1.50:8899",
+		host:    "192.168.1.50:8899",
+	}
+	h := cs.handler()
+
+	openBody := `{"site_id":"","url":"https://example.com","name":"x"}`
+	cases := []struct {
+		name        string
+		contentType string
+		host        string
+		origin      string
+		wantStatus  int
+	}{
+		{
+			// text/plain keeps the request "simple" for browsers, so it must be refused.
+			name:        "text/plain cross-site simple request",
+			contentType: "text/plain",
+			host:        "192.168.1.50:8899",
+			origin:      "http://evil.example",
+			wantStatus:  http.StatusUnsupportedMediaType,
+		},
+		{
+			name:        "missing content type",
+			contentType: "",
+			host:        "192.168.1.50:8899",
+			wantStatus:  http.StatusUnsupportedMediaType,
+		},
+		{
+			name:        "json content type from foreign origin",
+			contentType: "application/json",
+			host:        "192.168.1.50:8899",
+			origin:      "http://evil.example",
+			wantStatus:  http.StatusForbidden,
+		},
+		{
+			// DNS rebinding: attacker hostname resolves to the Kindle IP.
+			name:        "json content type with foreign host",
+			contentType: "application/json",
+			host:        "evil.example:8899",
+			wantStatus:  http.StatusForbidden,
+		},
+		{
+			name:        "same-origin write allowed",
+			contentType: "application/json; charset=utf-8",
+			host:        "192.168.1.50:8899",
+			origin:      "http://192.168.1.50:8899",
+			wantStatus:  http.StatusOK,
+		},
+	}
+	for _, tc := range cases {
+		for _, path := range []string{"/api/open", "/api/config"} {
+			body := openBody
+			if path == "/api/config" {
+				body = `{"config":{"ui_mode":"auto","sites":[{"id":"s1","name":"x","url":"https://example.com"}]}}`
+			}
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+			req.Host = tc.host
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Errorf("%s (%s): status=%d, want %d body=%s", tc.name, path, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		}
+	}
+}
+
 func TestSanitizeSiteIDAndIsBrowserWindow(t *testing.T) {
 	if got := sanitizeSiteID("site-1_'\"<script>"); got != "site-1_script" {
 		t.Fatalf("sanitizeSiteID unexpected: %q", got)
