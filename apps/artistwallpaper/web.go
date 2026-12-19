@@ -96,12 +96,16 @@ func (wm *WebManager) handler() http.Handler {
 			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
+		msg := "已删除"
 		name := strings.TrimSpace(r.FormValue("name"))
-		_ = wm.store.RemoveArtist(name)
-		if wm.onChange != nil {
-			wm.onChange("")
+		if name != "" {
+			_ = wm.store.RemoveArtist(name)
+			msg = fmt.Sprintf("已删除「%s」", name)
+			if wm.onChange != nil {
+				wm.onChange("")
+			}
 		}
-		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已删除"), http.StatusSeeOther)
+		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper(msg), http.StatusSeeOther)
 	})
 	mux.HandleFunc("/draw", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -276,7 +280,7 @@ button{cursor:pointer}
 .sheet{width:100%;max-width:420px;background:var(--surface);border-radius:20px 20px 0 0;padding:18px 18px calc(18px + env(safe-area-inset-bottom));box-shadow:0 12px 40px rgba(0,0,0,.25)}
 @media(min-width:560px){.sheet{border-radius:18px;padding:20px}}
 .sheet-hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
-.sheet-title{font-weight:700;font-size:16px}
+.sheet-title{font-weight:700;font-size:16px;word-break:break-word;min-width:0}
 .sheet-desc{font-size:14px;color:var(--muted);margin:0 0 18px;line-height:1.5;word-break:break-word}
 .sheet-desc strong{color:var(--text)}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -501,6 +505,7 @@ button{cursor:pointer}
 
   // Delete confirmation sheet
   const delBackdrop = document.getElementById('delBackdrop');
+  const delTitle = document.getElementById('delTitle');
   const delTargetName = document.getElementById('delTargetName');
   const delInputName = document.getElementById('delInputName');
   const delClose = document.getElementById('delClose');
@@ -509,6 +514,7 @@ button{cursor:pointer}
   const delConfirm = document.getElementById('delConfirm');
   function closeDel(){ delBackdrop.classList.remove('open'); }
   function openDel(name){
+    delTitle.textContent = '确认删除「' + name + '」？';
     delTargetName.textContent = '「' + name + '」';
     delInputName.value = name;
     delBackdrop.classList.add('open');

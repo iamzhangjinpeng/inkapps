@@ -14,8 +14,9 @@ const (
 	fbioGetVScreenInfo = 0x4600
 	fbioGetFScreenInfo = 0x4602
 
-	// MXCFB_SEND_UPDATE ioctl variants across Kindle i.MX kernels (verified against KOReader mxcfb_kindle_h.lua):
+	// MXCFB_SEND_UPDATE ioctl variants across Kindle i.MX and MTK kernels (verified against KOReader mxcfb_kindle_h.lua):
 	// _IOW('F', 0x2E, sizeof(struct mxcfb_update_data*))
+	mxcfbSendUpdateMTK   = 0x4060462e // 96 bytes: MediaTek MT8110/MT8113 (KPW5, KPW6, KT5, Scribe, Colorsoft)
 	mxcfbSendUpdateRex   = 0x4050462e // 80 bytes: i.MX6SLL Rex (KPW4, KT4, Linux 4.1.15)
 	mxcfbSendUpdateZelda = 0x4058462e // 88 bytes: i.MX7D Zelda (Oasis 2/3)
 	mxcfbSendUpdateWario = 0x4048462e // 72 bytes: i.MX6SL Wario (KPW2/3, KV, Oasis 1)
@@ -111,6 +112,29 @@ type mxcfbAltBufferDataV1 struct {
 	Width           uint32
 	Height          uint32
 	AltUpdateRegion mxcfbRect
+}
+
+type mxcfbSwipeData struct {
+	Direction uint32
+	Steps     uint32
+}
+
+// 96 bytes — MediaTek MT8110/MT8113 (Kindle Paperwhite 5/6, Basic 2022/2024, Scribe, Colorsoft)
+type mxcfbUpdateDataMTK struct {
+	UpdateRegion         mxcfbRect
+	WaveformMode         uint32
+	UpdateMode           uint32
+	UpdateMarker         uint32
+	Temp                 int32
+	Flags                uint32
+	DitherMode           int32
+	QuantBit             int32
+	AltBufferData        mxcfbAltBufferDataV2
+	SwipeData            mxcfbSwipeData
+	HistBWWaveformMode   uint32
+	HistGrayWaveformMode uint32
+	TsPxp                uint32
+	TsEpdc               uint32
 }
 
 // 80 bytes — i.MX6SLL Rex (Kindle Paperwhite 4, KT4, Linux 4.1.15)
@@ -331,6 +355,20 @@ func (d *FBDisplay) sendUpdate(rect image.Rectangle, mode RefreshMode) error {
 
 	tryProto := func(proto uintptr) error {
 		switch proto {
+		case mxcfbSendUpdateMTK:
+			u := mxcfbUpdateDataMTK{
+				UpdateRegion:         reg,
+				WaveformMode:         wf,
+				UpdateMode:           updMode,
+				UpdateMarker:         d.marker,
+				Temp:                 tempUseAmbient,
+				Flags:                0,
+				DitherMode:           0,
+				QuantBit:             0,
+				HistBWWaveformMode:   waveformModeDU,
+				HistGrayWaveformMode: waveformModeGC16,
+			}
+			return ioctlPtr(d.file.Fd(), proto, unsafe.Pointer(&u))
 		case mxcfbSendUpdateRex:
 			u := mxcfbUpdateDataRex{
 				UpdateRegion:         reg,
@@ -390,9 +428,9 @@ func (d *FBDisplay) sendUpdate(rect image.Rectangle, mode RefreshMode) error {
 		return tryProto(d.ioctlProto)
 	}
 
-	// Probe in order of likelihood: KPW4 Rex (80B) -> Zelda (88B) -> Wario (72B) -> V1 (68B).
+	// Probe in order of likelihood: Rex (80B, KPW4/KT4) -> MTK (96B, KPW5/6/KT5/Scribe/Colorsoft) -> Zelda (88B, Oasis 2/3) -> Wario (72B, PW2/3/KV/Oasis 1) -> V1 (68B).
 	var lastErr error
-	for _, proto := range []uintptr{mxcfbSendUpdateRex, mxcfbSendUpdateZelda, mxcfbSendUpdateWario, mxcfbSendUpdateV1} {
+	for _, proto := range []uintptr{mxcfbSendUpdateRex, mxcfbSendUpdateMTK, mxcfbSendUpdateZelda, mxcfbSendUpdateWario, mxcfbSendUpdateV1} {
 		if err := tryProto(proto); err == nil {
 			d.ioctlProto = proto
 			fmt.Fprintf(os.Stderr, "epd: using MXCFB_SEND_UPDATE ioctl=0x%x (%dx%d bpp=%d gray=%d)\n",
@@ -406,9 +444,14 @@ func (d *FBDisplay) sendUpdate(rect image.Rectangle, mode RefreshMode) error {
 }
 
 func ioctlPtr(fd uintptr, req uintptr, arg unsafe.Pointer) error {
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(arg))
-	if errno != 0 {
-		return errno
+	for i := 0; i < 5; i++ {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(arg))
+		if errno == 0 {
+			return nil
+		}
+		if errno != syscall.EINTR {
+			return errno
+		}
 	}
-	return nil
+	return syscall.EINTR
 }

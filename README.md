@@ -5,7 +5,8 @@
 ## 适配机型与实测状态
 
 - **已真机完整验证**：Kindle Paperwhite 4（KPW4，i.MX6SLL Rex，1072×1448，SpiderCat 越狱）。
-- **其他越狱 Kindle 机型**：底层 EPDC 驱动已自动探测兼容 Rex / Zelda / Wario / V1 四套 `mxcfb` ABI，但尚未在 KPW3 / KPW5 / Oasis / Scribe 上真机测试，欢迎其他机型用户试用并提 Issue 反馈。
+- **其他越狱 Kindle 机型**：底层 EPDC 驱动已自动探测兼容 **MTK（KPW5 / KPW6 / KT5 / Scribe / Colorsoft）** 与 **Rex / Zelda / Wario / V1** 共五套 `mxcfb` ABI。欢迎其他机型用户试用并提 Issue 反馈（反馈时请附上 Kindle 型号、固件版本及 `inkapps/<应用名>/run.log`）。
+- **版本变更记录**：详见 [更新日志（CHANGELOG.md）](CHANGELOG.md)。
 
 ## 目录结构
 
@@ -116,9 +117,9 @@ inkapps/
 | :---: | :---: | :---: |
 | <img src="docs/images/inkclock-clock.png" width="280" alt="墨水时钟横屏" /> | <img src="docs/images/inkclock-pomo-landscape.png" width="280" alt="番茄专注钟横屏双栏" /> | <img src="docs/images/inkclock-pomo.png" width="200" alt="番茄专注钟竖屏" /> |
 
-## 安装方式
+## 安装与更新
 
-### 方式一：免命令行拖拽安装（推荐，适合所有用户）
+### 首次安装（免命令行拖拽，适合所有用户）
 
 前置要求：Kindle 已越狱并安装 Scriptlet（如 SpiderCat 越狱自带），**无需电脑装 Go、无需命令行**。
 
@@ -130,11 +131,31 @@ inkapps/
    - `RockCover.zip` — 「摇滚封面」
    - `WiFiTransfer.zip` — 「无线快传」
    - `InkClock.zip` — 「墨水时钟」
-2. 解压后可看到 `inkapps` 和 `documents` 两个文件夹；
-3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹**直接拖进 Kindle U 盘根目录**（系统提示文件夹已存在时选「合并 / 替换」）；
+2. 解压后可看到 `inkapps`（内含 `inkapps/bin/<应用二进制>`）和 `documents`（内含书架启动脚本 `*.sh`）两个文件夹；
+3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹拖进 Kindle U 盘根目录：
+   - **Windows**：提示合并文件夹时选「是」，提示同名文件时选「替换目标中的文件」；
+   - **macOS**：按住 `Option` 键拖拽并在弹窗中选**「合并」**（切勿直接点「替换」整个 `documents` 或 `inkapps` 文件夹，以免误删原有书籍或配置），或直接进入子目录分别覆盖 `inkapps/bin/` 与 `documents/` 下的对应文件；
 4. 安全弹出 Kindle 并拔线，书架上即可看到对应封面图标，点击即用。
 
-### 方式二：开发者从源码构建与部署
+### 如何更新
+
+升级新版本**不会丢失你的个人配置、自定义歌手清单、自定义语录与已缓存壁纸**（升级包仅包含 `inkapps/bin/` 下的可执行文件与 `documents/*.sh` 启动脚本，不会触碰 `config.json`、`artists.txt`、`custom_quotes.txt` 等数据文件）。
+
+- **普通用户（拖拽覆盖升级）**：
+  1. 前往 **[Releases](https://github.com/iamzhangjinpeng/inkapps/releases)** 下载最新版对应的 `*.zip` 并解压；
+  2. USB 连接 Kindle，将解压后的 `inkapps/bin/<应用名>` 覆盖到 Kindle 的 `inkapps/bin/`，将 `documents/<应用名>.sh` 覆盖到 Kindle 的 `documents/`（也可按上述首次安装的「合并」方式直接拖入根目录）；
+  3. 安全弹出拔线即可使用新版。
+  4. **屏保类应用特别说明**（「本地屏保」「单向历」「ONE壁纸」「摇滚封面」）：如果你此前已开启旧版锁屏守护进程，更新后只需在书架打开对应应用，点菜单里的**「开启」**一次，程序会自动检测到二进制已更新并无缝热重启后台守护进程（无需先点「关闭恢复原生」）。
+- **开发者（命令行一键更新）**：
+  ```sh
+  # 拉取最新代码并一次性更新全部 7 个应用
+  git pull && make deploy-all KINDLE=/Volumes/Kindle
+
+  # 或只更新指定应用（例如摇滚封面 + 无线快传）
+  git pull && make deploy-artistwallpaper deploy-wifitransfer KINDLE=/Volumes/Kindle
+  ```
+
+### 开发者从源码构建与部署
 
 ```sh
 # 1. 桌面生成 1072x1448 效果预览图（preview/*.png）
@@ -155,3 +176,7 @@ make deploy-artistwallpaper KINDLE=/Volumes/Kindle # 部署《摇滚封面》
 make deploy-wifitransfer KINDLE=/Volumes/Kindle    # 部署《无线快传》
 make deploy-inkclock KINDLE=/Volumes/Kindle        # 部署《墨水时钟》
 ```
+
+### 问题排查与反馈
+
+如遇到某机型无法刷新、触屏偏移或功能异常，请通过 USB 连接 Kindle，打开对应应用目录下的日志文件 `inkapps/<应用名>/run.log`（例如 `inkapps/artistwallpaper/run.log`），在提交 Issue 时附上 **Kindle 型号、系统固件版本与 `run.log` 内容**，方便快速定位修复。

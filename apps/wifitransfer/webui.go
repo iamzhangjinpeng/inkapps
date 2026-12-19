@@ -475,7 +475,7 @@ button{cursor:pointer}
 
   function openDeleteConfirm(it){
     openSheet(
-      '<div class="sheet-hdr"><div class="sheet-title">确认删除？</div><button class="btn btn-icon" id="shClose" type="button">✕</button></div>'+
+      '<div class="sheet-hdr"><div class="sheet-title">确认删除「'+esc(it.name)+'」？</div><button class="btn btn-icon" id="shClose" type="button">✕</button></div>'+
       '<p style="margin:0 0 16px;color:var(--muted);font-size:14px">将永久删除 <strong>'+esc(it.name)+'</strong>'+(it.isDir?'（含其内部所有文件）':'')+'，此操作不可撤销。</p>'+
       '<div class="row2"><button class="btn" id="delCancel" type="button">取消</button><button class="btn btn-danger" id="delOk" type="button">确认删除</button></div>'
     );
