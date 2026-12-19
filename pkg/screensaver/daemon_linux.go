@@ -386,6 +386,11 @@ func startLipcWaiters(out chan<- string) func() {
 				_ = cmd.Process.Kill()
 			}
 			_ = cmd.Wait()
+			mu.Lock()
+			if procs[events] == cmd {
+				delete(procs, events)
+			}
+			mu.Unlock()
 			if exiting {
 				return
 			}
@@ -543,10 +548,11 @@ func captureAndUnloadBlanket() error {
 			toUnload = append(toUnload, m)
 		}
 	}
-	stateVal := "none"
-	if len(toUnload) > 0 {
-		stateVal = strings.Join(toUnload, " ")
+	saved := ""
+	if b, rerr := os.ReadFile(BlanketStateFile); rerr == nil {
+		saved = string(b)
 	}
+	stateVal := mergeBlanketState(saved, toUnload)
 	if err := atomicWriteFile(BlanketStateFile, []byte(stateVal+"\n"), 0644); err != nil {
 		return err
 	}
@@ -616,8 +622,18 @@ func readAlivePID() (int, bool) {
 		return 0, false
 	}
 	// Verify PID belongs to an inkapps screensaver daemon to guard against PID reuse.
-	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	b, err := os.ReadFile(filepath.Join(procDir, "cmdline"))
 	if err != nil || !strings.Contains(string(b), "-daemon") {
+		return 0, false
+	}
+	exe, err := os.Readlink(filepath.Join(procDir, "exe"))
+	if err != nil {
+		return 0, false
+	}
+	// Staged binaries live at /tmp/inkapps-<app>; a replaced binary shows up as " (deleted)".
+	exe = strings.TrimSuffix(exe, " (deleted)")
+	if !strings.HasPrefix(filepath.Base(exe), "inkapps-") {
 		return 0, false
 	}
 	return pid, true

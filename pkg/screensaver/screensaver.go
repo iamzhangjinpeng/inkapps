@@ -93,6 +93,22 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp, path)
 }
 
+// mergeBlanketState combines the state recorded in an existing BlanketStateFile with the
+// stock renderer modules that are still loaded right now. A non-trivial saved record always
+// wins: after a daemon crash the stock modules are already unloaded, so blanket no longer
+// lists them and re-capturing from the live module list would overwrite the record with
+// "none", leaving the stock screensaver permanently unrestorable.
+func mergeBlanketState(saved string, unloaded []string) string {
+	saved = strings.TrimSpace(saved)
+	if saved != "" && saved != "none" {
+		return saved
+	}
+	if len(unloaded) > 0 {
+		return strings.Join(unloaded, " ")
+	}
+	return "none"
+}
+
 func normalizeModules(raw string) []string {
 	fields := strings.Fields(raw)
 	out := make([]string, 0, len(fields))
