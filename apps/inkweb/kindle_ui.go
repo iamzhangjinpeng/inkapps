@@ -52,6 +52,26 @@ func resolveUIMode(req string) string {
 	}
 }
 
+// corePatternSentinel replaces the system core_pattern while inkweb runs in kpp_stop mode
+// so Kindle crash handlers don't pile up on a 512MB device.
+const corePatternSentinel = "|/bin/true"
+
+// savedCorePattern decides which core_pattern value to record as the "original" before we
+// overwrite it with the sentinel. If the live value is already the sentinel (left behind by
+// an abnormal exit), recording it verbatim would make every later restore re-install the
+// sentinel and disable core dumps for the rest of the boot, so fall back to the kernel default.
+func savedCorePattern(live string) string {
+	v := strings.TrimSpace(live)
+	if v == "" {
+		return ""
+	}
+	if v == corePatternSentinel {
+		log.Printf("ui: core_pattern still holds our sentinel, falling back to \"core\"")
+		return "core"
+	}
+	return v
+}
+
 func runKillTimeout(timeout time.Duration, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -238,9 +258,11 @@ func uiTakeover(runDir, reqMode string) string {
 	var stopped []string
 	if mode == "kpp_stop" {
 		if cp, err := os.ReadFile("/proc/sys/kernel/core_pattern"); err == nil {
-			_ = os.WriteFile(filepath.Join(uiDir, "core_pattern"), cp, 0o644)
+			if orig := savedCorePattern(string(cp)); orig != "" {
+				_ = os.WriteFile(filepath.Join(uiDir, "core_pattern"), []byte(orig+"\n"), 0o644)
+			}
 		}
-		_ = os.WriteFile("/proc/sys/kernel/core_pattern", []byte("|/bin/true\n"), 0o644)
+		_ = os.WriteFile("/proc/sys/kernel/core_pattern", []byte(corePatternSentinel+"\n"), 0o644)
 
 		running := runningUpstartServices()
 		if running["stackdumpd"] {
@@ -297,10 +319,15 @@ func uiRestore(selfBin, runDir string) {
 			}
 		}
 	}
-	origCP, _ := os.ReadFile(filepath.Join(uiDir, "core_pattern"))
 	clearUpstartRestarts(stopped)
 
-	// 1. Restore epdcMode & preventScreenSaver
+	// 1. Restore core_pattern, epdcMode & preventScreenSaver synchronously so a quick
+	// relaunch can never capture our sentinel as the "original" value.
+	if b, err := os.ReadFile(filepath.Join(uiDir, "core_pattern")); err == nil {
+		if orig := strings.TrimSpace(string(b)); orig != "" {
+			_ = os.WriteFile("/proc/sys/kernel/core_pattern", []byte(orig+"\n"), 0o644)
+		}
+	}
 	if b, err := os.ReadFile(filepath.Join(uiDir, "epdc_mode")); err == nil {
 		orig := strings.TrimSpace(string(b))
 		cur, _ := runKillTimeout(2*time.Second, "lipc-get-prop", "com.lab126.winmgr", "epdcMode")
@@ -394,15 +421,8 @@ func uiRestore(selfBin, runDir string) {
 			sb.WriteString("[ -f '" + activeFile + "' ] && exit 0; ")
 			sb.WriteString("timeout -s KILL 4 start stackdumpd >/dev/null 2>&1 || timeout -t 4 -s KILL start stackdumpd >/dev/null 2>&1 || start stackdumpd >/dev/null 2>&1 || true; ")
 		}
-		cpStr := strings.TrimSpace(string(origCP))
-		if cpStr != "" {
-			sb.WriteString("[ -f '" + activeFile + "' ] && exit 0; ")
-			sb.WriteString("printf '%s\\n' '" + strings.ReplaceAll(cpStr, "'", "'\\''") + "' > /proc/sys/kernel/core_pattern 2>/dev/null || true; ")
-		}
 		bgCmd := exec.Command("sh", "-c", sb.String())
 		bgCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		_ = bgCmd.Start()
-	} else if len(origCP) > 0 {
-		_ = os.WriteFile("/proc/sys/kernel/core_pattern", origCP, 0o644)
 	}
 }

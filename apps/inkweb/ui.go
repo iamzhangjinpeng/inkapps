@@ -192,22 +192,31 @@ func (u *OverlayUI) startConfigServerLocked() {
 	srv, err := StartConfigServer(
 		u.cfgPath,
 		func(newCfg AppConfig) {
-			u.mu.Lock()
-			u.cfg = newCfg
-			newAwake := newCfg.ActiveSite().KeepAwake
-			if u.hw.KeepAwake != newAwake {
-				u.hwSeq++
-				u.hw.KeepAwake = newAwake
-				select {
-				case <-u.hwAwakeCh:
-				default:
+			// Run asynchronously: the callback is invoked from an HTTP handler, and the UI
+			// goroutine may be holding u.mu inside closePanelLocked -> ConfigServer.Close ->
+			// Shutdown(), which waits for this very handler. Blocking here would stall the UI
+			// until Shutdown's 2s deadline.
+			go func() {
+				u.mu.Lock()
+				defer u.mu.Unlock()
+				if !u.expanded {
+					return
 				}
-				u.hwAwakeCh <- newAwake
-			}
-			if u.expanded && u.view != viewQR {
-				_ = u.redrawLocked()
-			}
-			u.mu.Unlock()
+				u.cfg = newCfg
+				newAwake := newCfg.ActiveSite().KeepAwake
+				if u.hw.KeepAwake != newAwake {
+					u.hwSeq++
+					u.hw.KeepAwake = newAwake
+					select {
+					case <-u.hwAwakeCh:
+					default:
+					}
+					u.hwAwakeCh <- newAwake
+				}
+				if u.view != viewQR {
+					_ = u.redrawLocked()
+				}
+			}()
 		},
 		func(site SitePreset) {
 			// Defer server shutdown & site switch asynchronously so the HTTP response
@@ -259,15 +268,25 @@ func (u *OverlayUI) openPanelLocked() error {
 	prevHW := u.hw
 	seq := u.hwSeq
 	x, y, w, h := u.panelGeometry(u.view)
+	// Any failure must clear expanded again, otherwise OpenFromGesture would keep
+	// returning early and the overlay could never be reopened in this session.
 	if err := u.x11.MapWindow(u.wid); err != nil {
+		u.expanded = false
 		return err
 	}
 	if err := u.x11.ConfigureAndRaise(u.wid, x, y, w, h); err != nil {
+		_ = u.x11.UnmapWindow(u.wid)
+		u.expanded = false
 		return err
 	}
 	err := u.redrawLocked()
+	if err != nil {
+		_ = u.x11.UnmapWindow(u.wid)
+		u.expanded = false
+		return err
+	}
 	u.refreshHardwareAsync(prevHW, seq)
-	return err
+	return nil
 }
 
 func (u *OverlayUI) closePanelLocked() error {
