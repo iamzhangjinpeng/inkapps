@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"image"
@@ -244,6 +245,36 @@ func main() {
 		if cmd.Process != nil {
 			targetPID = cmd.Process.Pid
 		}
+
+		// Concurrent reachability probe: zero delay for reachable sites, clear alert card if unreachable.
+		go func(done <-chan struct{}, site SitePreset) {
+			probeCtx, probeCancel := context.WithCancel(context.Background())
+			defer probeCancel()
+			go func() {
+				select {
+				case <-done:
+					probeCancel()
+				case <-exitCh:
+					probeCancel()
+				case <-probeCtx.Done():
+				}
+			}()
+			ok, reason := probeSiteReachable(probeCtx, site.URL)
+			if ok {
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-exitCh:
+				return
+			default:
+			}
+			stopStartupSplash(*runDir)
+			log.Printf("probe: site %s unreachable: %s", site.URL, reason)
+			overlayUI.ShowLoadError(site, reason)
+		}(rb.done, curSite)
+
 		go func(done <-chan struct{}, pid int) {
 			splashDismissed := false
 			dismiss := func() {
@@ -319,9 +350,11 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 	subH := (h*74/100 + 3) &^ 3
 
 	sampleLanURL := fmt.Sprintf("http://%s:%d", "192.168.1.42", 8899)
+	errH := (h*54/100 + 3) &^ 3
 	mainImg, _ := renderMainPanel(fb, pw, mainH, cfg, hw, mainCallbacks{})
 	sitesImg, _ := renderSitesPanel(fb, pw, subH, cfg, 0, sitesCallbacks{})
 	qrImg, _ := renderQRPanel(fb, pw, subH, sampleLanURL, "", nil, nil, nil)
+	errImg, _ := renderErrorPanel(fb, pw, errH, cfg.Sites[1], "连接超时（6 秒内无响应），该站点在当前网络环境下可能无法直接访问。", nil, nil, nil, nil)
 	coverImg := RenderCoverIcon(fb, 600, 900).Img
 
 	samples := []struct {
@@ -331,6 +364,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"inkweb-main.png", mainImg},
 		{"inkweb-sites.png", sitesImg},
 		{"inkweb-qr.png", qrImg},
+		{"inkweb-error.png", errImg},
 		{"inkweb-cover.png", coverImg},
 	}
 	for _, s := range samples {

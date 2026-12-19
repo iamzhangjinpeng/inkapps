@@ -36,6 +36,7 @@ const (
 	viewMain panelView = iota
 	viewSites
 	viewQR
+	viewError
 )
 
 type hitRegion struct {
@@ -64,6 +65,9 @@ type OverlayUI struct {
 	exiting   bool
 	view      panelView
 	sitesPage int
+
+	errSite   SitePreset
+	errReason string
 
 	cfgSrv    *ConfigServer
 	cfgSrvErr string
@@ -139,11 +143,16 @@ func (u *OverlayUI) panelGeometry(v panelView) (int16, int16, uint16, uint16) {
 	base := min(sw, sh)
 	w := ((sw * 88 / 100) + 3) &^ 3
 	pct := 66
-	if v == viewSites || v == viewQR {
+	minDP := 410
+	switch v {
+	case viewSites, viewQR:
 		pct = 74
+	case viewError:
+		pct = 54
+		minDP = 330
 	}
 	h := sh * pct / 100
-	if minH := scaleDP(410, base); h < minH {
+	if minH := scaleDP(minDP, base); h < minH {
 		h = minH
 	}
 	if maxH := sh - scaleDP(24, base); h > maxH {
@@ -169,6 +178,34 @@ func (u *OverlayUI) OpenFromGesture() {
 	}
 	if err := u.openPanelLocked(); err != nil {
 		log.Printf("openPanel failed: %v", err)
+	}
+}
+
+// ShowLoadError 在后台网络探测确认站点无法访问时弹出提示卡片，
+// 若用户已主动展开其他面板则不打断当前操作。
+func (u *OverlayUI) ShowLoadError(site SitePreset, reason string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.exiting || (u.expanded && u.view != viewError) {
+		return
+	}
+	u.errSite = site
+	u.errReason = reason
+	u.expanded = true
+	u.view = viewError
+	x, y, w, h := u.panelGeometry(viewError)
+	if err := u.x11.MapWindow(u.wid); err != nil {
+		u.expanded = false
+		return
+	}
+	if err := u.x11.ConfigureAndRaise(u.wid, x, y, w, h); err != nil {
+		_ = u.x11.UnmapWindow(u.wid)
+		u.expanded = false
+		return
+	}
+	if err := u.redrawLocked(); err != nil {
+		_ = u.x11.UnmapWindow(u.wid)
+		u.expanded = false
 	}
 }
 
@@ -344,6 +381,21 @@ func (u *OverlayUI) redrawLocked() error {
 			_ = u.redrawLocked()
 		}, func() {
 			u.switchViewLocked(viewMain)
+		}, func() {
+			_ = u.closePanelLocked()
+		})
+	case viewError:
+		siteCopy := u.errSite
+		img, u.hits = renderErrorPanel(u.fb, w, h, siteCopy, u.errReason, func() {
+			_ = u.closePanelLocked()
+			if u.onSwitchSite != nil {
+				go u.onSwitchSite(siteCopy)
+			}
+		}, func() {
+			u.sitesPage = 0
+			u.switchViewLocked(viewSites)
+		}, func() {
+			u.switchViewLocked(viewQR)
 		}, func() {
 			_ = u.closePanelLocked()
 		})
@@ -948,6 +1000,96 @@ func renderQRPanel(fb *ui.FontBook, w, h int, serverURL, errMsg string, onRetry,
 	c.StrokeRoundedRect(backR.Min.X, backR.Min.Y, backR.Dx(), backR.Dy(), btnRad, 2, grayBlack, grayBlack)
 	drawCenteredText(c, btnFace, backR, "完成并返回（关闭配置服务）", grayWhite, 1)
 	hits = append(hits, hitRegion{rect: backR, act: onBack})
+	return c.Img, hits
+}
+
+func renderErrorPanel(fb *ui.FontBook, w, h int, site SitePreset, reason string, onRetry, onOpenSites, onOpenQR, onClose func()) (*image.Gray, []hitRegion) {
+	ref := panelScaleBase(w, h, 54)
+	sc := func(dp int) int { return scaleDP(dp, ref) }
+	c := ui.NewCanvas(w, h, grayWhite)
+	var hits []hitRegion
+
+	shadowOff := sc(5)
+	cardRad := sc(20)
+	btnRad := sc(10)
+	pad := sc(16)
+
+	c.FillRoundedRect(0, shadowOff, w, h-shadowOff, cardRad, grayShadow)
+	c.StrokeRoundedRect(0, 0, w, h-shadowOff, cardRad, 3, grayBlack, grayWhite)
+
+	titleFace := ui.MustFace(fb, ui.FontSans, sc(17))
+	bodyFace := ui.MustFace(fb, ui.FontSans, sc(13))
+	subFace := ui.MustFace(fb, ui.FontSans, sc(11))
+	btnFace := ui.MustFace(fb, ui.FontSans, sc(13))
+
+	cx := pad
+	cw := w - pad*2
+	cy := pad
+
+	closeSz := sc(28)
+	closeX := w - pad - closeSz
+	c.DrawCloseBadge(closeX, cy, closeSz)
+	hits = append(hits, hitRegion{
+		rect: image.Rect(closeX-12, cy-12, closeX+closeSz+12, cy+closeSz+12),
+		act:  onClose,
+	})
+
+	c.DrawText(titleFace, "无法访问该站点", cx, cy, grayBlack, 2)
+	cy += titleFace.Metrics().Height.Ceil() + sc(4)
+
+	sub := truncateText(subFace, fmt.Sprintf("%s (%s)", site.Name, displayHost(site.URL)), cw-closeSz-8)
+	c.DrawText(subFace, sub, cx, cy, grayMuted, 0)
+	cy += subFace.Metrics().Height.Ceil() + sc(10)
+
+	c.DrawHLine(cx, cy, cw, 2, grayDivider)
+	cy += sc(14)
+
+	if reason == "" {
+		reason = "网络连接失败，请确认当前 Wi-Fi 可正常访问该站点。"
+	}
+	boxPad := sc(12)
+	innerW := cw - boxPad*2
+	reasonLines := ui.WrapText(bodyFace, reason, innerW)
+	lineH := int(float64(bodyFace.Metrics().Height.Ceil()) * 1.45)
+	urlLine := truncateText(subFace, site.URL, innerW)
+	urlH := subFace.Metrics().Height.Ceil()
+	boxH := boxPad*2 + len(reasonLines)*lineH + sc(6) + urlH
+
+	c.StrokeRoundedRect(cx, cy, cw, boxH, btnRad, 2, grayBorderMuted, grayBackdrop)
+	yText := cy + boxPad
+	yText += c.DrawWrappedText(bodyFace, reasonLines, cx+boxPad, yText, 1.45, grayBlack, 1) + sc(6)
+	c.DrawText(subFace, urlLine, cx+boxPad, yText, grayMuted, 0)
+	cy += boxH + sc(12)
+
+	hint := "可点右上角关闭继续等待，或直接切换其他站点："
+	hintLines := ui.WrapText(subFace, hint, cw)
+	c.DrawWrappedText(subFace, hintLines, cx, cy, 1.4, grayMuted, 0)
+
+	footH := sc(38)
+	rowGap := sc(10)
+	fGap := sc(10)
+	row2Y := h - shadowOff - pad - footH
+	row1Y := row2Y - rowGap - footH
+	halfW := (cw - fGap) / 2
+
+	sitesR := image.Rect(cx, row1Y, cx+halfW, row1Y+footH)
+	qrR := image.Rect(cx+halfW+fGap, row1Y, cx+cw, row1Y+footH)
+	retryR := image.Rect(cx, row2Y, cx+cw, row2Y+footH)
+
+	c.StrokeRoundedRect(sitesR.Min.X, sitesR.Min.Y, sitesR.Dx(), sitesR.Dy(), btnRad, 2, grayBlack, grayWhite)
+	drawCenteredText(c, btnFace, sitesR, "切换其他站点", grayBlack, 1)
+
+	c.StrokeRoundedRect(qrR.Min.X, qrR.Min.Y, qrR.Dx(), qrR.Dy(), btnRad, 2, grayBlack, grayWhite)
+	drawCenteredText(c, btnFace, qrR, "扫码配置网址", grayBlack, 1)
+
+	c.StrokeRoundedRect(retryR.Min.X, retryR.Min.Y, retryR.Dx(), retryR.Dy(), btnRad, 2, grayBlack, grayBlack)
+	drawCenteredText(c, btnFace, retryR, "重试打开", grayWhite, 1)
+
+	hits = append(hits,
+		hitRegion{rect: sitesR, act: onOpenSites},
+		hitRegion{rect: qrR, act: onOpenQR},
+		hitRegion{rect: retryR, act: onRetry},
+	)
 	return c.Img, hits
 }
 

@@ -2,8 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
+	"strings"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
@@ -186,6 +191,46 @@ func TestConfigServerRejectsCrossSiteWrites(t *testing.T) {
 				t.Errorf("%s (%s): status=%d, want %d body=%s", tc.name, path, rec.Code, tc.wantStatus, rec.Body.String())
 			}
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProbeSiteReachable(t *testing.T) {
+	okRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	if ok, reason := probeSiteReachableWithTransport(context.Background(), "https://zh.m.wikipedia.org", okRT); !ok {
+		t.Fatalf("expected 405 response to count as reachable, got err=%q", reason)
+	}
+
+	refusedRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp: connect: connection refused")
+	})
+	if ok, reason := probeSiteReachableWithTransport(context.Background(), "https://zh.m.wikipedia.org", refusedRT); ok || !strings.Contains(reason, "拒绝连接") {
+		t.Fatalf("expected connection refused error, got ok=%v reason=%q", ok, reason)
+	}
+
+	timeoutRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, context.DeadlineExceeded
+	})
+	if ok, reason := probeSiteReachableWithTransport(context.Background(), "https://zh.m.wikipedia.org", timeoutRT); ok || !strings.Contains(reason, "连接超时") {
+		t.Fatalf("expected timeout error, got ok=%v reason=%q", ok, reason)
+	}
+
+	dnsRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, &net.DNSError{Err: "no such host", Name: "example.invalid"}
+	})
+	if ok, reason := probeSiteReachableWithTransport(context.Background(), "https://example.invalid", dnsRT); ok || !strings.Contains(reason, "无法解析") {
+		t.Fatalf("expected DNS error, got ok=%v reason=%q", ok, reason)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ok, _ := probeSiteReachableWithTransport(canceledCtx, "https://zh.m.wikipedia.org", refusedRT); !ok {
+		t.Fatalf("expected canceled probe to be suppressed")
 	}
 }
 
