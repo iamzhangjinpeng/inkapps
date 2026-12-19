@@ -351,3 +351,56 @@ func TestUploadRejectsCrossSiteBrowserRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestWritesRejectForeignHostHeader(t *testing.T) {
+	ts, root := setupTestServer(t)
+	ts.host = "192.168.1.50:8898"
+	h := ts.handler()
+
+	postJSON := func(host, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Host = host
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// DNS rebinding: attacker hostname resolves to the Kindle IP, so Origin is self-consistent
+	// with the forged Host; only the advertised host check catches it.
+	for _, path := range []string{"/api/mkdir", "/api/rename", "/api/delete"} {
+		body := `{"path":"documents","name":"x"}`
+		if path == "/api/rename" {
+			body = `{"path":"documents/a.txt","new_name":"b.txt"}`
+		} else if path == "/api/delete" {
+			body = `{"path":"documents/a.txt"}`
+		}
+		if w := postJSON("evil.example:8898", path, body); w.Code != http.StatusForbidden {
+			t.Fatalf("%s with foreign host: expected 403, got %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "documents", "x")); !os.IsNotExist(err) {
+		t.Fatalf("rebound host must not create anything, stat err=%v", err)
+	}
+
+	// Upload path is covered by requireSameOrigin directly.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "book.txt")
+	_, _ = fw.Write([]byte("hello"))
+	_ = mw.Close()
+	r := httptest.NewRequest(http.MethodPost, "/api/upload?path=documents", &buf)
+	r.Host = "evil.example:8898"
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	r.Header.Set("Origin", "http://evil.example:8898")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("upload with foreign host: expected 403, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Advertised host keeps working as before.
+	if w := postJSON("192.168.1.50:8898", "/api/mkdir", `{"path":"documents","name":"ok"}`); w.Code != http.StatusOK {
+		t.Fatalf("mkdir with advertised host failed: %d %s", w.Code, w.Body.String())
+	}
+}

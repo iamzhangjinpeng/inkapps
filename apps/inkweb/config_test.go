@@ -8,9 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strings"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -246,5 +246,50 @@ func TestSanitizeSiteIDAndIsBrowserWindow(t *testing.T) {
 	}
 	if isBrowserWindow("L:A_N:titleBar_ID:system", "kindle_browser", 1234, 1234) {
 		t.Fatalf("must exclude Kindle system titleBar window")
+	}
+}
+
+func TestProbeHeadProtocolNoiseFallsBackToRangedGet(t *testing.T) {
+	var methods []string
+	var gotRange string
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		methods = append(methods, r.Method)
+		if r.Method == http.MethodHead {
+			return nil, io.ErrUnexpectedEOF
+		}
+		gotRange = r.Header.Get("Range")
+		return &http.Response{StatusCode: http.StatusPartialContent, Body: io.NopCloser(strings.NewReader("x"))}, nil
+	})
+	if ok, reason := probeSiteReachableWithTransport(context.Background(), "https://example.com", rt); !ok {
+		t.Fatalf("expected ranged GET fallback to count as reachable, got err=%q", reason)
+	}
+	if len(methods) != 2 || methods[0] != http.MethodHead || methods[1] != http.MethodGet || gotRange != "bytes=0-0" {
+		t.Fatalf("unexpected probe sequence methods=%v range=%q", methods, gotRange)
+	}
+
+	// HEAD reset and GET reset as well: stay conservative and suppress the alert.
+	var calls int
+	resetRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("read tcp 10.0.0.2:443: connection reset by peer")
+	})
+	if ok, reason := probeSiteReachableWithTransport(context.Background(), "https://example.com", resetRT); !ok {
+		t.Fatalf("expected double protocol reset to be treated as reachable, got err=%q", reason)
+	}
+	if calls != 2 {
+		t.Fatalf("expected HEAD then ranged GET, got %d calls", calls)
+	}
+
+	// HEAD noise followed by a real failure (connection refused) must still report unreachable.
+	var n int
+	mixedRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		n++
+		if r.Method == http.MethodHead {
+			return nil, errors.New("read tcp 10.0.0.2:443: unexpected EOF")
+		}
+		return nil, errors.New("dial tcp 10.0.0.2:443: connect: connection refused")
+	})
+	if ok, reason := probeSiteReachableWithTransport(context.Background(), "https://example.com", mixedRT); ok || !strings.Contains(reason, "拒绝连接") {
+		t.Fatalf("expected connection refused after HEAD noise, got ok=%v reason=%q", ok, reason)
 	}
 }

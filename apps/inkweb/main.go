@@ -196,9 +196,10 @@ func main() {
 		}
 	}()
 
-	// Periodic overlay raise when expanded
+	// Periodic overlay raise when expanded. Also re-raises the unreachable-site alert
+	// if the browser window was mapped after the alert and stacked above it.
 	go func() {
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {

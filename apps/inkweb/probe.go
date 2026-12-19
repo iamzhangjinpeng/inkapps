@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -30,11 +31,9 @@ func probeSiteReachableWithTransport(ctx context.Context, rawURL string, rt http
 	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, rawURL, nil)
-	if err != nil {
+	if _, err := http.NewRequestWithContext(probeCtx, http.MethodHead, rawURL, nil); err != nil {
 		return false, "网址格式无效，请检查后重试。"
 	}
-	req.Header.Set("User-Agent", desktopUAStr)
 
 	client := &http.Client{
 		Transport: rt,
@@ -42,18 +41,62 @@ func probeSiteReachableWithTransport(ctx context.Context, rawURL string, rt http
 			return http.ErrUseLastResponse
 		},
 	}
-
-	resp, err := client.Do(req)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
+	do := func(method string, ranged bool) (*http.Response, error) {
+		req, _ := http.NewRequestWithContext(probeCtx, method, rawURL, nil)
+		req.Header.Set("User-Agent", desktopUAStr)
+		if ranged {
+			// Ask for a single byte so we don't pull a whole page on a ranged retry.
+			req.Header.Set("Range", "bytes=0-0")
+		}
+		resp, err := client.Do(req)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return resp, err
 	}
-	if err == nil || resp != nil {
+
+	resp, err := do(http.MethodHead, false)
+	if resp != nil || err == nil {
 		return true, ""
 	}
 	if ctx.Err() != nil {
 		return true, ""
 	}
+	// Some servers or WAFs drop HEAD connections (bare EOF / connection reset) even though
+	// ordinary GET pages load fine in Chromium. Retry once with a ranged GET before
+	// declaring the site unreachable, and if both attempts were only torn down at the
+	// protocol level (no timeout, no DNS/TLS/refused error) stay conservative: no alert.
+	if probeCtx.Err() == nil && isProbeProtocolNoise(err) {
+		resp, err = do(http.MethodGet, true)
+		if resp != nil || err == nil {
+			return true, ""
+		}
+		if ctx.Err() != nil {
+			return true, ""
+		}
+		if isProbeProtocolNoise(err) {
+			return true, ""
+		}
+	}
 	return false, classifyProbeError(err)
+}
+
+// isProbeProtocolNoise reports errors where the peer accepted the connection (TCP/TLS
+// succeeded) but the response was torn down without an HTTP status. These are unreliable
+// signals for reachability because they depend on the request method.
+func isProbeProtocolNoise(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "unexpected eof") ||
+		strings.Contains(low, "server closed") ||
+		strings.HasSuffix(low, "eof")
 }
 
 func classifyProbeError(err error) string {
