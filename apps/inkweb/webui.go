@@ -92,9 +92,11 @@ const inkWebConfigHTML = `<!doctype html>
   <section class="card">
     <div class="card-title">添加新站点</div>
     <div class="chips">
-      <button type="button" class="chip" onclick="fillPreset('微信读书墨水屏','https://ink.weread.qq.com','2.0',true,false)">+ 微信读书</button>
-      <button type="button" class="chip" onclick="fillPreset('维基百科','https://zh.m.wikipedia.org','2.0',false,false)">+ 维基百科</button>
-      <button type="button" class="chip" onclick="fillPreset('Hacker News','https://news.ycombinator.com','2.0',false,false)">+ Hacker News</button>
+      <button type="button" class="chip" onclick="fillPreset('微信读书墨水屏', 'https://ink.weread.qq.com', '2.0', true, false)">+ 微信读书</button>
+      <button type="button" class="chip" onclick="fillPreset('豆瓣阅读', 'https://read.douban.com/ebooks/', '2.0', false, false)">+ 豆瓣阅读</button>
+      <button type="button" class="chip" onclick="fillPreset('今日热榜', 'https://tophub.today', '2.0', false, false)">+ 今日热榜</button>
+      <button type="button" class="chip" onclick="fillPreset('少数派', 'https://sspai.com', '2.0', false, false)">+ 少数派</button>
+      <button type="button" class="chip" onclick="fillPreset('澎湃新闻', 'https://m.thepaper.cn', '2.0', false, false)">+ 澎湃新闻</button>
     </div>
     <div class="field">
       <label>站点名称</label>
