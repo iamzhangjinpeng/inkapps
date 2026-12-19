@@ -352,29 +352,42 @@ button{cursor:pointer}
     }
   }
 
+  let addBusy = false;
   async function addSite(openNow){
+    if(addBusy) return;
     const name = $('f-name').value.trim();
     const url = $('f-url').value.trim();
     const scale = $('f-scale').value;
     const ua = $('f-ua').checked;
     const awake = $('f-awake').checked;
     if(!url){ toast('请先输入网址'); $('f-url').focus(); return; }
-    const id = 'site-' + Date.now();
-    state.sites.push({ id, name: name || url, url, scale_factor: scale, desktop_ua: ua, keep_awake: awake });
-    const ok = await save(openNow ? id : '');
-    if(ok){
-      $('f-name').value = '';
-      $('f-url').value = '';
-      toast(openNow ? '已添加并正在 Kindle 上打开' : '已添加到站点列表');
-    } else {
-      state.sites.pop();
+    addBusy = true;
+    $('btnAddOnly').disabled = true;
+    $('btnAddOpen').disabled = true;
+    try{
+      const id = 'site-' + Date.now();
+      // Empty name lets the server default it to the URL's host (displayHost).
+      state.sites.push({ id, name: name || '', url, scale_factor: scale, desktop_ua: ua, keep_awake: awake });
+      const ok = await save(openNow ? id : '');
+      if(ok){
+        $('f-name').value = '';
+        $('f-url').value = '';
+        toast(openNow ? '已添加并正在 Kindle 上打开' : '已添加到站点列表');
+      } else {
+        state.sites.pop();
+      }
+    } finally {
+      addBusy = false;
+      $('btnAddOnly').disabled = false;
+      $('btnAddOpen').disabled = false;
     }
   }
 
   async function toggleAwake(idx){
     if(!state.sites[idx]) return;
     state.sites[idx].keep_awake = !state.sites[idx].keep_awake;
-    if(await save('')) toast('已更新防休眠设置');
+    if(await save('')){ toast('已更新防休眠设置'); }
+    else { await load(); }
   }
 
   async function moveSite(idx, delta){
@@ -383,7 +396,8 @@ button{cursor:pointer}
     const tmp = state.sites[idx];
     state.sites[idx] = state.sites[to];
     state.sites[to] = tmp;
-    if(await save('')) toast('已调整顺序');
+    if(await save('')){ toast('已调整顺序'); }
+    else { await load(); }
   }
 
   /* Delete confirmation bottom sheet */
@@ -404,7 +418,7 @@ button{cursor:pointer}
     $('delConfirm').textContent = '确认删除';
     $('delBackdrop').classList.add('open');
   }
-  $('delClose').onclick = $('delCancel').onclick = closeDeleteConfirm;
+  $('delClose').onclick = $('delCancel').onclick = () => { if(!delBusy) closeDeleteConfirm(); };
   $('delBackdrop').onclick = e => { if(e.target === $('delBackdrop') && !delBusy) closeDeleteConfirm(); };
   document.addEventListener('keydown', e => {
     if(e.key === 'Escape' && $('delBackdrop').classList.contains('open') && !delBusy) closeDeleteConfirm();
@@ -412,17 +426,20 @@ button{cursor:pointer}
   $('delConfirm').onclick = async () => {
     if(delBusy || pendingDelIdx < 0 || pendingDelIdx >= state.sites.length) return;
     if(state.sites.length <= 1){ closeDeleteConfirm(); toast('至少保留一个站点'); return; }
+    // Keep a local copy: closing the sheet while the request is in flight must not
+    // change where a failed delete is rolled back to.
+    const delIdx = pendingDelIdx;
     delBusy = true;
     $('delConfirm').disabled = true;
     $('delConfirm').textContent = '删除中...';
-    const removed = state.sites.splice(pendingDelIdx, 1)[0];
+    const removed = state.sites.splice(delIdx, 1)[0];
     try{
       const ok = await save('');
       if(ok){
         closeDeleteConfirm();
         toast('已删除「' + removed.name + '」');
       } else {
-        state.sites.splice(pendingDelIdx, 0, removed);
+        state.sites.splice(delIdx, 0, removed);
         $('delConfirm').disabled = false;
         $('delConfirm').textContent = '确认删除';
       }
@@ -436,7 +453,8 @@ button{cursor:pointer}
   document.querySelectorAll('#ui-mode-seg button').forEach(btn => {
     btn.onclick = async () => {
       state.ui_mode = btn.dataset.mode;
-      if(await save('')) toast('进程模式已保存');
+      if(await save('')){ toast('进程模式已保存'); }
+      else { await load(); }
     };
   });
 
