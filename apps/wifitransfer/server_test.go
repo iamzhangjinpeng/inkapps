@@ -298,3 +298,56 @@ func TestResolvePhotosDirInheritsLocalssConfig(t *testing.T) {
 		t.Fatalf("expected fallback default dir, got %q", got)
 	}
 }
+
+func TestUploadRejectsCrossSiteBrowserRequests(t *testing.T) {
+	ts, root := setupTestServer(t)
+	h := ts.handler()
+
+	buildUpload := func(origin, referer string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, _ := mw.CreateFormFile("file", "book.txt")
+		_, _ = fw.Write([]byte("hello"))
+		_ = mw.Close()
+		r := httptest.NewRequest(http.MethodPost, "http://kindle.local:8898/api/upload?path=documents", &buf)
+		r.Host = "kindle.local:8898"
+		r.Header.Set("Content-Type", mw.FormDataContentType())
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		if referer != "" {
+			r.Header.Set("Referer", referer)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// Cross-site Origin, hostile Referer, and same-site-but-wrong-scheme/host must all be rejected.
+	for _, tc := range []struct{ origin, referer string }{
+		{"https://evil.example", ""},
+		{"null", ""},
+		{"", "https://evil.example/page"},
+		{"", "http://kindle.local:8898.evil.example/"},
+	} {
+		w := buildUpload(tc.origin, tc.referer)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("origin=%q referer=%q: expected 403, got %d %s", tc.origin, tc.referer, w.Code, w.Body.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "documents", "book.txt")); !os.IsNotExist(err) {
+		t.Fatalf("cross-site upload must not write a file, stat err=%v", err)
+	}
+
+	// Same-origin browser upload and header-less client (curl) both go through.
+	for _, tc := range []struct{ origin, referer string }{
+		{"http://kindle.local:8898", ""},
+		{"", "http://kindle.local:8898/"},
+		{"", ""},
+	} {
+		w := buildUpload(tc.origin, tc.referer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("origin=%q referer=%q: expected 200, got %d %s", tc.origin, tc.referer, w.Code, w.Body.String())
+		}
+	}
+}

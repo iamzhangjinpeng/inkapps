@@ -413,6 +413,11 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// multipart/form-data is a "simple" cross-site request, so unlike the JSON endpoints
+	// requireJSON alone cannot stop it; reject foreign browser origins explicitly.
+	if !requireSameOrigin(w, r) {
+		return
+	}
 	relDir, absDir, err := ts.resolveSafePath(r.URL.Query().Get("path"), true)
 	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})

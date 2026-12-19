@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -51,12 +52,43 @@ func (ts *TransferServer) resolveSafePath(raw string, allowRoot bool) (string, s
 		return "", "", fmt.Errorf("程序二进制目录受保护")
 	}
 
+	// NOTE: the checks above are purely lexical. Symlinks inside rootDir would be followed
+	// by os.Stat/Open below; on Kindle /mnt/us is VFAT (no symlink support) so this cannot
+	// be exploited there. If rootDir ever moves to a POSIX filesystem, add an EvalSymlinks
+	// containment check here.
 	abs := filepath.Join(ts.rootDir, filepath.FromSlash(cleaned))
 	relCheck, err := filepath.Rel(ts.rootDir, abs)
 	if err != nil || strings.HasPrefix(relCheck, "..") {
 		return "", "", fmt.Errorf("路径越界")
 	}
 	return cleaned, abs, nil
+}
+
+// sameOriginBrowserRequest reports whether a browser request comes from our own web UI.
+// Browsers always attach Origin (or at least Referer) to cross-site POSTs, so a mismatch
+// means a foreign page is driving the request; non-browser clients such as curl send
+// neither header and are allowed through.
+func sameOriginBrowserRequest(r *http.Request) bool {
+	want := "http://" + r.Host
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		return strings.EqualFold(origin, want)
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(u.Scheme, "http") && strings.EqualFold(u.Host, r.Host)
+	}
+	return true
+}
+
+func requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !sameOriginBrowserRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "拒绝跨站请求"})
+		return false
+	}
+	return true
 }
 
 func (ts *TransferServer) ensureSafeSubdir(baseRel, subRel string) (string, string, error) {
