@@ -421,8 +421,10 @@ func uiRestore(selfBin, runDir string) {
 			sb.WriteString("[ -f '" + activeFile + "' ] && exit 0; ")
 			sb.WriteString("timeout -s KILL 4 start stackdumpd >/dev/null 2>&1 || timeout -t 4 -s KILL start stackdumpd >/dev/null 2>&1 || start stackdumpd >/dev/null 2>&1 || true; ")
 		}
-		bgCmd := exec.Command("sh", "-c", sb.String())
-		bgCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		_ = bgCmd.Start()
+		if sb.Len() > 0 {
+			bgCmd := exec.Command("sh", "-c", sb.String())
+			bgCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			_ = bgCmd.Start()
+		}
 	}
 }

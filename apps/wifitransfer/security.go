@@ -64,11 +64,14 @@ func (ts *TransferServer) resolveSafePath(raw string, allowRoot bool) (string, s
 	return cleaned, abs, nil
 }
 
-// sameOriginBrowserRequest reports whether a browser request comes from our own web UI.
-// Browsers always attach Origin (or at least Referer) to cross-site POSTs, so a mismatch
-// means a foreign page is driving the request; non-browser clients such as curl send
-// neither header and are allowed through.
-func sameOriginBrowserRequest(r *http.Request) bool {
+// sameOriginBrowserRequest reports whether a request targets our advertised host and (when
+// driven by a browser) comes from our own web UI. Checking ts.host blocks DNS rebinding;
+// Origin/Referer checks block cross-site browser POSTs while still allowing header-less
+// clients such as curl.
+func (ts *TransferServer) sameOriginBrowserRequest(r *http.Request) bool {
+	if ts.host != "" && !strings.EqualFold(r.Host, ts.host) {
+		return false
+	}
 	want := "http://" + r.Host
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		return strings.EqualFold(origin, want)
@@ -83,8 +86,8 @@ func sameOriginBrowserRequest(r *http.Request) bool {
 	return true
 }
 
-func requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
-	if !sameOriginBrowserRequest(r) {
+func (ts *TransferServer) requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !ts.sameOriginBrowserRequest(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "拒绝跨站请求"})
 		return false
 	}

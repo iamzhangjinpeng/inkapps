@@ -115,6 +115,7 @@ type TransferServer struct {
 	photosRel string
 	srv       *http.Server
 	url       string
+	host      string
 	port      int
 	fwOpened  bool
 
@@ -165,6 +166,7 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 	ts := newTransferServer(booksDir, photosDir, onChange)
 	ts.port = port
 	ts.url = fmt.Sprintf("http://%s:%d", ip, port)
+	ts.host = fmt.Sprintf("%s:%d", ip, port)
 	ts.fwOpened = screensaver.OpenFirewallPort(port)
 
 	ts.srv = &http.Server{
@@ -415,7 +417,7 @@ func (ts *TransferServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	// multipart/form-data is a "simple" cross-site request, so unlike the JSON endpoints
 	// requireJSON alone cannot stop it; reject foreign browser origins explicitly.
-	if !requireSameOrigin(w, r) {
+	if !ts.requireSameOrigin(w, r) {
 		return
 	}
 	relDir, absDir, err := ts.resolveSafePath(r.URL.Query().Get("path"), true)
@@ -647,13 +649,13 @@ func (ts *TransferServer) handlePreview(w http.ResponseWriter, r *http.Request) 
 	http.ServeFile(w, r, abs)
 }
 
-func requireJSON(w http.ResponseWriter, r *http.Request) bool {
+func (ts *TransferServer) requireJSON(w http.ResponseWriter, r *http.Request) bool {
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if !strings.HasPrefix(ct, "application/json") {
 		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "仅支持 JSON 请求"})
 		return false
 	}
-	return true
+	return ts.requireSameOrigin(w, r)
 }
 
 func (ts *TransferServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
@@ -661,7 +663,7 @@ func (ts *TransferServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !requireJSON(w, r) {
+	if !ts.requireJSON(w, r) {
 		return
 	}
 	var req struct {
@@ -710,7 +712,7 @@ func (ts *TransferServer) handleRename(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !requireJSON(w, r) {
+	if !ts.requireJSON(w, r) {
 		return
 	}
 	var req struct {
@@ -817,7 +819,7 @@ func (ts *TransferServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !requireJSON(w, r) {
+	if !ts.requireJSON(w, r) {
 		return
 	}
 	var req struct {

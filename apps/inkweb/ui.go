@@ -199,7 +199,7 @@ func (u *OverlayUI) startConfigServerLocked() {
 			go func() {
 				u.mu.Lock()
 				defer u.mu.Unlock()
-				if !u.expanded {
+				if u.exiting {
 					return
 				}
 				u.cfg = newCfg
@@ -213,7 +213,7 @@ func (u *OverlayUI) startConfigServerLocked() {
 					}
 					u.hwAwakeCh <- newAwake
 				}
-				if u.view != viewQR {
+				if u.expanded && u.view != viewQR {
 					_ = u.redrawLocked()
 				}
 			}()
