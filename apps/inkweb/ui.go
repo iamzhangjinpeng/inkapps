@@ -136,16 +136,17 @@ func scaleDP(dp, sw int) int {
 func (u *OverlayUI) panelGeometry(v panelView) (int16, int16, uint16, uint16) {
 	sw := int(u.x11.screenW)
 	sh := int(u.x11.screenH)
+	base := min(sw, sh)
 	w := ((sw * 88 / 100) + 3) &^ 3
 	pct := 66
 	if v == viewSites || v == viewQR {
 		pct = 74
 	}
 	h := sh * pct / 100
-	if minH := scaleDP(410, sw); h < minH {
+	if minH := scaleDP(410, base); h < minH {
 		h = minH
 	}
-	if maxH := sh - scaleDP(24, sw); h > maxH {
+	if maxH := sh - scaleDP(24, base); h > maxH {
 		h = maxH
 	}
 	h = (h + 3) &^ 3
@@ -193,6 +194,16 @@ func (u *OverlayUI) startConfigServerLocked() {
 		func(newCfg AppConfig) {
 			u.mu.Lock()
 			u.cfg = newCfg
+			newAwake := newCfg.ActiveSite().KeepAwake
+			if u.hw.KeepAwake != newAwake {
+				u.hwSeq++
+				u.hw.KeepAwake = newAwake
+				select {
+				case <-u.hwAwakeCh:
+				default:
+				}
+				u.hwAwakeCh <- newAwake
+			}
 			if u.expanded && u.view != viewQR {
 				_ = u.redrawLocked()
 			}
@@ -504,8 +515,15 @@ func truncateText(face font.Face, s string, maxW int) string {
 	return "…"
 }
 
+func panelScaleBase(w, h, hPct int) int {
+	refW := w * 100 / 88
+	refH := h * 100 / max(1, hPct)
+	return min(refW, refH)
+}
+
 func renderMainPanel(fb *ui.FontBook, w, h int, cfg AppConfig, hw HardwareState, cb mainCallbacks) (*image.Gray, []hitRegion) {
-	sc := func(dp int) int { return scaleDP(dp, w*100/88) }
+	ref := panelScaleBase(w, h, 66)
+	sc := func(dp int) int { return scaleDP(dp, ref) }
 	c := ui.NewCanvas(w, h, grayWhite)
 	var hits []hitRegion
 
@@ -706,7 +724,8 @@ func drawFrontlightSlider(c *ui.Canvas, r image.Rectangle, light, maxVal, barH i
 }
 
 func renderSitesPanel(fb *ui.FontBook, w, h int, cfg AppConfig, page int, cb sitesCallbacks) (*image.Gray, []hitRegion) {
-	sc := func(dp int) int { return scaleDP(dp, w*100/88) }
+	ref := panelScaleBase(w, h, 74)
+	sc := func(dp int) int { return scaleDP(dp, ref) }
 	c := ui.NewCanvas(w, h, grayWhite)
 	var hits []hitRegion
 
@@ -825,7 +844,8 @@ func renderSitesPanel(fb *ui.FontBook, w, h int, cfg AppConfig, page int, cb sit
 }
 
 func renderQRPanel(fb *ui.FontBook, w, h int, serverURL, errMsg string, onRetry, onBack, onClose func()) (*image.Gray, []hitRegion) {
-	sc := func(dp int) int { return scaleDP(dp, w*100/88) }
+	ref := panelScaleBase(w, h, 74)
+	sc := func(dp int) int { return scaleDP(dp, ref) }
 	c := ui.NewCanvas(w, h, grayWhite)
 	var hits []hitRegion
 

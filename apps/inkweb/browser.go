@@ -150,12 +150,30 @@ func startBrowserProcess(bin, profileDir string, site SitePreset) (*exec.Cmd, er
 	return cmd, nil
 }
 
-func stopBrowserProcess(cmd *exec.Cmd) {
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		time.Sleep(800 * time.Millisecond)
-		_ = cmd.Process.Kill()
+type runningBrowser struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+func stopBrowserProcess(rb *runningBrowser) {
+	if rb == nil || rb.cmd == nil || rb.cmd.Process == nil {
+		return
 	}
+	select {
+	case <-rb.done:
+		return
+	default:
+	}
+	_ = rb.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-rb.done:
+		return
+	case <-time.After(800 * time.Millisecond):
+		_ = rb.cmd.Process.Kill()
+	}
+}
+
+func killResidualBrowsers() {
 	if pidofFirst("kindle_browser") > 0 {
 		_, _ = runKillTimeout(2*time.Second, "killall", "kindle_browser")
 		time.Sleep(200 * time.Millisecond)

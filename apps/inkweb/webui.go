@@ -199,29 +199,38 @@ async function load() {
 }
 
 async function save(openSiteId) {
-  const r = await fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ config: state, open_site_id: openSiteId || '' })
-  });
-  const j = await r.json();
-  if (!j.ok) { toast(j.error || '保存失败'); return false; }
-  state = j.config;
-  render();
-  return true;
+  try {
+    const r = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: state, open_site_id: openSiteId || '' })
+    });
+    const j = await r.json();
+    if (!j.ok) { toast(j.error || '保存失败'); return false; }
+    state = j.config;
+    render();
+    return true;
+  } catch (e) {
+    toast('连接已断开，如需继续请在 Kindle 上重新扫码');
+    return false;
+  }
 }
 
 async function openSite(id) {
-  const r = await fetch('/api/open', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ site_id: id })
-  });
-  const j = await r.json();
-  if (!j.ok) { toast(j.error || '切换失败'); return; }
-  state = j.config;
-  render();
-  toast('已通知 Kindle 切换站点');
+  try {
+    const r = await fetch('/api/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ site_id: id })
+    });
+    const j = await r.json();
+    if (!j.ok) { toast(j.error || '切换失败'); return; }
+    state = j.config;
+    render();
+    toast('已通知 Kindle 切换站点');
+  } catch (e) {
+    toast('连接已断开，如需继续请在 Kindle 上重新扫码');
+  }
 }
 
 async function addSite(openNow) {

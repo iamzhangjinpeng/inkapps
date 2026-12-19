@@ -162,7 +162,7 @@ deploy-inkweb: build-inkweb
 	@mkdir -p "$(KINDLE)/inkapps/bin" "$(KINDLE)/inkapps/inkweb" "$(KINDLE)/documents/InkWeb.sh.sdr"
 	COPYFILE_DISABLE=1 cp -f "$(DIST)/inkweb" "$(KINDLE)/inkapps/bin/inkweb"
 	COPYFILE_DISABLE=1 cp -f "scripts/InkWeb.sh" "$(KINDLE)/documents/InkWeb.sh"
-	@sed -n 's/^# Icon: data:image\/jpeg;base64,//p' "scripts/InkWeb.sh" | base64 -d > "$(KINDLE)/documents/InkWeb.sh.sdr/icon.jpeg" 2>/dev/null || true
+	@sed -n 's/^# Icon: data:image\/jpeg;base64,//p' "scripts/InkWeb.sh" | (base64 -d 2>/dev/null || base64 -D) > "$(KINDLE)/documents/InkWeb.sh.sdr/icon.jpeg" 2>/dev/null || true
 	@rm -f "$(KINDLE)/documents/._InkWeb.sh"
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
 	@echo "Deployed inkweb (墨水网页) to $(KINDLE)."

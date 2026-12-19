@@ -80,7 +80,7 @@ func main() {
 
 	var (
 		cleanupOnce sync.Once
-		curBrowser  *exec.Cmd
+		curBrowser  *runningBrowser
 		browserMu   sync.Mutex
 		overlayUI   *OverlayUI
 		exitCh      = make(chan struct{})
@@ -97,10 +97,10 @@ func main() {
 
 	stopCurrentBrowser := func() {
 		browserMu.Lock()
-		cmd := curBrowser
+		rb := curBrowser
 		curBrowser = nil
 		browserMu.Unlock()
-		stopBrowserProcess(cmd)
+		stopBrowserProcess(rb)
 	}
 
 	cleanup := func() {
@@ -113,6 +113,7 @@ func main() {
 				overlayUI.Close()
 			}
 			stopCurrentBrowser()
+			killResidualBrowsers()
 			cleanupChromiumMount(*runDir)
 			uiRestore(selfBin, *runDir)
 			_ = os.RemoveAll(*runDir)
@@ -227,18 +228,23 @@ func main() {
 		}
 
 		setKeepAwakeState(curSite.KeepAwake)
+		killResidualBrowsers()
 
 		cmd, err := startBrowserProcess(chromiumBin, *profileDir, curSite)
 		if err != nil {
 			log.Printf("start browser failed: %v", err)
 			return
 		}
+		rb := &runningBrowser{cmd: cmd, done: make(chan struct{})}
 		browserMu.Lock()
-		curBrowser = cmd
+		curBrowser = rb
 		browserMu.Unlock()
 
-		launchDone := make(chan struct{})
-		go func(done <-chan struct{}) {
+		targetPID := 0
+		if cmd.Process != nil {
+			targetPID = cmd.Process.Pid
+		}
+		go func(done <-chan struct{}, pid int) {
 			splashDismissed := false
 			dismiss := func() {
 				if splashDismissed {
@@ -255,10 +261,16 @@ func main() {
 					return
 				case <-time.After(500 * time.Millisecond):
 				}
-				_, found := fixKindleBrowserWindow(overlayUI.wid, *runDir, i == 6, false)
-				if found && !splashDismissed {
-					time.Sleep(1500 * time.Millisecond)
-					fixKindleBrowserWindow(overlayUI.wid, *runDir, false, true)
+				_, browserWID := fixKindleBrowserWindow(overlayUI.wid, *runDir, pid, 0, i == 6, false)
+				if browserWID != 0 && !splashDismissed {
+					select {
+					case <-done:
+						return
+					case <-exitCh:
+						return
+					case <-time.After(1500 * time.Millisecond):
+					}
+					fixKindleBrowserWindow(overlayUI.wid, *runDir, pid, browserWID, false, true)
 					dismiss()
 					refCmd := exec.Command("xrefresh")
 					refCmd.Env = append(os.Environ(), "DISPLAY=:0")
@@ -270,12 +282,14 @@ func main() {
 				}
 			}
 			dismiss()
-		}(launchDone)
+		}(rb.done, targetPID)
 
 		waitErr := cmd.Wait()
-		close(launchDone)
+		close(rb.done)
 		browserMu.Lock()
-		curBrowser = nil
+		if curBrowser == rb {
+			curBrowser = nil
+		}
 		browserMu.Unlock()
 		log.Printf("browser exited: err=%v", waitErr)
 

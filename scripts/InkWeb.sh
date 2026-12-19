@@ -21,7 +21,7 @@ mkdir -p "$DATA_DIR" 2>/dev/null || true
 if [ -z "${INKWEB_DETACHED:-}" ]; then
     echo 0 > /proc/$$/oom_score_adj 2>/dev/null || true
     if command -v setsid >/dev/null 2>&1 && command -v env >/dev/null 2>&1; then
-        exec env -i INKWEB_DETACHED=1 PATH="$PATH" setsid sh "$0" "$@" </dev/null >/dev/null 2>&1
+        exec env -i INKWEB_DETACHED=1 HOME="${HOME:-/root}" PATH="$PATH" setsid sh "$0" "$@" </dev/null >/dev/null 2>&1
     fi
     INKWEB_DETACHED=1
 fi

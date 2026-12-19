@@ -101,4 +101,29 @@ func TestConfigServerAPI(t *testing.T) {
 	if resp.Config.ActiveSite().URL != "https://zh.m.wikipedia.org" {
 		t.Fatalf("active site not updated: %+v", resp.Config.ActiveSite())
 	}
+
+	// Reject invalid URL scheme in POST /api/config
+	badBody := bytes.NewBufferString(`{"config":{"ui_mode":"auto","sites":[{"id":"bad","name":"x","url":"javascript:alert(1)"}]}}`)
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/api/config", badBody)
+	req3.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for javascript: URL, got %d", rec3.Code)
+	}
+}
+
+func TestSanitizeSiteIDAndIsBrowserWindow(t *testing.T) {
+	if got := sanitizeSiteID("site-1_'\"<script>"); got != "site-1_script" {
+		t.Fatalf("sanitizeSiteID unexpected: %q", got)
+	}
+	if !isBrowserWindow("Hacker News", "kindle_browser Kindle_browser", 0, 0) {
+		t.Fatalf("expected WM_CLASS match for arbitrary webpage title")
+	}
+	if !isBrowserWindow("自定义桌面时钟", "", 1234, 1234) {
+		t.Fatalf("expected _NET_WM_PID match for arbitrary webpage title")
+	}
+	if isBrowserWindow("L:A_N:titleBar_ID:system", "kindle_browser", 1234, 1234) {
+		t.Fatalf("must exclude Kindle system titleBar window")
+	}
 }

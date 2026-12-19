@@ -75,16 +75,23 @@ func (cs *ConfigServer) Close() {
 	if cs == nil {
 		return
 	}
-	if cs.srv != nil {
+	cs.mu.Lock()
+	srv := cs.srv
+	cs.srv = nil
+	fwOpened := cs.fwOpened
+	cs.fwOpened = false
+	port := cs.port
+	cs.mu.Unlock()
+
+	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := cs.srv.Shutdown(ctx); err != nil {
-			_ = cs.srv.Close()
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
 		}
 		cancel()
 	}
-	if cs.fwOpened {
-		screensaver.CloseFirewallPort(cs.port)
-		cs.fwOpened = false
+	if fwOpened {
+		screensaver.CloseFirewallPort(port)
 	}
 	log.Printf("config-server: stopped")
 }
@@ -229,6 +236,8 @@ func (cs *ConfigServer) handleOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSONResp(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到目标站点"})
 		return
 	}
+	cfg = normalizeConfig(cfg)
+	target = cfg.ActiveSite()
 	if err := saveConfig(cs.cfgPath, cfg); err != nil {
 		cs.mu.Unlock()
 		writeJSONResp(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存失败"})
