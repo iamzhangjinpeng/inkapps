@@ -125,14 +125,6 @@ inkapps/
 - **顶部下滑快捷面板 & 手机扫码配站**：浏览期间从屏幕顶部向下滑动唤出原生控制面板（调节前光、反色深色模式、防休眠、在线切换站点、手机扫码增删排序站点，支持不可达站点并发探测提示）。
 - **防卡死与安全退出**：自动按内存选择 `lite` / `kpp_stop` 接管模式，独立监听**左下角长按 2 秒**紧急退出回书架，退出自动恢复 Kindle 原生书架、亮度、反色与休眠设置。
 
-| 微信读书书架（全屏网页版） | 微信读书阅读页（浅色） |
-| :---: | :---: |
-| <img src="docs/images/inkweb-weread-shelf.png" width="240" alt="inkweb 微信读书书架" /> | <img src="docs/images/inkweb-weread-reader.png" width="240" alt="inkweb 微信读书阅读页" /> |
-| 阅读页（夜间反色） | 顶部下滑快捷面板 |
-| <img src="docs/images/inkweb-weread-dark.png" width="240" alt="inkweb 微信读书夜间反色" /> | <img src="docs/images/inkweb-weread-panel.png" width="240" alt="inkweb 快捷面板" /> |
-
-> 以上为界面示意图，实际显示效果以设备与站点当前页面为准。
-
 ## 安装与更新
 
 ### 首次安装（免命令行拖拽，适合所有用户）
