@@ -83,6 +83,7 @@ func main() {
 		cleanupOnce sync.Once
 		curBrowser  *runningBrowser
 		browserMu   sync.Mutex
+		switchMu    sync.Mutex
 		x11         *X11Client
 		overlayUI   *OverlayUI
 		exitCh      = make(chan struct{})
@@ -159,11 +160,13 @@ func main() {
 	overlayUI, err = newOverlayUI(
 		x11, fb, *cfgPath, *runDir,
 		func(site SitePreset) {
+			switchMu.Lock()
 			select {
 			case <-switchCh:
 			default:
 			}
 			switchCh <- site
+			switchMu.Unlock()
 			stopCurrentBrowser()
 		},
 		func() {

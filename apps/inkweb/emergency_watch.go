@@ -50,14 +50,8 @@ func startEmergencyWatch(onTrigger func(reason string)) {
 		if err != nil {
 			continue
 		}
-		xInfo, okX := ioctlGetAbs(f.Fd(), absMTPosX)
-		yInfo, okY := ioctlGetAbs(f.Fd(), absMTPosY)
-		isMT := okX && okY
-		if !isMT {
-			xInfo, okX = ioctlGetAbs(f.Fd(), absX)
-			yInfo, okY = ioctlGetAbs(f.Fd(), absY)
-		}
-		if !okX || !okY {
+		xInfo, yInfo, isMT, ok := probeTouchInputDevice(f.Fd())
+		if !ok {
 			_ = f.Close()
 			continue
 		}

@@ -65,6 +65,46 @@ func ioctlGetAbs(fd uintptr, absCode uint16) (inputAbsInfo, bool) {
 	return info, true
 }
 
+func hasBtnTouch(fd uintptr) bool {
+	var keyBits [96]byte
+	// Linux _IOC(_IOC_READ, 'E', 0x20 + EV_KEY(1), 96)
+	const eviocgbitKey = uintptr((2 << 30) | (96 << 16) | ('E' << 8) | (0x20 + 1))
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		fd,
+		eviocgbitKey,
+		uintptr(unsafe.Pointer(&keyBits[0])),
+	)
+	if errno != 0 {
+		return false
+	}
+	idx := btnTouch / 8
+	if idx >= len(keyBits) {
+		return false
+	}
+	return (keyBits[idx] & (1 << uint(btnTouch%8))) != 0
+}
+
+// probeTouchInputDevice checks whether fd is a touchscreen: either it exposes
+// multitouch axes (ABS_MT_POSITION_X/Y) or single-touch ABS_X/Y together with BTN_TOUCH.
+// This filters out accelerometers/gyros that also report ABS_X/ABS_Y without BTN_TOUCH.
+func probeTouchInputDevice(fd uintptr) (xInfo, yInfo inputAbsInfo, isMT bool, ok bool) {
+	xInfo, okX := ioctlGetAbs(fd, absMTPosX)
+	yInfo, okY := ioctlGetAbs(fd, absMTPosY)
+	if okX && okY {
+		return xInfo, yInfo, true, true
+	}
+	if !hasBtnTouch(fd) {
+		return inputAbsInfo{}, inputAbsInfo{}, false, false
+	}
+	xInfo, okX = ioctlGetAbs(fd, absX)
+	yInfo, okY = ioctlGetAbs(fd, absY)
+	if okX && okY {
+		return xInfo, yInfo, false, true
+	}
+	return inputAbsInfo{}, inputAbsInfo{}, false, false
+}
+
 // startTouchWatch 被动监听触摸屏 /dev/input/event*（不 EVIOCGRAB，不影响浏览器触控），
 // 检测到“从屏幕顶部向下滑动”手势时回调 onTopSwipeDown 唤出菜单。
 func startTouchWatch(onTopSwipeDown func()) {
@@ -95,14 +135,8 @@ func startTouchWatch(onTopSwipeDown func()) {
 		if err != nil {
 			continue
 		}
-		xInfo, okX := ioctlGetAbs(f.Fd(), absMTPosX)
-		yInfo, okY := ioctlGetAbs(f.Fd(), absMTPosY)
-		isMT := okX && okY
-		if !isMT {
-			xInfo, okX = ioctlGetAbs(f.Fd(), absX)
-			yInfo, okY = ioctlGetAbs(f.Fd(), absY)
-		}
-		if !okX || !okY {
+		xInfo, yInfo, isMT, ok := probeTouchInputDevice(f.Fd())
+		if !ok {
 			_ = f.Close()
 			continue
 		}
