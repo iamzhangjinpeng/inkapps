@@ -83,6 +83,7 @@ func main() {
 		cleanupOnce sync.Once
 		curBrowser  *runningBrowser
 		browserMu   sync.Mutex
+		x11         *X11Client
 		overlayUI   *OverlayUI
 		exitCh      = make(chan struct{})
 		switchCh    = make(chan SitePreset, 1)
@@ -113,6 +114,9 @@ func main() {
 			if overlayUI != nil {
 				overlayUI.Close()
 			}
+			if x11 != nil {
+				_ = x11.Close()
+			}
 			stopCurrentBrowser()
 			killResidualBrowsers()
 			cleanupChromiumMount(*runDir)
@@ -140,7 +144,6 @@ func main() {
 	})
 
 	// 4. Connect X11 and initialize top-swipe overlay UI
-	var x11 *X11Client
 	for i := 0; i < 15; i++ {
 		x11, err = dialX11()
 		if err == nil {
@@ -152,7 +155,6 @@ func main() {
 		log.Printf("failed to connect X11: %v", err)
 		return
 	}
-	defer x11.Close()
 
 	overlayUI, err = newOverlayUI(
 		x11, fb, *cfgPath, *runDir,
@@ -232,7 +234,7 @@ func main() {
 		setKeepAwakeState(curSite.KeepAwake)
 		killResidualBrowsers()
 
-		cmd, err := startBrowserProcess(chromiumBin, *profileDir, curSite)
+		cmd, err := startBrowserProcess(chromiumBin, *profileDir, curSite, int(x11.screenW), int(x11.screenH))
 		if err != nil {
 			log.Printf("start browser failed: %v", err)
 			return

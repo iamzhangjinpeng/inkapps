@@ -100,7 +100,7 @@ button{cursor:pointer}
 .sheet{width:100%;max-width:420px;background:var(--surface);border-radius:20px 20px 0 0;padding:18px 18px calc(18px + env(safe-area-inset-bottom));box-shadow:0 12px 40px rgba(0,0,0,.25)}
 @media(min-width:560px){.sheet{border-radius:18px;padding:20px}}
 .sheet-hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
-.sheet-title{font-weight:700;font-size:16px}
+.sheet-title{font-weight:700;font-size:16px;word-break:break-word;min-width:0}
 .sheet-desc{font-size:14px;color:var(--muted);margin:0 0 18px;line-height:1.5;word-break:break-word}
 .sheet-desc strong{color:var(--text)}
 .sheet-url{display:block;font-size:12.5px;color:var(--muted);margin-top:4px;word-break:break-all}
@@ -412,6 +412,7 @@ button{cursor:pointer}
     const s = state.sites[idx];
     if(!s) return;
     pendingDelIdx = idx;
+    $('delTitle').textContent = '确认删除「' + s.name + '」？';
     $('delTargetName').textContent = '「' + s.name + '」';
     $('delTargetUrl').textContent = s.url;
     $('delConfirm').disabled = false;

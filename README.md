@@ -13,7 +13,7 @@
 ```text
 inkapps/
 ├── pkg/
-│   ├── epd/               # /dev/fb0 + i.MX EPDC 局刷/全刷驱动（自动探测 Rex/Zelda/Wario ABI）
+│   ├── epd/               # /dev/fb0 + EPDC 局刷/全刷驱动（自动探测 Rex/MTK/Zelda/Wario/V1 ABI）
 │   ├── input/             # /dev/input/event* 原生触屏驱动与电源键监听
 │   ├── ui/                # 300ppi 灰度矢量画布、CJK 换行与 Kindle 系统自带字体加载
 │   └── screensaver/       # 公共锁屏接管引擎（blanket 接管/移交/恢复、纯 Go X11 护盾、全自动让步）
@@ -24,7 +24,8 @@ inkapps/
 │   ├── onepage/           # 独立原生「ONE壁纸」锁屏（ONE · 一个每日图文 + 三样式 + 圆角/直角）
 │   ├── artistwallpaper/   # 独立原生「摇滚封面」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
 │   ├── wifitransfer/      # 独立原生「无线快传」（手机扫码完整无线文件管理 + 快捷传书/传图）
-│   └── inkclock/          # 独立原生「墨水时钟」（机械翻页时钟 + 番茄专注钟，横竖屏 + 深浅双主题）
+│   ├── inkclock/          # 独立原生「墨水时钟」（机械翻页时钟 + 番茄专注钟，横竖屏 + 深浅双主题）
+│   └── inkweb/            # 独立原生「墨水网页」（全屏 Chromium Web App 启动器 + 扫码配站 + 切站面板）
 ├── scripts/
 │   ├── BookOfAnswers.sh   # 《答案之书》书架入口（含精装封面）
 │   ├── LocalScreensaver.sh# 《本地屏保》书架入口（含相册封面）
@@ -32,7 +33,8 @@ inkapps/
 │   ├── ONEWallpaper.sh    # 《ONE壁纸》书架入口（含 ONE · 一个封面）
 │   ├── ArtistWallpaper.sh # 《摇滚封面》书架入口（含墨水屏音乐图标封面）
 │   ├── WiFiTransfer.sh    # 《无线快传》书架入口（含无线传输封面）
-│   └── InkClock.sh        # 《墨水时钟》书架入口（含翻页时钟封面）
+│   ├── InkClock.sh        # 《墨水时钟》书架入口（含翻页时钟封面）
+│   └── InkWeb.sh          # 《墨水网页》书架入口（含全屏网页封面）
 └── Makefile
 ```
 
@@ -117,6 +119,12 @@ inkapps/
 | :---: | :---: | :---: |
 | <img src="docs/images/inkclock-clock.png" width="280" alt="墨水时钟横屏" /> | <img src="docs/images/inkclock-pomo-landscape.png" width="280" alt="番茄专注钟横屏双栏" /> | <img src="docs/images/inkclock-pomo.png" width="200" alt="番茄专注钟竖屏" /> |
 
+### 8. `inkweb`（墨水网页 · 全屏 Web App 启动器）
+
+- **全屏沉浸网页阅读**：复用 Kindle 内置 Chromium（固件 ≥ 5.16.4），自动隐藏顶部状态栏全屏运行，内置微信读书墨水屏、豆瓣阅读、今日热榜、少数派、澎湃新闻 5 个墨水屏友好站点，支持自定义缩放、桌面 UA 与防休眠。
+- **顶部下滑快捷面板 & 手机扫码配站**：浏览期间从屏幕顶部向下滑动唤出原生控制面板（调节前光、反色深色模式、防休眠、在线切换站点、手机扫码增删排序站点，支持不可达站点并发探测提示）。
+- **防卡死与安全退出**：自动按内存选择 `lite` / `kpp_stop` 接管模式，独立监听**左下角长按 2 秒**紧急退出回书架，退出自动恢复 Kindle 原生书架、亮度、反色与休眠设置。
+
 ## 安装与更新
 
 ### 首次安装（免命令行拖拽，适合所有用户）
@@ -131,6 +139,7 @@ inkapps/
    - `RockCover.zip` — 「摇滚封面」
    - `WiFiTransfer.zip` — 「无线快传」
    - `InkClock.zip` — 「墨水时钟」
+   - `InkWeb.zip` — 「墨水网页」
 2. 解压后可看到 `inkapps`（内含 `inkapps/bin/<应用二进制>`）和 `documents`（内含书架启动脚本 `*.sh`）两个文件夹；
 3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹拖进 Kindle U 盘根目录：
    - **Windows**：提示合并文件夹时选「是」，提示同名文件时选「替换目标中的文件」；
@@ -148,11 +157,11 @@ inkapps/
   4. **屏保类应用特别说明**（「本地屏保」「单向历」「ONE壁纸」「摇滚封面」）：如果你此前已开启旧版锁屏守护进程，更新后只需在书架打开对应应用，点菜单里的**「开启」**一次，程序会自动检测到二进制已更新并无缝热重启后台守护进程（无需先点「关闭恢复原生」）。
 - **开发者（命令行一键更新）**：
   ```sh
-  # 拉取最新代码并一次性更新全部 7 个应用
+  # 拉取最新代码并一次性更新全部 8 个应用
   git pull && make deploy-all KINDLE=/Volumes/Kindle
 
-  # 或只更新指定应用（例如摇滚封面 + 无线快传）
-  git pull && make deploy-artistwallpaper deploy-wifitransfer KINDLE=/Volumes/Kindle
+  # 或只更新指定应用（例如墨水网页 + 摇滚封面）
+  git pull && make deploy-inkweb deploy-artistwallpaper KINDLE=/Volumes/Kindle
   ```
 
 ### 开发者从源码构建与部署
@@ -164,7 +173,7 @@ make preview
 # 2. 交叉编译全部 Kindle ARM 静态单文件（dist/）
 make build-all
 
-# 3. 本地打包 7 个独立拖拽安装包（dist/release/*.zip）
+# 3. 本地打包 8 个独立拖拽安装包（dist/release/*.zip）
 make release-zips
 
 # 4. USB 连接 Kindle 后按需独立部署（或 make deploy-all 一键全部部署）
@@ -175,6 +184,7 @@ make deploy-onepage KINDLE=/Volumes/Kindle         # 部署《ONE壁纸》
 make deploy-artistwallpaper KINDLE=/Volumes/Kindle # 部署《摇滚封面》
 make deploy-wifitransfer KINDLE=/Volumes/Kindle    # 部署《无线快传》
 make deploy-inkclock KINDLE=/Volumes/Kindle        # 部署《墨水时钟》
+make deploy-inkweb KINDLE=/Volumes/Kindle          # 部署《墨水网页》
 ```
 
 ### 问题排查与反馈

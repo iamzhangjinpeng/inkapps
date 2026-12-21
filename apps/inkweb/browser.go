@@ -90,9 +90,11 @@ func detectScreenSize() (int, int) {
 	return 1072, 1448
 }
 
-func startBrowserProcess(bin, profileDir string, site SitePreset) (*exec.Cmd, error) {
+func startBrowserProcess(bin, profileDir string, site SitePreset, scrW, scrH int) (*exec.Cmd, error) {
 	prepareChromiumProfile(profileDir)
-	scrW, scrH := detectScreenSize()
+	if scrW <= 0 || scrH <= 0 {
+		scrW, scrH = detectScreenSize()
+	}
 	scale := sanitizeScale(site.ScaleFactor)
 
 	args := []string{
@@ -142,8 +144,8 @@ func startBrowserProcess(bin, profileDir string, site SitePreset) (*exec.Cmd, er
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr
 
-	log.Printf("browser: launching %s (site=%s url=%s scale=%s desktopUA=%v keepAwake=%v)",
-		bin, site.Name, site.URL, scale, site.DesktopUA, site.KeepAwake)
+	log.Printf("browser: launching %s (site=%s url=%s size=%dx%d scale=%s desktopUA=%v keepAwake=%v)",
+		bin, site.Name, site.URL, scrW, scrH, scale, site.DesktopUA, site.KeepAwake)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -174,10 +176,12 @@ func stopBrowserProcess(rb *runningBrowser) {
 }
 
 func killResidualBrowsers() {
-	if pidofFirst("kindle_browser") > 0 {
-		_, _ = runKillTimeout(2*time.Second, "killall", "kindle_browser")
-		time.Sleep(200 * time.Millisecond)
-		_, _ = runKillTimeout(2*time.Second, "killall", "-9", "kindle_browser")
+	for _, procName := range []string{"kindle_browser", "chrome", "chromium"} {
+		if pidofFirst(procName) > 0 {
+			_, _ = runKillTimeout(2*time.Second, "killall", procName)
+			time.Sleep(200 * time.Millisecond)
+			_, _ = runKillTimeout(2*time.Second, "killall", "-9", procName)
+		}
 	}
 }
 
