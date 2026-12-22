@@ -138,7 +138,7 @@ func (p *painter) addHit(layout *ScreenLayout, action string, r image.Rectangle)
 func (p *painter) renderPortrait(v *ViewState, layout *ScreenLayout) {
 	p.drawHeader(v, layout, p.w/2, p.d(8), 24, 11)
 
-	cell := p.d(6)
+	cell := p.d(5)
 	handOX := (p.w - handCols*cell) / 2
 	handOY := p.d(58)
 	p.drawHand(v, handOX, handOY, cell)
@@ -146,49 +146,49 @@ func (p *painter) renderPortrait(v *ViewState, layout *ScreenLayout) {
 	contentX := p.d(16)
 	contentW := p.w - 2*contentX
 
-	p.drawStatus(v, p.w/2, p.d(386))
+	p.drawStatus(v, p.w/2, p.d(376))
 
-	p.drawResultChips(v, contentX, p.d(404), contentW, p.d(52), false)
+	p.drawResultChips(v, contentX, p.d(392), contentW, p.d(54), false)
 
-	p.drawInputLabel(p.w/2, p.d(462))
-	p.drawInputs(v, layout, contentX, p.d(476), contentW, p.d(44))
+	p.drawInputLabel(p.w/2, p.d(453))
+	p.drawInputs(v, layout, contentX, p.d(468), contentW, p.d(46))
 
-	p.drawTimeInfo(v, p.w/2, p.d(526))
-	p.drawTimeButtons(v, layout, contentX, p.d(544), contentW, p.d(30))
+	p.drawTimeInfo(v, p.w/2, p.d(523))
+	p.drawTimeButtons(v, layout, contentX, p.d(540), contentW, p.d(34))
 
-	p.drawActions(v, layout, contentX, p.d(580), contentW, p.d(36))
+	p.drawActions(v, layout, contentX, p.d(582), contentW, p.d(42))
 
-	p.drawFooterHint(p.w/2, p.d(626))
+	p.drawFooterHint(p.w/2, p.d(630))
 }
 
 // ---------------------------------------------------------------- 横屏布局
 
 func (p *painter) renderLandscape(v *ViewState, layout *ScreenLayout) {
 	leftW := p.d(340)
-	p.drawHeader(v, layout, leftW/2, p.d(6), 22, 10)
+	p.drawHeader(v, layout, leftW/2, p.d(8), 22, 10)
 
-	cell := p.d(6)
-	handOX := (leftW - handCols*cell) / 2
-	if handOX < p.d(4) {
-		handOX = p.d(4)
+	cell := leftW / handCols
+	if cell < 1 {
+		cell = 1
 	}
-	handOY := p.d(46)
+	handOX := (leftW - handCols*cell) / 2
+	handOY := p.d(52)
 	p.drawHand(v, handOX, handOY, cell)
 
-	p.drawStatus(v, leftW/2, p.d(386))
+	p.drawStatus(v, leftW/2, p.d(380))
 
-	x0 := p.d(348)
-	cw := p.w - x0 - p.d(14)
+	x0 := p.d(350)
+	cw := p.w - x0 - p.d(16)
 
-	p.drawResultChips(v, x0, p.d(42), cw, p.d(54), false)
+	p.drawResultChips(v, x0, p.d(42), cw, p.d(90), false)
 
-	p.drawInputLabelCentered("数字1 为月 · 数字2 为日 · 数字3 为时（1 ~ 1000）", x0+cw/2, p.d(104))
-	p.drawInputs(v, layout, x0, p.d(118), cw, p.d(46))
+	p.drawInputLabelCentered("数字1 为月 · 数字2 为日 · 数字3 为时（1 ~ 1000）", x0+cw/2, p.d(146))
+	p.drawInputs(v, layout, x0, p.d(164), cw, p.d(68))
 
-	p.drawTimeInfo(v, x0+cw/2, p.d(170))
-	p.drawTimeButtons(v, layout, x0, p.d(190), cw, p.d(32))
+	p.drawTimeInfo(v, x0+cw/2, p.d(250))
+	p.drawTimeButtons(v, layout, x0, p.d(274), cw, p.d(50))
 
-	p.drawActions(v, layout, x0, p.d(232), cw, p.d(40))
+	p.drawActions(v, layout, x0, p.d(342), cw, p.d(64))
 
 	p.drawFooterHint(x0+cw/2, p.d(452))
 }
@@ -238,17 +238,6 @@ func (p *painter) drawStatus(v *ViewState, cx, y int) {
 func (p *painter) drawHand(v *ViewState, ox, oy, cell int) {
 	DrawPixelHand(p.c, ox, oy, cell, handArt)
 
-	// 落定过的宫位做小角标（月 / 日 / 时）。
-	landed := make([]string, NumHexagrams)
-	for i, pos := range v.Results {
-		if pos >= 0 && pos < NumHexagrams && i < len(slotLabels) {
-			if landed[pos] != "" {
-				landed[pos] += "/"
-			}
-			landed[pos] += slotLabels[i]
-		}
-	}
-
 	for i, hex := range Hexagrams {
 		anchor := handArt.Nodes[i]
 		cx := float64(ox) + anchor.X*float64(cell)
@@ -263,9 +252,6 @@ func (p *painter) drawHand(v *ViewState, ox, oy, cell int) {
 			state = nodeCurrent
 		}
 		p.drawHandNode(hex, cx, cy, cell, state)
-		if tag := landed[i]; tag != "" {
-			p.drawNodeTag(tag, cx, cy, cell)
-		}
 	}
 }
 
@@ -278,8 +264,8 @@ const (
 )
 
 func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nodeState) {
-	w := int(math.Round(8.8 * float64(cell)))
-	h := int(math.Round(5.2 * float64(cell)))
+	w := int(math.Round(7.2 * float64(cell)))
+	h := int(math.Round(4.2 * float64(cell)))
 	x := int(math.Round(cx)) - w/2
 	y := int(math.Round(cy)) - h/2
 	rad := cell
@@ -317,23 +303,10 @@ func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nod
 		p.c.StrokeRoundedRect(x, y, w, h, rad, border, borderGray, fill)
 	}
 
-	face := p.facePx(ui.FontSerif, int(math.Round(float64(cell)*2.45)))
+	face := p.facePx(ui.FontSerif, int(math.Round(float64(cell)*2.0)))
 	tw := ui.MeasureString(face, hex.Key)
 	th := face.Metrics().Height.Ceil()
 	p.c.DrawText(face, hex.Key, int(math.Round(cx))-tw/2, int(math.Round(cy))-th/2, textGray, 2)
-}
-
-func (p *painter) drawNodeTag(tag string, cx, cy float64, cell int) {
-	face := p.facePx(ui.FontSans, maxInt(9, int(math.Round(float64(cell)*1.1))))
-	tw := ui.MeasureString(face, tag)
-	th := face.Metrics().Height.Ceil()
-	padX, padY := maxInt(2, cell/4), maxInt(1, cell/6)
-	bw := tw + 2*padX
-	bh := th + 2*padY
-	tx := int(math.Round(cx)) + cell*2 - bw/2
-	ty := int(math.Round(cy)) - cell*3 - bh/2
-	p.c.StrokeRoundedRect(tx, ty, bw, bh, maxInt(2, cell/3), maxInt(1, cell/6), grayInk, grayPaper)
-	p.c.DrawText(face, tag, tx+padX, ty+padY, grayInk, 1)
 }
 
 func (p *painter) drawResultChips(v *ViewState, x, y, w, h int, stacked bool) {
@@ -342,9 +315,13 @@ func (p *painter) drawResultChips(v *ViewState, x, y, w, h int, stacked bool) {
 		gap = p.d(6)
 	}
 	colW := (w - 2*gap) / 3
-	labelFace := p.face(ui.FontSans, 9.5)
-	nameFace := p.face(ui.FontSerif, 17)
-	emptyFace := p.face(ui.FontSans, 14)
+	labelDP, nameDP, emptyDP := 9.5, 17.0, 14.0
+	if h >= p.d(70) {
+		labelDP, nameDP, emptyDP = 11, 23, 18
+	}
+	labelFace := p.face(ui.FontSans, labelDP)
+	nameFace := p.face(ui.FontSerif, nameDP)
+	emptyFace := p.face(ui.FontSans, emptyDP)
 	rad := p.d(8)
 
 	for i := 0; i < 3; i++ {
@@ -400,8 +377,12 @@ func (p *painter) drawInputLabelCentered(text string, cx, y int) {
 func (p *painter) drawInputs(v *ViewState, layout *ScreenLayout, x, y, w, h int) {
 	gap := p.d(8)
 	colW := (w - 2*gap) / 3
-	valFace := p.face(ui.FontSans, 20)
-	rad := p.d(8)
+	valDP := 20.0
+	if h >= p.d(58) {
+		valDP = 26
+	}
+	valFace := p.face(ui.FontSans, valDP)
+	rad := p.d(10)
 
 	for i := 0; i < 3; i++ {
 		bx := x + i*(colW+gap)
@@ -470,9 +451,7 @@ func lunarDayLabel(day int) string {
 }
 
 func (p *painter) drawTimeButtons(v *ViewState, layout *ScreenLayout, x, y, w, h int) {
-	if v.Running || v.Editing {
-		return
-	}
+	enabled := !v.Running && !v.Editing
 	items := []struct {
 		label  string
 		action string
@@ -484,14 +463,32 @@ func (p *painter) drawTimeButtons(v *ViewState, layout *ScreenLayout, x, y, w, h
 	}
 	gap := p.d(6)
 	bw := (w - 3*gap) / 4
-	face := p.face(ui.FontSans, 11)
+	labelDP := 11.0
+	if h >= p.d(42) {
+		labelDP = 12.5
+	}
+	face := p.face(ui.FontSans, labelDP)
+	border := maxInt(2, p.d(1.2))
 	for i, it := range items {
 		bx := x + i*(bw+gap)
-		p.c.StrokeRoundedRect(bx, y, bw, h, p.d(7), maxInt(2, p.d(1.2)), grayInk, grayPaper)
+		labelGray := grayInk
+		if !enabled {
+			// 起卦/输入过程中保留按钮位置，画成灰态避免整行消失造成布局跳动。
+			p.c.StrokeRoundedRect(bx, y, bw, h, p.d(8), border, grayLine, grayPaper)
+			labelGray = grayDimOff
+		} else if it.action == actTimeNow {
+			// 「此刻」做视觉锚点：实心黑底白字，和时间信息呼应。
+			p.c.FillRoundedRect(bx, y, bw, h, p.d(8), grayInk)
+			labelGray = grayPaper
+		} else {
+			p.c.StrokeRoundedRect(bx, y, bw, h, p.d(8), border, grayInk, grayPaper)
+		}
 		tw := ui.MeasureString(face, it.label)
 		ty := y + (h-face.Metrics().Height.Ceil())/2
-		p.c.DrawText(face, it.label, bx+(bw-tw)/2, ty, grayInk, 1)
-		p.addHit(layout, it.action, image.Rect(bx, y, bx+bw, y+h))
+		p.c.DrawText(face, it.label, bx+(bw-tw)/2, ty, labelGray, 1)
+		if enabled {
+			p.addHit(layout, it.action, image.Rect(bx, y, bx+bw, y+h))
+		}
 	}
 }
 
@@ -502,9 +499,13 @@ func (p *painter) drawActions(v *ViewState, layout *ScreenLayout, x, y, w, h int
 	gap := p.d(8)
 	castW := (w*64 - gap*100) / 100
 	resetW := w - castW - gap
-	rad := p.d(9)
-	face := p.face(ui.FontSans, 15)
-	ghostFace := p.face(ui.FontSans, 13)
+	rad := p.d(10)
+	castDP, ghostDP := 16.0, 14.0
+	if h >= p.d(54) {
+		castDP, ghostDP = 18, 16
+	}
+	face := p.face(ui.FontSans, castDP)
+	ghostFace := p.face(ui.FontSans, ghostDP)
 
 	// 起卦主按钮
 	castLabel := "起卦！落子无悔！"
@@ -524,7 +525,7 @@ func (p *painter) drawActions(v *ViewState, layout *ScreenLayout, x, y, w, h int
 
 	// 重新来过次按钮
 	rx := x + castW + gap
-	p.c.StrokeRoundedRect(rx, y, resetW, h, rad, maxInt(2, p.d(1.2)), grayLine, grayPaper)
+	p.c.StrokeRoundedRect(rx, y, resetW, h, rad, maxInt(2, p.d(1.5)), grayInk, grayPaper)
 	rw := ui.MeasureString(ghostFace, "重新来过")
 	ry := y + (h-ghostFace.Metrics().Height.Ceil())/2
 	p.c.DrawText(ghostFace, "重新来过", rx+(resetW-rw)/2, ry, grayInk, 1)
@@ -558,8 +559,12 @@ func (p *painter) drawEditSheet(v *ViewState, layout *ScreenLayout) []HitRegion 
 	innerW := sheetW - 2*pad
 	cy := sheetTop + p.d(10)
 
+	fieldIdx := v.EditField
+	if fieldIdx < 0 || fieldIdx >= len(fieldLabels) {
+		fieldIdx = 0
+	}
 	titleFace := p.face(ui.FontSans, 11)
-	title := fmt.Sprintf("输入 %s（1 ~ %d）", fieldLabels[v.EditField], MaxInput)
+	title := fmt.Sprintf("输入 %s（1 ~ %d）", fieldLabels[fieldIdx], MaxInput)
 	p.c.DrawText(titleFace, title, innerX, cy, grayMuted, 1)
 	if v.EditError != "" {
 		errFace := p.face(ui.FontSans, 11)
@@ -670,8 +675,8 @@ func (p *painter) drawSettings(v *ViewState, layout *ScreenLayout) []HitRegion {
 		action string
 		active bool
 	}{
-		{"竖屏", actOrient + "portrait", v.Orient != "landscape"},
-		{"横屏", actOrient + "landscape", v.Orient == "landscape"},
+		{"竖屏", actOrient + OrientPortrait, v.Orient != OrientLandscape},
+		{"横屏", actOrient + OrientLandscape, v.Orient == OrientLandscape},
 	}
 	for i, o := range opts {
 		bx := cx + i*(colW+gap)
@@ -787,13 +792,6 @@ func drawPixelHandColors(c *ui.Canvas, ox, oy, cell int, h *PixelHand, fill, out
 
 func maxInt(a, b int) int {
 	if a > b {
-		return a
-	}
-	return b
-}
-
-func minInt(a, b int) int {
-	if a < b {
 		return a
 	}
 	return b

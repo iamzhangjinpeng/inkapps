@@ -1,7 +1,6 @@
 package main
 
 import (
-	"image"
 	"math"
 
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
@@ -10,8 +9,8 @@ import (
 // 像素风手掌画布尺寸（单位：像素格）。左手掌心朝自己：拇指在左，
 // 从左到右依次为食指、中指、无名指、小指。
 const (
-	handCols = 48
-	handRows = 56
+	handCols = 68
+	handRows = 64
 )
 
 // 像素格类型。
@@ -32,27 +31,25 @@ type PixelHand struct {
 
 // NodeAnchor 掌诀锚点，使用连续格坐标（格 (c,r) 占据 [c,c+1)×[r,r+1)）。
 type NodeAnchor struct {
-	X  float64
-	Y  float64
-	Fx float64 // 相对画布中心的横向权重，供结果徽标微调使用
-	Fy float64
+	X float64
+	Y float64
 }
 
 // 掌诀在手指上的位置：食指根大安、食指尖留连、中指尖速喜、
 // 无名指尖赤口、无名指根小吉、中指根空亡。
 func handNodes() [NumHexagrams]NodeAnchor {
 	return [NumHexagrams]NodeAnchor{
-		{X: 12.0, Y: 29.6}, // 大安：食指根部
-		{X: 12.0, Y: 10.6}, // 留连：食指指尖
-		{X: 20.0, Y: 8.0},  // 速喜：中指指尖
-		{X: 28.0, Y: 11.2}, // 赤口：无名指指尖
-		{X: 28.0, Y: 29.6}, // 小吉：无名指根部
-		{X: 20.0, Y: 29.6}, // 空亡：中指根部
+		{X: 18.2, Y: 32.8}, // 大安：食指根部
+		{X: 16.0, Y: 13.0}, // 留连：食指指尖
+		{X: 27.8, Y: 8.2},  // 速喜：中指指尖
+		{X: 40.0, Y: 12.2}, // 赤口：无名指指尖
+		{X: 38.6, Y: 32.8}, // 小吉：无名指根部
+		{X: 28.2, Y: 32.8}, // 空亡：中指根部
 	}
 }
 
-// BuildPixelHand 用几何图元在格点画布上拼出像素手掌：四指 + 手掌 + 拇指，
-// 再按 4 邻域描出一圈深色轮廓。
+// BuildPixelHand 用几何图元在格点画布上拼出像素手掌：四指（微微张开、带锥度）+
+// 手掌 + 鱼际与拇指，再按 4 邻域描出一圈深色轮廓，最后点缀指节纹与掌纹。
 func BuildPixelHand() *PixelHand {
 	h := &PixelHand{Cols: handCols, Rows: handRows, Cells: make([]uint8, handCols*handRows), Nodes: handNodes()}
 
@@ -93,21 +90,24 @@ func BuildPixelHand() *PixelHand {
 			}
 		}
 	}
-
-	// 手掌（掌心 + 掌根），下缘圆润。
-	roundRect(8, 33, 40, 54.5, 3, 3, 8, 9)
-	// 四指：指尖半圆，向下插入手掌。
-	roundRect(9, 4, 15, 36, 3, 3, 0, 0)       // 食指
-	roundRect(17, 1, 23, 36, 3, 3, 0, 0)      // 中指（最长）
-	roundRect(25, 5, 31, 36, 3, 3, 0, 0)      // 无名指
-	roundRect(33, 15, 38, 36, 2.5, 2.5, 0, 0) // 小指（最短）
-
-	// 拇指：从掌根左侧斜向上伸出的粗胶囊。
-	capsule := func(x0, y0, x1, y1, r float64) {
+	// 椭圆。
+	ellipse := func(cx, cy, rx, ry float64) {
+		for y := int(math.Floor(cy - ry)); y <= int(math.Ceil(cy+ry)); y++ {
+			for x := int(math.Floor(cx - rx)); x <= int(math.Ceil(cx+rx)); x++ {
+				px, py := float64(x)+0.5, float64(y)+0.5
+				if (px-cx)*(px-cx)/(rx*rx)+(py-cy)*(py-cy)/(ry*ry) <= 1 {
+					set(x, y)
+				}
+			}
+		}
+	}
+	// 锥形胶囊：从 (x0,y0) 半径 r0 到 (x1,y1) 半径 r1，两端圆头。
+	taperedCapsule := func(x0, y0, r0, x1, y1, r1 float64) {
 		dx, dy := x1-x0, y1-y0
 		len2 := dx*dx + dy*dy
-		for y := int(math.Floor(math.Min(y0, y1) - r - 1)); y <= int(math.Ceil(math.Max(y0, y1)+r+1)); y++ {
-			for x := int(math.Floor(math.Min(x0, x1) - r - 1)); x <= int(math.Ceil(math.Max(x0, x1)+r+1)); x++ {
+		rmax := math.Max(r0, r1) + 1
+		for y := int(math.Floor(math.Min(y0, y1) - rmax)); y <= int(math.Ceil(math.Max(y0, y1)+rmax)); y++ {
+			for x := int(math.Floor(math.Min(x0, x1) - rmax)); x <= int(math.Ceil(math.Max(x0, x1)+rmax)); x++ {
 				cx, cy := float64(x)+0.5, float64(y)+0.5
 				t := ((cx-x0)*dx + (cy-y0)*dy) / len2
 				if t < 0 {
@@ -116,13 +116,25 @@ func BuildPixelHand() *PixelHand {
 					t = 1
 				}
 				px, py := x0+dx*t, y0+dy*t
+				r := r0 + (r1-r0)*t
 				if math.Hypot(cx-px, cy-py) <= r {
 					set(x, y)
 				}
 			}
 		}
 	}
-	capsule(6.8, 46.5, 2.6, 32.5, 3.1)
+
+	// 手掌主体：上宽、掌根略收，下方接一截手腕。
+	roundRect(14, 30.5, 53.5, 55.5, 6, 6, 10, 11)
+	roundRect(22, 51, 46, 61, 4, 4, 6, 6)
+	// 四指：并拢、指尖圆润，自然微张，指根插入手掌。
+	taperedCapsule(18.0, 35, 5.1, 16.0, 9.5, 4.6)  // 食指
+	taperedCapsule(28.2, 35, 5.2, 28.0, 4.5, 4.7)  // 中指（最长）
+	taperedCapsule(38.6, 35, 5.1, 41.0, 9.0, 4.6)  // 无名指
+	taperedCapsule(48.2, 35, 4.7, 50.6, 18.5, 4.1) // 小指（最短，紧贴无名指）
+	// 鱼际（拇指根部的肉垫）与斜向外伸的拇指。
+	ellipse(16.5, 45.5, 7.0, 10.0)
+	taperedCapsule(13.8, 44.5, 5.0, 8.2, 28.5, 4.2)
 
 	// 描边：紧邻空白（或越界）的填充格变成轮廓。
 	outline := make([]bool, len(h.Cells))
@@ -150,20 +162,33 @@ func BuildPixelHand() *PixelHand {
 		}
 	}
 
-	// 指节纹与掌纹：用中间调短横线点缀，增加像素感又不过度抢眼。
-	crease := func(row, c0, c1 int) {
+	// 指节纹：每根手指中段的短横线（只落在填充格内，不碰轮廓）。
+	creaseAt := func(row int, c0, c1 int) {
 		for c := c0; c <= c1; c++ {
 			if row >= 0 && row < handRows && c >= 0 && c < handCols && h.Cells[row*handCols+c] == pxFill {
 				h.Cells[row*handCols+c] = pxCrease
 			}
 		}
 	}
-	crease(18, 10, 13) // 食指指节
-	crease(17, 18, 21) // 中指指节
-	crease(18, 26, 29) // 无名指指节
-	crease(25, 34, 36) // 小指指节
-	crease(42, 12, 18) // 掌纹
-	crease(45, 17, 25)
+	creaseAt(21, 14, 18) // 食指指节
+	creaseAt(19, 25, 31) // 中指指节
+	creaseAt(21, 37, 43) // 无名指指节
+	creaseAt(29, 47, 51) // 小指指节
+	// 掌纹：生命线弧 + 智慧线 + 腕纹，用连续细线勾出，简洁不杂乱。
+	creaseCurve := func(sample func(t float64) (float64, float64)) {
+		for i := 0; i <= 100; i++ {
+			x, y := sample(float64(i) / 100)
+			creaseAt(int(math.Round(y)), int(math.Round(x)), int(math.Round(x)))
+		}
+	}
+	creaseCurve(func(t float64) (float64, float64) { // 生命线：绕拇指根部的弧
+		return 19.5 + 7*t*t, 36 + 9.5*t
+	})
+	creaseCurve(func(t float64) (float64, float64) { // 智慧线：横过掌心的浅弧
+		return 24.5 + 11*t, 37 + 2.2*t + 0.6*math.Sin(t*math.Pi)
+	})
+	creaseAt(56, 25, 31) // 腕纹 1
+	creaseAt(57, 35, 41) // 腕纹 2
 
 	return h
 }
@@ -191,10 +216,4 @@ func DrawPixelHand(c *ui.Canvas, ox, oy, cell int, h *PixelHand) {
 			c.FillRect(ox+x*cell, oy+y*cell, cell, cell, g)
 		}
 	}
-}
-
-// HandRect 返回像素手掌在画布上的外接矩形（不含留白，用于命中与排版）。
-func HandRect(ox, oy, cell int) image.Rectangle {
-	// 图形实际占据列 1..40、行 1..55 左右，留 1 格余量。
-	return image.Rect(ox, oy, ox+42*cell, oy+56*cell)
 }

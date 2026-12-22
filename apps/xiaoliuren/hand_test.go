@@ -62,7 +62,10 @@ func TestHandNodesInsideHand(t *testing.T) {
 	if !(daan.Y > liulian.Y && kongwang.Y > suxi.Y && xiaoji.Y > chikou.Y) {
 		t.Error("roots should sit below tips")
 	}
-	if liulian.X != daan.X || suxi.X != kongwang.X || chikou.X != xiaoji.X {
-		t.Error("tip and root of the same finger should share a column")
+	// 手指自然微张，同一指的指尖与指根允许有少量横向偏移（不超过 5 格）。
+	for _, pair := range [][2]float64{{liulian.X, daan.X}, {suxi.X, kongwang.X}, {chikou.X, xiaoji.X}} {
+		if d := pair[0] - pair[1]; d < -5 || d > 5 {
+			t.Errorf("tip and root of the same finger drifted too far: %.1f", d)
+		}
 	}
 }

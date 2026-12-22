@@ -32,8 +32,11 @@ const (
 	lunarMaxYear  = 2100
 )
 
-// lunarBaseUnix 对应公历 1900-01-31（农历 1900 年正月初一）在 UTC 的天序号基准。
-var lunarBaseDate = time.Date(lunarBaseYear, 1, 31, 0, 0, 0, 0, time.UTC)
+// lunarBaseDate 对应公历 1900-01-31（农历 1900 年正月初一）；lunarMaxDate 为支持的最后一个公历日。
+var (
+	lunarBaseDate = time.Date(lunarBaseYear, 1, 31, 0, 0, 0, 0, time.UTC)
+	lunarMaxDate  = time.Date(lunarMaxYear, 12, 31, 0, 0, 0, 0, time.UTC)
+)
 
 // lunarYearInfo 每年的农历编码：
 //   - bit 0..3  闰月月份（0 表示无闰月）
@@ -99,7 +102,7 @@ func LunarMonthLabel(month int) string {
 }
 
 // LunarFromDate 阳历时间 → 农历数字（按本地时区的年月日时分）。
-// 支持 1900-01-31 至 2100-12-31。
+// 支持 1900-01-31 至 2100-12-31（含）。
 func LunarFromDate(date time.Time) (LunarResult, error) {
 	if date.IsZero() {
 		return LunarResult{}, errors.New("时间无效")
@@ -108,8 +111,8 @@ func LunarFromDate(date time.Time) (LunarResult, error) {
 	// 用 UTC 天序号计算整日差，避免夏令时/时区偏移干扰。
 	dayStart := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	offset := int(dayStart.Sub(lunarBaseDate) / (24 * time.Hour))
-	if offset < 0 {
-		return LunarResult{}, fmt.Errorf("农历换算支持 %d–%d 年，%d 年超出范围", lunarMinYear, lunarMaxYear, y)
+	if offset < 0 || dayStart.After(lunarMaxDate) {
+		return LunarResult{}, fmt.Errorf("农历换算支持 %d–%d 年（1900-01-31 至 2100-12-31），%d 年超出范围", lunarMinYear, lunarMaxYear, y)
 	}
 
 	idx := 0

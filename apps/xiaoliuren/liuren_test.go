@@ -141,3 +141,12 @@ func TestIsValidInput(t *testing.T) {
 		}
 	}
 }
+
+func TestStepsForUpperBound(t *testing.T) {
+	if _, err := StepsFor(1001); err == nil {
+		t.Error("StepsFor(1001) should fail")
+	}
+	if _, err := HexagramFor(0); err == nil {
+		t.Error("HexagramFor(0) should fail")
+	}
+}

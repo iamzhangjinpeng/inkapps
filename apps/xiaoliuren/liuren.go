@@ -18,18 +18,16 @@ const (
 type Hexagram struct {
 	Key  string
 	Tone Tone
-	// Finger/Pos 仅用于展示层定位，不参与起课计算。
-	Slot int
 }
 
 // Hexagrams 六神，顺序即掌诀顺序：大安 → 留连 → 速喜 → 赤口 → 小吉 → 空亡。
 var Hexagrams = []Hexagram{
-	{Key: "大安", Tone: ToneGood, Slot: 0},
-	{Key: "留连", Tone: ToneBad, Slot: 1},
-	{Key: "速喜", Tone: ToneGood, Slot: 2},
-	{Key: "赤口", Tone: ToneBad, Slot: 3},
-	{Key: "小吉", Tone: ToneGood, Slot: 4},
-	{Key: "空亡", Tone: ToneBad, Slot: 5},
+	{Key: "大安", Tone: ToneGood},
+	{Key: "留连", Tone: ToneBad},
+	{Key: "速喜", Tone: ToneGood},
+	{Key: "赤口", Tone: ToneBad},
+	{Key: "小吉", Tone: ToneGood},
+	{Key: "空亡", Tone: ToneBad},
 }
 
 // NumHexagrams 六神数量。
@@ -44,9 +42,9 @@ func IsValidInput(value int) bool {
 }
 
 // StepsFor 从当前位置起数时需要前进的步数：数到 1 停在原地，之后按六循环。
-// 与原项目一致：value 必须是 >= 1 的整数，否则返回错误（上限由 IsValidInput 约束）。
+// 与原项目一致：value 必须是 1~MaxInput 的整数，否则返回错误。
 func StepsFor(value int) (int, error) {
-	if value < 1 {
+	if !IsValidInput(value) {
 		return 0, fmt.Errorf("起卦数字必须是 1~%d 的整数，收到：%d", MaxInput, value)
 	}
 	return (value - 1) % NumHexagrams, nil

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"image"
@@ -55,11 +56,36 @@ func castDelayFor(remaining int) time.Duration {
 	}
 }
 
+// castWait 等待指定时长；期间 ctx 被取消则返回 false。测试里可替换为立即返回。
+var castWait = func(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func sendCastEvent(ctx context.Context, out chan<- castEvent, ev castEvent) bool {
+	select {
+	case out <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // startCast 按原项目 start() 的节奏逐格走向三个落宫，并通过 out 通知主循环。
-func startCast(values []int, token int, out chan<- castEvent) {
+// ctx 取消（用户点「重新来过」或再次起卦）后立即退出，不再产生任何事件。
+func startCast(ctx context.Context, values []int, token int, out chan<- castEvent) {
 	positions, err := Divine(values)
 	if err != nil {
-		out <- castEvent{token: token, kind: castEvFinished}
+		sendCastEvent(ctx, out, castEvent{token: token, kind: castEvFinished})
 		return
 	}
 	totalSteps := 0
@@ -69,14 +95,20 @@ func startCast(values []int, token int, out chan<- castEvent) {
 		prev = target
 	}
 
-	time.Sleep(castInitialMs * time.Millisecond)
+	if !castWait(ctx, castInitialMs*time.Millisecond) {
+		return
+	}
 	if totalSteps == 0 {
 		// 三个数字都停在原地，给一点停顿，避免看起来像没反应。
-		time.Sleep(castHoldMs * time.Millisecond)
-		for i := range positions {
-			out <- castEvent{token: token, kind: castEvLanded, resultIdx: i, pos: positions[i]}
+		if !castWait(ctx, castHoldMs*time.Millisecond) {
+			return
 		}
-		out <- castEvent{token: token, kind: castEvFinished}
+		for i := range positions {
+			if !sendCastEvent(ctx, out, castEvent{token: token, kind: castEvLanded, resultIdx: i, pos: positions[i]}) {
+				return
+			}
+		}
+		sendCastEvent(ctx, out, castEvent{token: token, kind: castEvFinished})
 		return
 	}
 
@@ -85,14 +117,20 @@ func startCast(values []int, token int, out chan<- castEvent) {
 	for i, target := range positions {
 		steps := (target - pos + NumHexagrams) % NumHexagrams
 		for s := 0; s < steps; s++ {
-			time.Sleep(castDelayFor(totalSteps - done))
+			if !castWait(ctx, castDelayFor(totalSteps-done)) {
+				return
+			}
 			done++
 			pos = (pos + 1) % NumHexagrams
-			out <- castEvent{token: token, kind: castEvStep, done: done, total: totalSteps, pos: pos}
+			if !sendCastEvent(ctx, out, castEvent{token: token, kind: castEvStep, done: done, total: totalSteps, pos: pos}) {
+				return
+			}
 		}
-		out <- castEvent{token: token, kind: castEvLanded, resultIdx: i, pos: pos}
+		if !sendCastEvent(ctx, out, castEvent{token: token, kind: castEvLanded, resultIdx: i, pos: pos}) {
+			return
+		}
 	}
-	out <- castEvent{token: token, kind: castEvFinished}
+	sendCastEvent(ctx, out, castEvent{token: token, kind: castEvFinished})
 }
 
 // mapPhysicalTouch 把物理竖屏触摸坐标映射为逻辑画布坐标（与 inkclock 一致）。
@@ -171,9 +209,8 @@ func run() int {
 	}
 
 	castCh := make(chan castEvent, 64)
-	msgCh := make(chan int, 8)
 	token := 0
-	msgSeq := 0
+	cancelCast := func() {}
 
 	state := &ViewState{
 		Current:    -1,
@@ -182,20 +219,35 @@ func run() int {
 		Orient:     store.Orientation(),
 	}
 
+	var msgTimer *time.Timer
+	var msgTimeout <-chan time.Time
+	stopMsgTimer := func() {
+		if msgTimer != nil {
+			if !msgTimer.Stop() {
+				select {
+				case <-msgTimer.C:
+				default:
+				}
+			}
+		}
+		msgTimeout = nil
+	}
 	notify := func(text string) {
 		state.Message = text
-		msgSeq++
-		seq := msgSeq
-		time.AfterFunc(messageDuration, func() {
-			select {
-			case msgCh <- seq:
-			default:
-			}
-		})
+		stopMsgTimer()
+		msgTimer = time.NewTimer(messageDuration)
+		msgTimeout = msgTimer.C
 	}
 	clearMessage := func() {
 		state.Message = ""
-		msgSeq++
+		stopMsgTimer()
+	}
+	defer stopMsgTimer()
+
+	clearResults := func() {
+		state.Results = nil
+		state.Current = -1
+		state.Status = ""
 	}
 
 	isRotated := func() bool {
@@ -225,6 +277,8 @@ func run() int {
 		}
 		return layout
 	}
+
+	defer func() { cancelCast() }()
 
 	layout := redraw(true)
 
@@ -285,69 +339,19 @@ drainInit:
 			return
 		}
 		clearMessage()
+		cancelCast()
 		token++
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelCast = cancel
 		state.Running = true
 		state.Results = nil
 		state.Current = -1
 		state.Status = ""
 		state.Editing = false
+		state.EditField = -1
 		state.EditError = ""
-		go startCast(vals, token, castCh)
+		go startCast(ctx, vals, token, castCh)
 		layout = redraw(true)
-	}
-
-	handleEditKey := func(action string) {
-		switch {
-		case strings.HasPrefix(action, actKeyDigit):
-			d := action[len(actKeyDigit):]
-			if len(state.EditText) < 4 {
-				if state.EditText == "0" {
-					state.EditText = ""
-				}
-				state.EditText += d
-			}
-			state.EditError = ""
-		case action == actKeyBack:
-			rs := []rune(state.EditText)
-			if len(rs) > 0 {
-				state.EditText = string(rs[:len(rs)-1])
-			}
-			state.EditError = ""
-		case action == actKeyClear:
-			state.EditText = ""
-			state.EditError = ""
-		case action == actKeyCancel:
-			state.Editing = false
-			state.EditError = ""
-			layout = redraw(true)
-			return
-		case action == actKeyDone:
-			if state.EditText == "" {
-				state.Numbers[state.EditField] = ""
-				state.Editing = false
-				state.EditError = ""
-				state.Results = nil
-				state.Current = -1
-				state.Status = ""
-				layout = redraw(true)
-				return
-			}
-			n, err := strconv.Atoi(state.EditText)
-			if err != nil || !IsValidInput(n) {
-				state.EditError = "请输入 1~1000 的整数"
-				layout = redraw(false)
-				return
-			}
-			state.Numbers[state.EditField] = strconv.Itoa(n)
-			state.Editing = false
-			state.EditError = ""
-			state.Results = nil
-			state.Current = -1
-			state.Status = ""
-			layout = redraw(true)
-			return
-		}
-		layout = redraw(false)
 	}
 
 	fillLunarNumbers := func() {
@@ -367,9 +371,7 @@ drainInit:
 		state.Numbers[0] = strconv.Itoa(lr.Month)
 		state.Numbers[1] = strconv.Itoa(lr.Day)
 		state.Numbers[2] = strconv.Itoa(lr.Shichen)
-		state.Results = nil
-		state.Current = -1
-		state.Status = ""
+		clearResults()
 		leap := ""
 		if lr.Leap {
 			leap = "闰"
@@ -389,11 +391,12 @@ drainInit:
 		case <-idleCh:
 			fmt.Fprintln(os.Stderr, "xiaoliuren: idle timeout reached, exiting cleanly")
 			return 3
-		case seq := <-msgCh:
-			if seq == msgSeq && state.Message != "" {
+		case <-msgTimeout:
+			if state.Message != "" {
 				state.Message = ""
 				layout = redraw(false)
 			}
+			msgTimeout = nil
 		case ev := <-castCh:
 			if ev.token != token {
 				continue
@@ -463,16 +466,25 @@ drainInit:
 			}
 
 			if state.Editing {
+				if state.EditField < 0 || state.EditField >= len(state.Numbers) {
+					state.Editing = false
+					state.EditField = -1
+					state.EditError = ""
+					layout = redraw(true)
+					continue
+				}
 				handled := false
 				for _, hit := range layout.Hits {
 					if pt.In(hit.Rect) {
 						handled = true
-						handleEditKey(hit.Action)
+						full := applyEditKey(state, hit.Action)
+						layout = redraw(full)
 						break
 					}
 				}
 				if !handled && !pt.In(layout.PanelRect) {
 					state.Editing = false
+					state.EditField = -1
 					state.EditError = ""
 					layout = redraw(true)
 				}
@@ -504,29 +516,36 @@ drainInit:
 				case action == actCast:
 					beginCast()
 				case action == actReset:
+					cancelCast()
+					cancelCast = func() {}
 					token++
 					state.Running = false
-					state.Results = nil
-					state.Current = -1
-					state.Status = ""
+					clearResults()
 					state.Numbers = [3]string{}
 					state.Editing = false
+					state.EditField = -1
 					state.EditError = ""
 					clearMessage()
 					layout = redraw(true)
 				case action == actTimePrevDay:
 					if !state.Running {
 						state.TimeAnchor = state.TimeAnchor.AddDate(0, 0, -1)
+						clearResults()
+						clearMessage()
 						layout = redraw(false)
 					}
 				case action == actTimeNextDay:
 					if !state.Running {
 						state.TimeAnchor = state.TimeAnchor.AddDate(0, 0, 1)
+						clearResults()
+						clearMessage()
 						layout = redraw(false)
 					}
 				case action == actTimeNow:
 					if !state.Running {
 						state.TimeAnchor = time.Now()
+						clearResults()
+						clearMessage()
 						layout = redraw(false)
 					}
 				case action == actTimeToLunar:
@@ -535,6 +554,73 @@ drainInit:
 				break
 			}
 		}
+	}
+}
+
+// applyEditKey 处理数字键盘的一次按键，返回是否需要整屏刷新。
+// 调用前需保证 v.Editing 为 true 且 v.EditField 合法。
+func applyEditKey(v *ViewState, action string) bool {
+	switch {
+	case strings.HasPrefix(action, actKeyDigit):
+		d := action[len(actKeyDigit):]
+		if len(v.EditText) < 4 {
+			if v.EditText == "0" {
+				v.EditText = ""
+			}
+			v.EditText += d
+		}
+		v.EditError = ""
+		return false
+	case action == actKeyBack:
+		rs := []rune(v.EditText)
+		if len(rs) > 0 {
+			v.EditText = string(rs[:len(rs)-1])
+		}
+		v.EditError = ""
+		return false
+	case action == actKeyClear:
+		v.EditText = ""
+		v.EditError = ""
+		return false
+	case action == actKeyCancel:
+		v.EditText = ""
+		v.EditError = ""
+		v.Editing = false
+		v.EditField = -1
+		return true
+	case action == actKeyDone:
+		field := v.EditField
+		if field < 0 || field >= len(v.Numbers) {
+			v.Editing = false
+			v.EditField = -1
+			v.EditError = ""
+			return true
+		}
+		if v.EditText == "" {
+			v.Numbers[field] = ""
+			v.Results = nil
+			v.Current = -1
+			v.Status = ""
+			v.Editing = false
+			v.EditField = -1
+			v.EditError = ""
+			return true
+		}
+		n, err := strconv.Atoi(v.EditText)
+		if err != nil || !IsValidInput(n) {
+			v.EditError = "请输入 1~1000 的整数"
+			return false
+		}
+		v.Numbers[field] = strconv.Itoa(n)
+		v.Results = nil
+		v.Current = -1
+		v.Status = ""
+		v.Editing = false
+		v.EditField = -1
+		v.EditError = ""
+		return true
+	default:
+		return false
 	}
 }
 

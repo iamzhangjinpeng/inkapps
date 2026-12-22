@@ -74,3 +74,12 @@ func TestLunarFormatting(t *testing.T) {
 		t.Errorf("unexpected shichen names: %v", ShichenNames)
 	}
 }
+
+func TestLunarOutOfRange(t *testing.T) {
+	if _, err := LunarFromDate(time.Date(2101, 1, 1, 0, 0, 0, 0, time.Local)); err == nil {
+		t.Error("2101-01-01 should be out of supported range")
+	}
+	if _, err := LunarFromDate(time.Date(1900, 1, 30, 0, 0, 0, 0, time.Local)); err == nil {
+		t.Error("1900-01-30 should be out of supported range")
+	}
+}
