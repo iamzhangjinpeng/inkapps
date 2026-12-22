@@ -1,5 +1,5 @@
 APP := bookofanswers
-APPS := bookofanswers localss danxiangli onepage artistwallpaper wifitransfer inkclock inkweb
+APPS := bookofanswers localss danxiangli onepage artistwallpaper wifitransfer inkclock inkweb xiaoliuren
 DIST := dist
 PREVIEW := preview
 KINDLE ?= /Volumes/Kindle
@@ -7,11 +7,11 @@ KINDLE ?= /Volumes/Kindle
 # Avoid GOROOT mismatch when Homebrew go coexists with an older /usr/local/go
 unexport GOROOT
 
-.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb clean
+.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb build-xiaoliuren release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb deploy-xiaoliuren clean
 
 all: build-all
 
-build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb
+build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb build-xiaoliuren
 
 build-kindle:
 	@mkdir -p $(DIST)
@@ -61,6 +61,12 @@ build-inkweb:
 		go build -trimpath -ldflags="-s -w" -o $(DIST)/inkweb ./apps/inkweb
 	@ls -lh $(DIST)/inkweb
 
+build-xiaoliuren:
+	@mkdir -p $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
+		go build -trimpath -ldflags="-s -w" -o $(DIST)/xiaoliuren ./apps/xiaoliuren
+	@ls -lh $(DIST)/xiaoliuren
+
 preview:
 	@mkdir -p $(PREVIEW)
 	go run ./apps/bookofanswers -preview-dir $(PREVIEW)
@@ -71,11 +77,12 @@ preview:
 	go run ./apps/wifitransfer -preview-dir $(PREVIEW)
 	go run ./apps/inkclock -preview-dir $(PREVIEW)
 	go run ./apps/inkweb -preview-dir $(PREVIEW)
+	go run ./apps/xiaoliuren -preview-dir $(PREVIEW)
 
 test:
 	go test ./...
 
-deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb
+deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb deploy-xiaoliuren
 	@sync
 
 deploy-usb: build-kindle
@@ -167,6 +174,17 @@ deploy-inkweb: build-inkweb
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
 	@echo "Deployed inkweb (墨水网页) to $(KINDLE)."
 
+deploy-xiaoliuren: build-xiaoliuren
+	@if [ ! -d "$(KINDLE)/documents" ]; then \
+		echo "Error: Kindle not mounted at $(KINDLE)"; exit 1; \
+	fi
+	@mkdir -p "$(KINDLE)/inkapps/bin" "$(KINDLE)/inkapps/xiaoliuren"
+	COPYFILE_DISABLE=1 cp -f "$(DIST)/xiaoliuren" "$(KINDLE)/inkapps/bin/xiaoliuren"
+	COPYFILE_DISABLE=1 cp -f "scripts/XiaoLiuRen.sh" "$(KINDLE)/documents/XiaoLiuRen.sh"
+	@rm -rf "$(KINDLE)/documents/XiaoLiuRen.sh.sdr" "$(KINDLE)/documents/._XiaoLiuRen.sh"
+	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
+	@echo "Deployed xiaoliuren (小六壬) to $(KINDLE)."
+
 release-zips: build-all
 	@rm -rf $(DIST)/release $(DIST)/stage
 	@mkdir -p $(DIST)/release
@@ -188,6 +206,7 @@ release-zips: build-all
 	pack "WiFiTransfer" "wifitransfer" "WiFiTransfer.sh" "screensavers"; \
 	pack "InkClock" "inkclock" "InkClock.sh" ""; \
 	pack "InkWeb" "inkweb" "InkWeb.sh" ""; \
+	pack "XiaoLiuRen" "xiaoliuren" "XiaoLiuRen.sh" ""; \
 	rm -rf $(DIST)/stage; \
 	(cd $(DIST)/release && (sha256sum *.zip 2>/dev/null || shasum -a 256 *.zip) > SHA256SUMS.txt)
 	@ls -lh $(DIST)/release/

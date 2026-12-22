@@ -34,7 +34,7 @@ echo $$ > "$LOCK_DIR/pid"
 CLEANED=0
 prune_unused_tmp_bins() {
     _skip="${1:-}"
-    for _b in /tmp/inkapps-bookofanswers /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-*.tmp; do
+    for _b in /tmp/inkapps-bookofanswers /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-xiaoliuren /tmp/inkapps-*.tmp; do
         [ -f "$_b" ] || continue
         [ -n "$_skip" ] && [ "$_b" = "$_skip" ] && continue
         _inuse=0

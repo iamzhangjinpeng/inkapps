@@ -1,0 +1,68 @@
+package main
+
+import "testing"
+
+func TestPixelHandShape(t *testing.T) {
+	h := BuildPixelHand()
+	if len(h.Cells) != handCols*handRows {
+		t.Fatalf("cells len = %d", len(h.Cells))
+	}
+	var fill, outline, crease int
+	for _, c := range h.Cells {
+		switch c {
+		case pxFill:
+			fill++
+		case pxOutline:
+			outline++
+		case pxCrease:
+			crease++
+		}
+	}
+	if fill < 300 || outline < 100 || crease < 6 {
+		t.Errorf("pixel hand looks empty: fill=%d outline=%d crease=%d", fill, outline, crease)
+	}
+}
+
+func TestHandNodesInsideHand(t *testing.T) {
+	h := BuildPixelHand()
+	seen := map[int]bool{}
+	for i, n := range h.Nodes {
+		c, r := int(n.X), int(n.Y)
+		if c < 0 || c >= handCols || r < 0 || r >= handRows {
+			t.Fatalf("node %d out of grid: (%.1f, %.1f)", i, n.X, n.Y)
+		}
+		// 锚点周围 1 格内必须有手掌像素，确保掌诀落在手指上而不是空白背景。
+		found := false
+		for dy := -1; dy <= 1 && !found; dy++ {
+			for dx := -1; dx <= 1 && !found; dx++ {
+				x, y := c+dx, r+dy
+				if x >= 0 && x < handCols && y >= 0 && y < handRows && h.Cells[y*handCols+x] != pxEmpty {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("node %d (%s) not on hand at (%.1f, %.1f)", i, Hexagrams[i].Key, n.X, n.Y)
+		}
+		key := c*100 + r
+		if seen[key] {
+			t.Errorf("node %d shares cell with another node", i)
+		}
+		seen[key] = true
+	}
+	// 传统掌诀方位校验：大安在食指根（左下），留连在食指指尖（左上），速喜在中指尖（中上），
+	// 赤口在无名指尖（右上），小吉在无名指根（右下），空亡在中指根（中下）。
+	daan, liulian, suxi, chikou, xiaoji, kongwang := h.Nodes[0], h.Nodes[1], h.Nodes[2], h.Nodes[3], h.Nodes[4], h.Nodes[5]
+	if !(daan.X < suxi.X && suxi.X < chikou.X) {
+		t.Error("base/tip columns do not run index < middle < ring")
+	}
+	if !(liulian.Y < daan.Y && suxi.Y < kongwang.Y && chikou.Y < xiaoji.Y) {
+		t.Error("tips should sit above bases")
+	}
+	if !(daan.Y > liulian.Y && kongwang.Y > suxi.Y && xiaoji.Y > chikou.Y) {
+		t.Error("roots should sit below tips")
+	}
+	if liulian.X != daan.X || suxi.X != kongwang.X || chikou.X != xiaoji.X {
+		t.Error("tip and root of the same finger should share a column")
+	}
+}

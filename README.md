@@ -25,7 +25,8 @@ inkapps/
 │   ├── artistwallpaper/   # 独立原生「摇滚封面」锁屏（iTunes 热门榜 + 三级歌词 + 手机扫码管理）
 │   ├── wifitransfer/      # 独立原生「无线快传」（手机扫码完整无线文件管理 + 快捷传书/传图）
 │   ├── inkclock/          # 独立原生「墨水时钟」（机械翻页时钟 + 番茄专注钟，横竖屏 + 深浅双主题）
-│   └── inkweb/            # 独立原生「墨水网页」（全屏 Chromium Web App 启动器 + 扫码配站 + 切站面板）
+│   ├── inkweb/            # 独立原生「墨水网页」（全屏 Chromium Web App 启动器 + 扫码配站 + 切站面板）
+│   └── xiaoliuren/        # 独立原生「小六壬」（像素手掌掌诀 + 月上起日/日上起时 + 农历换算 + 横竖屏）
 ├── scripts/
 │   ├── BookOfAnswers.sh   # 《答案之书》书架入口（含精装封面）
 │   ├── LocalScreensaver.sh# 《本地屏保》书架入口（含相册封面）
@@ -34,7 +35,8 @@ inkapps/
 │   ├── ArtistWallpaper.sh # 《摇滚封面》书架入口（含墨水屏音乐图标封面）
 │   ├── WiFiTransfer.sh    # 《无线快传》书架入口（含无线传输封面）
 │   ├── InkClock.sh        # 《墨水时钟》书架入口（含翻页时钟封面）
-│   └── InkWeb.sh          # 《墨水网页》书架入口（含全屏网页封面）
+│   ├── InkWeb.sh          # 《墨水网页》书架入口（含全屏网页封面）
+│   └── XiaoLiuRen.sh      # 《小六壬》书架入口（含像素手掌封面）
 └── Makefile
 ```
 
@@ -125,6 +127,18 @@ inkapps/
 - **顶部下滑快捷面板 & 手机扫码配站**：浏览期间从屏幕顶部向下滑动唤出原生控制面板（调节前光、反色深色模式、防休眠、在线切换站点、手机扫码增删排序站点，支持不可达站点并发探测提示）。
 - **防卡死与安全退出**：自动按内存选择 `lite` / `kpp_stop` 接管模式，独立监听**左下角长按 2 秒**紧急退出回书架，退出自动恢复 Kindle 原生书架、亮度、反色与休眠设置。
 
+### 9. `xiaoliuren`（小六壬 · 掌诀占卜）
+
+- **像素手掌 + 六宫定位**：用像素风左手掌心图作背景，六个掌诀按传统方位落在手指上——食指根大安、食指尖留连、中指尖速喜、无名指尖赤口、无名指根小吉、中指根空亡；吉宫实心、凶宫描边，起卦时逐格高亮跳动，落定后在对应掌诀打上「月 / 日 / 时」角标。
+- **算法与原项目完全一致**：移植自 [cyber_taoist](https://github.com/iamzhangjinpeng/cyber_taoist)（月上起日、日上起时，1 停在原地，超过 6 按六循环，输入 1~1000），单测覆盖原项目全部用例与 1~12 月 × 1~30 日 × 1~12 时的逐格手工对照。
+- **农历自动换算**：内置 1900–2100 年农历表（与原项目浏览器 Intl 中国历法逐日校验一致），按设备本地时间把「月 / 日 / 时辰」填入三个数字框；支持 -1 天 / +1 天 / 回到此刻。
+- **触屏数字键盘**：点任意数字框弹出大号按键面板（数字、退格、清空、确定），无需实体键盘；「重新来过」随时打断起卦。
+- **全屏横竖屏**：默认竖屏铺满整个屏幕，右上角菜单可切换横屏（旋转 90° 并记住设置）；3 分钟无操作、按电源键或在菜单里点「退出回书架」安全退出。
+
+| 竖屏起卦结果 | 横屏起卦结果（全屏铺满） | 触屏数字键盘 |
+| :---: | :---: | :---: |
+| <img src="docs/images/xiaoliuren-result.png" width="220" alt="小六壬竖屏起卦结果" /> | <img src="docs/images/xiaoliuren-landscape.png" width="280" alt="小六壬横屏起卦结果" /> | <img src="docs/images/xiaoliuren-keypad.png" width="220" alt="小六壬数字键盘" /> |
+
 ## 安装与更新
 
 ### 首次安装（免命令行拖拽，适合所有用户）
@@ -140,6 +154,7 @@ inkapps/
    - `WiFiTransfer.zip` — 「无线快传」
    - `InkClock.zip` — 「墨水时钟」
    - `InkWeb.zip` — 「墨水网页」
+   - `XiaoLiuRen.zip` — 「小六壬」
 2. 解压后可看到 `inkapps`（内含 `inkapps/bin/<应用二进制>`）和 `documents`（内含书架启动脚本 `*.sh`）两个文件夹；
 3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹拖进 Kindle U 盘根目录：
    - **Windows**：提示合并文件夹时选「是」，提示同名文件时选「替换目标中的文件」；
@@ -157,7 +172,7 @@ inkapps/
   4. **屏保类应用特别说明**（「本地屏保」「单向历」「ONE壁纸」「摇滚封面」）：如果你此前已开启旧版锁屏守护进程，更新后只需在书架打开对应应用，点菜单里的**「开启」**一次，程序会自动检测到二进制已更新并无缝热重启后台守护进程（无需先点「关闭恢复原生」）。
 - **开发者（命令行一键更新）**：
   ```sh
-  # 拉取最新代码并一次性更新全部 8 个应用
+  # 拉取最新代码并一次性更新全部 9 个应用
   git pull && make deploy-all KINDLE=/Volumes/Kindle
 
   # 或只更新指定应用（例如墨水网页 + 摇滚封面）
@@ -173,7 +188,7 @@ make preview
 # 2. 交叉编译全部 Kindle ARM 静态单文件（dist/）
 make build-all
 
-# 3. 本地打包 8 个独立拖拽安装包（dist/release/*.zip）
+# 3. 本地打包 9 个独立拖拽安装包（dist/release/*.zip）
 make release-zips
 
 # 4. USB 连接 Kindle 后按需独立部署（或 make deploy-all 一键全部部署）
@@ -185,6 +200,7 @@ make deploy-artistwallpaper KINDLE=/Volumes/Kindle # 部署《摇滚封面》
 make deploy-wifitransfer KINDLE=/Volumes/Kindle    # 部署《无线快传》
 make deploy-inkclock KINDLE=/Volumes/Kindle        # 部署《墨水时钟》
 make deploy-inkweb KINDLE=/Volumes/Kindle          # 部署《墨水网页》
+make deploy-xiaoliuren KINDLE=/Volumes/Kindle      # 部署《小六壬》
 ```
 
 ### 问题排查与反馈
