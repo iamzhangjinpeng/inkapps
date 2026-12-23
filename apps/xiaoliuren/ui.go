@@ -931,26 +931,22 @@ func (p *painter) drawSettings(v *ViewState, layout *ScreenLayout) []HitRegion {
 
 // ---------------------------------------------------------------- 书架封面
 
-// RenderCoverIcon 绘制 600×900 的书架封面：墨色底 + 星露谷/开罗风像素手掌 + 书名。
+// RenderCoverIcon 绘制 600×900 的书架封面：浅纸色底 + 深色像素手掌与掌诀 + 书名，与其他应用风格统一。
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
-		bgCover   uint8 = 0x18
-		light     uint8 = 0xF4
-		mid       uint8 = 0xB8
-		subtle    uint8 = 0x88
-		handFill  uint8 = 0xE9
-		handLine  uint8 = 0x18
-		handShade uint8 = 0x92
-		handHi    uint8 = 0xFC
+		bgCanvas   uint8 = 0xF4
+		cardBorder uint8 = 0xC8
+		titleBlack uint8 = 0x11
+		subGray    uint8 = 0x55
+		footGray   uint8 = 0x66
 	)
-	c := ui.NewCanvas(w, h, bgCover)
+	c := ui.NewCanvas(w, h, bgCanvas)
 
-	// 细像素边框
-	m := w * 7 / 100
-	c.FillRect(m, m, w-2*m, h-2*m, 0x55)
-	c.FillRect(m+3, m+3, w-2*m-6, h-2*m-6, bgCover)
+	// 统一浅纸色卡片圆角细边框
+	margin := maxInt(6, w*14/600)
+	c.StrokeRoundedRect(margin, margin, w-2*margin, h-2*margin, w*12/600, maxInt(1, w/300), cardBorder, bgCanvas)
 
-	// 像素手掌
+	// 像素手掌（深色描边，与主界面一致）
 	cell := w / 66
 	if cell*handRows > h*50/100 {
 		cell = h * 50 / 100 / handRows
@@ -960,13 +956,13 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	}
 	ox := (w - handCols*cell) / 2
 	oy := h * 9 / 100
-	drawPixelHandCover(c, ox, oy, cell, handArt, handFill, handLine, handShade, handHi)
+	DrawPixelHand(c, ox, oy, cell, handArt)
 
-	// 与主界面一致，在手指对应位置叠加六个掌诀标签；暗底封面给吉宫加浅色描边以提升对比度。
+	// 与主界面一致，在手指对应位置叠加六个掌诀标签
 	coverPainter := &painter{fb: fb, c: c, w: w, h: h}
 	for i, hex := range Hexagrams {
 		anchor := handArt.Nodes[i]
-		coverPainter.drawHandNodeBorder(hex, float64(ox)+anchor.X*float64(cell), float64(oy)+anchor.Y*float64(cell), cell, nodeNormal, handFill)
+		coverPainter.drawHandNode(hex, float64(ox)+anchor.X*float64(cell), float64(oy)+anchor.Y*float64(cell), cell, nodeNormal)
 	}
 
 	// 书名
@@ -974,20 +970,20 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	title := "小六壬"
 	tw := ui.MeasureString(titleFace, title)
 	titleY := h * 62 / 100
-	c.DrawText(titleFace, title, (w-tw)/2, titleY, light, 2)
+	c.DrawText(titleFace, title, (w-tw)/2, titleY, titleBlack, 2)
 
 	subFace := ui.MustFace(fb, ui.FontSans, w*44/1000)
 	sub := "掌 上 起 卦 · 落 子 无 悔"
 	sw := ui.MeasureString(subFace, sub)
-	c.DrawText(subFace, sub, (w-sw)/2, titleY+titleFace.Metrics().Height.Ceil()+h*1/100, mid, 1)
+	c.DrawText(subFace, sub, (w-sw)/2, titleY+titleFace.Metrics().Height.Ceil()+h*1/100, subGray, 1)
 
 	divY := h * 83 / 100
-	c.DrawHLine(w*28/100, divY, w*44/100, 2, 0x55)
+	c.DrawHLine(w*28/100, divY, w*44/100, 2, cardBorder)
 
 	footFace := ui.MustFace(fb, ui.FontSans, w*38/1000)
 	foot := "CYBER TAOIST · XIAOLIUREN"
 	fw := ui.MeasureString(footFace, foot)
-	c.DrawText(footFace, foot, (w-fw)/2, h*88/100, subtle, 0)
+	c.DrawText(footFace, foot, (w-fw)/2, h*88/100, footGray, 0)
 	return c
 }
 

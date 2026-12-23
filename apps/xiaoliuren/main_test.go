@@ -472,7 +472,7 @@ func TestRenderCoverIcon(t *testing.T) {
 	drawn := 0
 	for y := 0; y < c.Height(); y++ {
 		for x := 0; x < c.Width(); x++ {
-			if c.Img.GrayAt(x, y).Y != 0x18 {
+			if c.Img.GrayAt(x, y).Y != 0xF4 {
 				drawn++
 			}
 		}

@@ -586,15 +586,15 @@ func mustFace(fb *ui.FontBook, role ui.FontRole, px int) font.Face {
 	return face
 }
 
-// RenderCoverIcon draws a classic centered dark hardcover "答案之书" book cover for the Kindle bookshelf.
+// RenderCoverIcon draws a classic centered light-paper "答案之书" book cover with dark ink for the Kindle bookshelf.
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
-		bgCover    uint8 = 0x1A
-		frameOuter uint8 = 0xD8
-		frameInner uint8 = 0x80
-		textBright uint8 = 0xFF
-		textMuted  uint8 = 0xBB
-		textSubtle uint8 = 0x88
+		bgCover    uint8 = 0xF4
+		frameOuter uint8 = 0x16
+		frameInner uint8 = 0x88
+		textBright uint8 = 0x11
+		textMuted  uint8 = 0x55
+		textSubtle uint8 = 0x66
 	)
 
 	c := ui.NewCanvas(w, h, bgCover)
