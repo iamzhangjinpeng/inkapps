@@ -958,6 +958,13 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	oy := h * 9 / 100
 	drawPixelHandCover(c, ox, oy, cell, handArt, handFill, handLine, handShade, handHi)
 
+	// 与主界面一致，在手指对应位置叠加六个掌诀标签。
+	coverPainter := &painter{fb: fb, c: c, w: w, h: h}
+	for i, hex := range Hexagrams {
+		anchor := handArt.Nodes[i]
+		coverPainter.drawHandNode(hex, float64(ox)+anchor.X*float64(cell), float64(oy)+anchor.Y*float64(cell), cell, nodeNormal)
+	}
+
 	// 书名
 	titleFace := ui.MustFace(fb, ui.FontSerif, w*16/100)
 	title := "小六壬"
