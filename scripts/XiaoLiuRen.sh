@@ -15,7 +15,7 @@ LOG_FILE="$DATA_DIR/run.log"
 
 mkdir -p "$DATA_DIR" 2>/dev/null || true
 
-# 判断 pid 是否真的是本应用的运行实例：/proc/<pid>/exe 可读时校验路径，避免 PID 复用误判。
+# 判断 pid 是否真的是本应用的运行实例：先校验 /proc/<pid>/exe，再兼容启动拷贝窗口期的壳脚本 cmdline，避免 PID 复用误判。
 is_app_process() {
     _pid="$1"
     [ -n "$_pid" ] || return 1
@@ -25,8 +25,12 @@ is_app_process() {
     [ -z "$_exe" ] && return 0
     case "$_exe" in
         "$BIN_RUN"|"$BIN_RUN (deleted)") return 0 ;;
-        *) return 1 ;;
     esac
+    _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null || true)
+    case "$_cmd" in
+        *XiaoLiuRen.sh*) return 0 ;;
+    esac
+    return 1
 }
 
 # Single-instance guard
@@ -101,4 +105,5 @@ fi
 export GOGC=50 GOMEMLIMIT=64MiB
 "$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1 &
 CHILD_PID=$!
+echo "$CHILD_PID" > "$LOCK_DIR/pid"
 wait "$CHILD_PID"
