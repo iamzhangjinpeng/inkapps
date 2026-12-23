@@ -439,6 +439,10 @@ const (
 func handNodeHiPad(cell int) int { return maxInt(1, cell/4) }
 
 func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nodeState) {
+	p.drawHandNodeBorder(hex, cx, cy, cell, state, grayInk)
+}
+
+func (p *painter) drawHandNodeBorder(hex Hexagram, cx, cy float64, cell int, state nodeState, goodBorder uint8) {
 	w := int(math.Round(nodeBoxW * float64(cell)))
 	h := int(math.Round(nodeBoxH * float64(cell)))
 	x := int(math.Round(cx)) - w/2
@@ -449,7 +453,7 @@ func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nod
 	good := hex.Tone == ToneGood
 	fill := grayInk
 	textGray := grayPaper
-	borderGray := grayInk
+	borderGray := goodBorder
 
 	switch state {
 	case nodeDim:
@@ -958,11 +962,11 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	oy := h * 9 / 100
 	drawPixelHandCover(c, ox, oy, cell, handArt, handFill, handLine, handShade, handHi)
 
-	// 与主界面一致，在手指对应位置叠加六个掌诀标签。
+	// 与主界面一致，在手指对应位置叠加六个掌诀标签；暗底封面给吉宫加浅色描边以提升对比度。
 	coverPainter := &painter{fb: fb, c: c, w: w, h: h}
 	for i, hex := range Hexagrams {
 		anchor := handArt.Nodes[i]
-		coverPainter.drawHandNode(hex, float64(ox)+anchor.X*float64(cell), float64(oy)+anchor.Y*float64(cell), cell, nodeNormal)
+		coverPainter.drawHandNodeBorder(hex, float64(ox)+anchor.X*float64(cell), float64(oy)+anchor.Y*float64(cell), cell, nodeNormal, handFill)
 	}
 
 	// 书名
