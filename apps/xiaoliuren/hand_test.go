@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestPixelHandShape(t *testing.T) {
 	for y, row := range handSprite {
@@ -12,7 +15,7 @@ func TestPixelHandShape(t *testing.T) {
 	if len(h.Cells) != handCols*handRows {
 		t.Fatalf("cells len = %d", len(h.Cells))
 	}
-	var fill, outline, crease int
+	var fill, outline, crease, highlight int
 	for _, c := range h.Cells {
 		switch c {
 		case pxFill:
@@ -21,10 +24,15 @@ func TestPixelHandShape(t *testing.T) {
 			outline++
 		case pxCrease:
 			crease++
+		case pxHighlight:
+			highlight++
 		}
 	}
 	if fill < 300 || outline < 100 || crease < 6 {
 		t.Errorf("pixel hand looks empty: fill=%d outline=%d crease=%d", fill, outline, crease)
+	}
+	if highlight != 4 {
+		t.Errorf("highlight cells = %d, want 4", highlight)
 	}
 }
 
@@ -71,6 +79,48 @@ func TestHandNodesInsideHand(t *testing.T) {
 	for _, pair := range [][2]float64{{liulian.X, daan.X}, {suxi.X, kongwang.X}, {chikou.X, xiaoji.X}} {
 		if d := pair[0] - pair[1]; d < -5 || d > 5 {
 			t.Errorf("tip and root of the same finger drifted too far: %.1f", d)
+		}
+	}
+}
+
+func TestHandNodeBoxesDoNotOverlap(t *testing.T) {
+	type rect struct{ x0, y0, x1, y1 int }
+	makeRect := func(cx, cy float64, cell int, highlight bool) rect {
+		w := int(math.Round(nodeBoxW * float64(cell)))
+		h := int(math.Round(nodeBoxH * float64(cell)))
+		x := int(math.Round(cx)) - w/2
+		y := int(math.Round(cy)) - h/2
+		if highlight {
+			pad := handNodeHiPad(cell)
+			x -= 2 * pad
+			y -= 2 * pad
+			w += 4 * pad
+			h += 4 * pad
+		}
+		return rect{x, y, x + w, y + h}
+	}
+	intersects := func(a, b rect) bool {
+		return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+	}
+	h := BuildPixelHand()
+	for _, cell := range []int{3, 4, 5, 6} {
+		base := make([]rect, len(h.Nodes))
+		for i, n := range h.Nodes {
+			base[i] = makeRect(n.X*float64(cell), n.Y*float64(cell), cell, false)
+		}
+		for i := range h.Nodes {
+			for j := i + 1; j < len(h.Nodes); j++ {
+				if intersects(base[i], base[j]) {
+					t.Errorf("cell %d: node %d overlaps node %d", cell, i, j)
+				}
+			}
+			// 落宫高亮外圈也不能压到相邻掌诀的方框。
+			hi := makeRect(h.Nodes[i].X*float64(cell), h.Nodes[i].Y*float64(cell), cell, true)
+			for j := range h.Nodes {
+				if i != j && intersects(hi, base[j]) {
+					t.Errorf("cell %d: highlighted node %d overlaps node %d", cell, i, j)
+				}
+			}
 		}
 	}
 }

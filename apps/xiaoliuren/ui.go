@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"strings"
 	"time"
 
 	"golang.org/x/image/font"
@@ -26,7 +25,6 @@ const (
 
 // 命中动作标识。
 const (
-	actMenu          = "menu"
 	actField         = "field:"
 	actCast          = "cast"
 	actReset         = "reset"
@@ -126,6 +124,8 @@ func RenderScreen(fb *ui.FontBook, w, h int, v *ViewState) *ScreenLayout {
 	}
 
 	if v.ShowSettings {
+		layout.Hits = nil
+		layout.PanelRect = image.Rectangle{}
 		layout.SettingsHits = p.drawSettings(v, layout)
 	} else if v.Editing {
 		layout.Hits = p.drawEditSheet(v, layout)
@@ -245,7 +245,7 @@ func (p *painter) renderPortrait(v *ViewState, layout *ScreenLayout) {
 	p.drawHand(v, handOX, handOY, cell)
 
 	// 状态/提示行
-	p.drawStatus(v, p.w/2, p.d(360))
+	p.drawStatus(v, p.w/2, p.d(360), contentW)
 
 	// 点状分割线
 	p.drawDitherHLine(margin, p.d(378), contentW)
@@ -257,13 +257,13 @@ func (p *painter) renderPortrait(v *ViewState, layout *ScreenLayout) {
 	p.drawInputFieldsWithLabels(v, layout, margin, p.d(471), contentW, p.d(40))
 
 	// 农历信息与四枚时间按钮
-	p.drawTimeInfo(v, p.w/2, p.d(539))
-	p.drawTimeButtons(v, layout, margin, p.d(557), contentW, p.d(28))
+	p.drawTimeInfo(v, p.w/2, p.d(535), contentW)
+	p.drawTimeButtons(v, layout, margin, p.d(553), contentW, p.d(28))
 
 	// 底部主次操作按钮
-	p.drawActions(v, layout, margin, p.d(594), contentW, p.d(34))
+	p.drawActions(v, layout, margin, p.d(588), contentW, p.d(34))
 
-	p.drawFooterHint(p.w/2, p.d(634))
+	p.drawFooterHint(p.w/2, p.d(628))
 }
 
 // ---------------------------------------------------------------- 横屏布局
@@ -299,7 +299,7 @@ func (p *painter) renderLandscape(v *ViewState, layout *ScreenLayout) {
 	handOY := ornTop + (ornBot-ornTop-handRows*cell)/2
 	p.drawHand(v, handOX, handOY, cell)
 
-	p.drawStatus(v, leftW/2, p.h-p.d(26))
+	p.drawStatus(v, leftW/2, p.h-p.d(26), leftW-2*p.d(22))
 
 	// 中缝竖向点线
 	p.drawDitherVLine(leftW, p.d(20), p.h-p.d(40))
@@ -324,7 +324,7 @@ func (p *painter) renderLandscape(v *ViewState, layout *ScreenLayout) {
 	p.drawInputFieldsWithLabels(v, layout, x0, p.d(198), cw, p.d(56))
 
 	// 农历与四枚时间按钮
-	p.drawTimeInfo(v, x0+cw/2, p.d(286))
+	p.drawTimeInfo(v, x0+cw/2, p.d(286), cw)
 	p.drawTimeButtons(v, layout, x0, p.d(308), cw, p.d(36))
 
 	// 主次操作按钮
@@ -354,7 +354,7 @@ func (p *painter) drawTopBar(layout *ScreenLayout, x, y, w int, titleDP, subDP f
 	p.c.FillRect(x, lineY, w, maxInt(2, p.d(1.5)), grayInk)
 }
 
-func (p *painter) drawStatus(v *ViewState, cx, y int) {
+func (p *painter) drawStatus(v *ViewState, cx, y, maxW int) {
 	var text string
 	gray := grayMuted
 	bold := 0
@@ -375,8 +375,32 @@ func (p *painter) drawStatus(v *ViewState, cx, y int) {
 		return
 	}
 	face := p.face(ui.FontSans, 10)
+	text = fitTextWidth(face, text, maxW)
 	w := ui.MeasureString(face, text)
 	p.c.DrawText(face, text, cx-w/2, y, gray, bold)
+}
+
+// fitTextWidth 在文本超出 maxW 时按字符截断并追加省略号，保证单行文案不越界。
+func fitTextWidth(face font.Face, text string, maxW int) string {
+	if maxW <= 0 || ui.MeasureString(face, text) <= maxW {
+		return text
+	}
+	ellipsis := "…"
+	ellW := ui.MeasureString(face, ellipsis)
+	if ellW > maxW {
+		return ""
+	}
+	runes := []rune(text)
+	lo, hi := 0, len(runes)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if ui.MeasureString(face, string(runes[:mid]))+ellW <= maxW {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return string(runes[:lo]) + ellipsis
 }
 
 func (p *painter) drawHand(v *ViewState, ox, oy, cell int) {
@@ -407,9 +431,16 @@ const (
 	nodeCurrent
 )
 
+const (
+	nodeBoxW = 9.2
+	nodeBoxH = 5.8
+)
+
+func handNodeHiPad(cell int) int { return maxInt(2, cell/2) }
+
 func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nodeState) {
-	w := int(math.Round(10.6 * float64(cell)))
-	h := int(math.Round(5.8 * float64(cell)))
+	w := int(math.Round(nodeBoxW * float64(cell)))
+	h := int(math.Round(nodeBoxH * float64(cell)))
 	x := int(math.Round(cx)) - w/2
 	y := int(math.Round(cy)) - h/2
 	border := maxInt(2, cell/2)
@@ -433,8 +464,8 @@ func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nod
 		}
 		shadow = 0
 	case nodeCurrent:
-		pad := maxInt(2, cell/2)
-		ring := maxInt(2, cell/2)
+		pad := handNodeHiPad(cell)
+		ring := handNodeHiPad(cell)
 		p.c.FillRect(x-pad-ring, y-pad-ring, w+2*(pad+ring), h+2*(pad+ring), grayInk)
 		p.c.FillRect(x-pad, y-pad, w+2*pad, h+2*pad, grayPaper)
 		if !good {
@@ -483,9 +514,9 @@ func (p *painter) drawResultChips(v *ViewState, x, y, w, h int) {
 
 	for i := 0; i < 3; i++ {
 		cx := x + i*(colW+gap)
-		has := i < len(v.Results)
+		has := i < len(v.Results) && v.Results[i] >= 0 && v.Results[i] < NumHexagrams
 		var hex Hexagram
-		if has && v.Results[i] >= 0 && v.Results[i] < NumHexagrams {
+		if has {
 			hex = Hexagrams[v.Results[i]]
 		}
 		good := has && hex.Tone == ToneGood
@@ -581,7 +612,7 @@ func (p *painter) drawInputFieldsWithLabels(v *ViewState, layout *ScreenLayout, 
 	}
 }
 
-func (p *painter) drawTimeInfo(v *ViewState, cx, y int) {
+func (p *painter) drawTimeInfo(v *ViewState, cx, y, maxW int) {
 	face := p.face(ui.FontSans, 9.5)
 	anchor := v.TimeAnchor
 	if anchor.IsZero() {
@@ -589,11 +620,11 @@ func (p *painter) drawTimeInfo(v *ViewState, cx, y int) {
 	}
 	text := anchor.Format("2006-01-02 15:04")
 	if lr, err := LunarFromDate(anchor); err == nil {
-		text += fmt.Sprintf(" · 农历%s%s月%s %s时", map[bool]string{true: "闰", false: ""}[lr.Leap],
-			strings.TrimSuffix(LunarMonthLabel(lr.Month), "月"), lunarDayLabel(lr.Day), ShichenNames[lr.Shichen-1])
+		text += fmt.Sprintf(" · 农历%s%s %s时", LunarMonthText(lr), lunarDayLabel(lr.Day), ShichenNames[lr.Shichen-1])
 	} else {
 		text += " · 农历仅支持 1900–2100 年"
 	}
+	text = fitTextWidth(face, text, maxW)
 	tw := ui.MeasureString(face, text)
 	p.c.DrawText(face, text, cx-tw/2, y, grayMuted, 0)
 }
@@ -703,7 +734,7 @@ func (p *painter) drawEditSheet(v *ViewState, layout *ScreenLayout) []HitRegion 
 	sheetW := p.w - 2*dx
 	dx = (p.w - sheetW) / 2
 	sheetTop := p.h - p.d(268)
-	sheetBottom := p.h - p.d(6)
+	sheetBottom := p.h - p.d(10)
 
 	p.drawPixelBox(dx, sheetTop, sheetW, sheetBottom-sheetTop, maxInt(3, p.d(2)), maxInt(4, p.d(4)), grayPaper, grayInk, false)
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -350,12 +351,15 @@ func TestRenderLayoutFitsAcrossResolutions(t *testing.T) {
 		if bad := hitsInside(r.Hits, bounds); bad != "" {
 			t.Errorf("%dx%d idle hit outside canvas: %s", w, h, bad)
 		}
-		// 底部一行不应有任何内容，确保底部提示文字不被裁切。
+		// 底部两行不应有任何内容，确保底部提示文字和投影留有余量。
 		img := r.Canvas.Img
-		for x := 0; x < w; x++ {
-			if img.GrayAt(x, h-1).Y != grayPaper {
-				t.Errorf("%dx%d idle content touches bottom row at x=%d", w, h, x)
-				break
+		for y := h - 2; y < h; y++ {
+			for x := 0; x < w; x++ {
+				if img.GrayAt(x, y).Y != grayPaper {
+					t.Errorf("%dx%d idle content touches bottom margin at (%d,%d)", w, h, x, y)
+					y = h
+					break
+				}
 			}
 		}
 
@@ -370,6 +374,16 @@ func TestRenderLayoutFitsAcrossResolutions(t *testing.T) {
 		if bad := hitsInside(re.Hits, bounds); bad != "" {
 			t.Errorf("%dx%d keypad hit outside canvas: %s", w, h, bad)
 		}
+		rimg := re.Canvas.Img
+		for y := h - 2; y < h; y++ {
+			for x := 0; x < w; x++ {
+				if rimg.GrayAt(x, y).Y != grayPaper {
+					t.Errorf("%dx%d keypad touches bottom margin at (%d,%d)", w, h, x, y)
+					y = h
+					break
+				}
+			}
+		}
 
 		settings := base
 		settings.ShowSettings = true
@@ -377,8 +391,30 @@ func TestRenderLayoutFitsAcrossResolutions(t *testing.T) {
 		if len(rs.SettingsHits) == 0 {
 			t.Errorf("%dx%d settings has no hits", w, h)
 		}
+		if len(rs.Hits) != 0 {
+			t.Errorf("%dx%d settings should clear base hits, got %d", w, h, len(rs.Hits))
+		}
 		if bad := hitsInside(rs.SettingsHits, bounds); bad != "" {
 			t.Errorf("%dx%d settings hit outside canvas: %s", w, h, bad)
+		}
+
+		running := base
+		running.Running = true
+		running.Current = 2
+		running.Results = []int{2}
+		running.Status = "第 4 / 9 步 · 速喜"
+		rr := RenderScreen(fb, w, h, &running)
+		if bad := hitsInside(rr.Hits, bounds); bad != "" {
+			t.Errorf("%dx%d running hit outside canvas: %s", w, h, bad)
+		}
+
+		result := base
+		result.Current = 1
+		result.Results = []int{2, 0, 1}
+		result.Status = "起卦结果：速喜、大安、留连"
+		rres := RenderScreen(fb, w, h, &result)
+		if bad := hitsInside(rres.Hits, bounds); bad != "" {
+			t.Errorf("%dx%d result hit outside canvas: %s", w, h, bad)
 		}
 	}
 }
@@ -394,6 +430,25 @@ func TestRenderScreenLunarOutOfRange(t *testing.T) {
 		r := RenderScreen(fb, 480, 648, &v)
 		if r == nil || r.Canvas == nil {
 			t.Fatalf("year %d render returned nil", y)
+		}
+	}
+}
+
+func TestLandscapeTimeInfoStaysInsideColumn(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	// 闰月文案最长，检查右栏时间信息不会越过右边距。
+	v := ViewState{Current: -1, EditField: -1, TimeAnchor: time.Date(2033, 12, 22, 12, 0, 0, 0, time.Local)}
+	r := RenderScreen(fb, 648, 480, &v)
+	img := r.Canvas.Img
+	for y := 280; y < 302; y++ {
+		for x := 627; x < 648; x++ {
+			if img.GrayAt(x, y).Y < 0x80 {
+				t.Fatalf("time info ink outside column at (%d,%d)", x, y)
+			}
 		}
 	}
 }
@@ -419,4 +474,78 @@ func TestRenderCoverIcon(t *testing.T) {
 	if drawn < 1000 {
 		t.Fatalf("cover looks empty: %d non-bg pixels", drawn)
 	}
+}
+
+func TestFitTextWidth(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	face := ui.MustFace(fb, ui.FontSans, 10)
+	short := "起卦结果"
+	if got := fitTextWidth(face, short, 200); got != short {
+		t.Fatalf("short text changed: %q", got)
+	}
+	long := "农历换算支持 1900–2100 年（1900-01-31 至 2100-12-31），1800 年超出范围"
+	got := fitTextWidth(face, long, 268)
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("long text not truncated: %q", got)
+	}
+	if w := ui.MeasureString(face, got); w > 268 {
+		t.Fatalf("truncated text width %d > 268: %q", w, got)
+	}
+	if got := fitTextWidth(face, long, 3); got != "" {
+		t.Fatalf("tiny width should return empty, got %q", got)
+	}
+}
+
+func TestLandscapeStatusStaysInsideColumn(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	v := ViewState{
+		Current: -1, EditField: -1, TimeAnchor: time.Now(), Orient: OrientLandscape,
+		Message: "农历换算支持 1900–2100 年（1900-01-31 至 2100-12-31），1800 年超出范围",
+	}
+	r := RenderScreen(fb, 648, 480, &v)
+	img := r.Canvas.Img
+	// 状态栏 y≈454..468，可用横向范围 x=22..290（左栏 312 减去两侧 22dp 边距）。
+	inkInside, inkOutside := 0, 0
+	for y := 450; y < 470; y++ {
+		for x := 0; x < 312; x++ {
+			if img.GrayAt(x, y).Y < 0x80 {
+				if x >= 22 && x <= 290 {
+					inkInside++
+				} else {
+					inkOutside++
+				}
+			}
+		}
+	}
+	if inkInside == 0 {
+		t.Error("status text missing")
+	}
+	if inkOutside != 0 {
+		t.Errorf("status ink outside safe area: %d px", inkOutside)
+	}
+}
+
+func TestLunarNoticeAndInvalidResultsRender(t *testing.T) {
+	if got := lunarNotice(LunarResult{Month: 11, Day: 14, Shichen: 7}); got != "农历冬月十四 午时（11 / 14 / 7）" {
+		t.Errorf("lunarNotice = %q", got)
+	}
+	if got := lunarNotice(LunarResult{Month: 2, Day: 1, Shichen: 6, Leap: true}); got != "农历闰二月初一 巳时（2 / 1 / 6）" {
+		t.Errorf("leap lunarNotice = %q", got)
+	}
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	// 非法落宫下标不应 panic，也不应渲染成有效掌诀卡片。
+	v := ViewState{Current: -1, EditField: -1, TimeAnchor: time.Now(), Results: []int{-1, 0, 99}}
+	RenderScreen(fb, 480, 648, &v)
 }

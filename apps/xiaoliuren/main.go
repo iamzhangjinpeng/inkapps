@@ -567,11 +567,7 @@ drainInit:
 
 // lunarNotice 生成「农历→数字」成功后的状态提示文案。
 func lunarNotice(lr LunarResult) string {
-	leap := ""
-	if lr.Leap {
-		leap = "闰"
-	}
-	return fmt.Sprintf("农历%s%d月%d日 %s时（%d / %d / %d）", leap, lr.Month, lr.Day,
+	return fmt.Sprintf("农历%s%s %s时（%d / %d / %d）", LunarMonthText(lr), lunarDayLabel(lr.Day),
 		ShichenNames[lr.Shichen-1], lr.Month, lr.Day, lr.Shichen)
 }
 

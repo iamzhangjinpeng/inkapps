@@ -91,7 +91,7 @@ func HourToShichen(hour int) int {
 	return ((hour+1)/2)%12 + 1
 }
 
-// LunarMonthLabel 农历月份的中文写法（沿用原项目提示里的写法：正月、冬月、腊月）。
+// LunarMonthLabel 农历月份的中文写法（正月、冬月、腊月）。
 func LunarMonthLabel(month int) string {
 	names := [13]string{"", "正月", "二月", "三月", "四月", "五月", "六月",
 		"七月", "八月", "九月", "十月", "冬月", "腊月"}
@@ -99,6 +99,18 @@ func LunarMonthLabel(month int) string {
 		return ""
 	}
 	return names[month]
+}
+
+// LunarMonthText 带闰月前缀的农历月份写法，例如「冬月」「闰二月」。
+func LunarMonthText(lr LunarResult) string {
+	label := LunarMonthLabel(lr.Month)
+	if label == "" {
+		return ""
+	}
+	if lr.Leap {
+		return "闰" + label
+	}
+	return label
 }
 
 // LunarFromDate 阳历时间 → 农历数字（按本地时区的年月日时分）。
@@ -112,7 +124,7 @@ func LunarFromDate(date time.Time) (LunarResult, error) {
 	dayStart := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	offset := int(dayStart.Sub(lunarBaseDate) / (24 * time.Hour))
 	if offset < 0 || dayStart.After(lunarMaxDate) {
-		return LunarResult{}, fmt.Errorf("农历换算支持 %d–%d 年（1900-01-31 至 2100-12-31），%d 年超出范围", lunarMinYear, lunarMaxYear, y)
+		return LunarResult{}, fmt.Errorf("农历仅支持 %d–%d 年（当前 %d 年）", lunarMinYear, lunarMaxYear, y)
 	}
 
 	idx := 0
@@ -121,7 +133,7 @@ func LunarFromDate(date time.Time) (LunarResult, error) {
 		idx++
 	}
 	if idx >= len(lunarYearInfo) {
-		return LunarResult{}, fmt.Errorf("农历换算支持 %d–%d 年，%d 年超出范围", lunarMinYear, lunarMaxYear, y)
+		return LunarResult{}, fmt.Errorf("农历换算超出支持范围（%d 年）", y)
 	}
 
 	info := lunarYearInfo[idx]

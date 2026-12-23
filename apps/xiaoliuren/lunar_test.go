@@ -70,6 +70,15 @@ func TestLunarFormatting(t *testing.T) {
 	if LunarMonthLabel(0) != "" || LunarMonthLabel(13) != "" {
 		t.Error("invalid month should give empty label")
 	}
+	if got := LunarMonthText(LunarResult{Month: 11}); got != "冬月" {
+		t.Errorf("LunarMonthText(11) = %q", got)
+	}
+	if got := LunarMonthText(LunarResult{Month: 2, Leap: true}); got != "闰二月" {
+		t.Errorf("LunarMonthText(leap 2) = %q", got)
+	}
+	if got := LunarMonthText(LunarResult{Month: 0}); got != "" {
+		t.Errorf("LunarMonthText(0) = %q", got)
+	}
 	if ShichenNames[0] != "子" || ShichenNames[11] != "亥" {
 		t.Errorf("unexpected shichen names: %v", ShichenNames)
 	}
