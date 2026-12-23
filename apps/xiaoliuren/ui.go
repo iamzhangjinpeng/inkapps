@@ -432,19 +432,19 @@ const (
 )
 
 const (
-	nodeBoxW = 9.2
-	nodeBoxH = 5.8
+	nodeBoxW = 4.0
+	nodeBoxH = 7.4
 )
 
-func handNodeHiPad(cell int) int { return maxInt(2, cell/2) }
+func handNodeHiPad(cell int) int { return maxInt(1, cell/4) }
 
 func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nodeState) {
 	w := int(math.Round(nodeBoxW * float64(cell)))
 	h := int(math.Round(nodeBoxH * float64(cell)))
 	x := int(math.Round(cx)) - w/2
 	y := int(math.Round(cy)) - h/2
-	border := maxInt(2, cell/2)
-	shadow := maxInt(2, cell/2)
+	border := maxInt(1, cell/4)
+	shadow := maxInt(1, cell/4)
 
 	good := hex.Tone == ToneGood
 	fill := grayInk
@@ -489,14 +489,28 @@ func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nod
 		p.c.FillRect(x+border, y+border, w-2*border, h-2*border, fill)
 	}
 
-	fontPx := int(math.Round(float64(h) * 0.62))
+	// 竖排双字，贴合四指并拢的传统掌诀形态，避免横向溢出指缝。
+	runes := []rune(hex.Key)
+	innerH := h - 2*border
+	innerW := w - 2*border
+	fontPx := int(math.Round(math.Min(float64(innerW)*0.82, float64(innerH)*0.44)))
 	if fontPx < 10 {
 		fontPx = 10
 	}
 	face := p.facePx(ui.FontSerif, fontPx)
+	chH := face.Metrics().Height.Ceil()
+	if len(runes) == 2 {
+		gap := maxInt(0, (innerH-2*chH)/3)
+		topY := y + border + (innerH-(2*chH+gap))/2
+		for i, r := range runes {
+			s := string(r)
+			tw := ui.MeasureString(face, s)
+			p.c.DrawText(face, s, int(math.Round(cx))-tw/2, topY+i*(chH+gap), textGray, 2)
+		}
+		return
+	}
 	tw := ui.MeasureString(face, hex.Key)
-	th := face.Metrics().Height.Ceil()
-	p.c.DrawText(face, hex.Key, int(math.Round(cx))-tw/2, int(math.Round(cy))-th/2, textGray, 2)
+	p.c.DrawText(face, hex.Key, int(math.Round(cx))-tw/2, int(math.Round(cy))-chH/2, textGray, 2)
 }
 
 func (p *painter) drawResultChips(v *ViewState, x, y, w, h int) {
