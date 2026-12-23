@@ -30,7 +30,15 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 echo $$ > "$LOCK_DIR/pid"
 
+CHILD_PID=""
+CLEANED=0
 cleanup() {
+    [ "$CLEANED" = "1" ] && return
+    CLEANED=1
+    if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+    fi
     rm -f "$BIN_RUN" "$BIN_RUN.tmp" 2>/dev/null || true
     rm -rf "$LOCK_DIR" 2>/dev/null || true
     # Repaint Kindle native bookshelf immediately upon exit
@@ -43,7 +51,9 @@ cleanup() {
         eips "" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ ! -f "$BIN_SRC" ]; then
     echo "missing binary: $BIN_SRC" > "$LOG_FILE" 2>&1
@@ -75,4 +85,6 @@ if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
 fi
 
 export GOGC=50 GOMEMLIMIT=64MiB
-"$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1
+"$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1 &
+CHILD_PID=$!
+wait "$CHILD_PID"

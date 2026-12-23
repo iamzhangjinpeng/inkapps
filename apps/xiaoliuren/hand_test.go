@@ -3,6 +3,11 @@ package main
 import "testing"
 
 func TestPixelHandShape(t *testing.T) {
+	for y, row := range handSprite {
+		if len(row) != handCols {
+			t.Fatalf("handSprite row %d len = %d, want %d", y, len(row), handCols)
+		}
+	}
 	h := BuildPixelHand()
 	if len(h.Cells) != handCols*handRows {
 		t.Fatalf("cells len = %d", len(h.Cells))

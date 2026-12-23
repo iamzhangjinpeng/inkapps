@@ -136,6 +136,16 @@ func startCast(ctx context.Context, values []int, token int, out chan<- castEven
 // mapPhysicalTouch 把物理竖屏触摸坐标映射为逻辑画布坐标（与 inkclock 一致）。
 func mapPhysicalTouch(px, py, physW, physH int, rotated bool) image.Point {
 	if !rotated {
+		if px < 0 {
+			px = 0
+		} else if px >= physW {
+			px = physW - 1
+		}
+		if py < 0 {
+			py = 0
+		} else if py >= physH {
+			py = physH - 1
+		}
 		return image.Pt(px, py)
 	}
 	lx, ly := py, physW-1-px
@@ -371,13 +381,21 @@ drainInit:
 		state.Numbers[0] = strconv.Itoa(lr.Month)
 		state.Numbers[1] = strconv.Itoa(lr.Day)
 		state.Numbers[2] = strconv.Itoa(lr.Shichen)
+		state.NumbersFollowLunar = true
 		clearResults()
-		leap := ""
-		if lr.Leap {
-			leap = "闰"
+		notify(lunarNotice(lr))
+		layout = redraw(false)
+	}
+
+	// changeTime 切换基准日期/时刻；若数字仍由农历自动填充，则同步重算，避免日期与数字不一致。
+	changeTime := func(t time.Time) {
+		if state.Running {
+			return
 		}
-		notify(fmt.Sprintf("农历%s%d月%d日 %s时（%d / %d / %d）", leap, lr.Month, lr.Day,
-			ShichenNames[lr.Shichen-1], lr.Month, lr.Day, lr.Shichen))
+		clearMessage()
+		if msg := syncLunarForTime(state, t); msg != "" {
+			notify(msg)
+		}
 		layout = redraw(false)
 	}
 
@@ -419,7 +437,11 @@ drainInit:
 				layout = redraw(false)
 			case castEvFinished:
 				state.Running = false
-				state.Status = "起卦结果：" + resultKeys(state.Results)
+				if len(state.Results) > 0 {
+					state.Status = "起卦结果：" + resultKeys(state.Results)
+				} else {
+					state.Status = ""
+				}
 				layout = redraw(true)
 			}
 		case ev, ok := <-touch.Events():
@@ -522,32 +544,18 @@ drainInit:
 					state.Running = false
 					clearResults()
 					state.Numbers = [3]string{}
+					state.NumbersFollowLunar = false
 					state.Editing = false
 					state.EditField = -1
 					state.EditError = ""
 					clearMessage()
 					layout = redraw(true)
 				case action == actTimePrevDay:
-					if !state.Running {
-						state.TimeAnchor = state.TimeAnchor.AddDate(0, 0, -1)
-						clearResults()
-						clearMessage()
-						layout = redraw(false)
-					}
+					changeTime(state.TimeAnchor.AddDate(0, 0, -1))
 				case action == actTimeNextDay:
-					if !state.Running {
-						state.TimeAnchor = state.TimeAnchor.AddDate(0, 0, 1)
-						clearResults()
-						clearMessage()
-						layout = redraw(false)
-					}
+					changeTime(state.TimeAnchor.AddDate(0, 0, 1))
 				case action == actTimeNow:
-					if !state.Running {
-						state.TimeAnchor = time.Now()
-						clearResults()
-						clearMessage()
-						layout = redraw(false)
-					}
+					changeTime(time.Now())
 				case action == actTimeToLunar:
 					fillLunarNumbers()
 				}
@@ -555,6 +563,38 @@ drainInit:
 			}
 		}
 	}
+}
+
+// lunarNotice 生成「农历→数字」成功后的状态提示文案。
+func lunarNotice(lr LunarResult) string {
+	leap := ""
+	if lr.Leap {
+		leap = "闰"
+	}
+	return fmt.Sprintf("农历%s%d月%d日 %s时（%d / %d / %d）", leap, lr.Month, lr.Day,
+		ShichenNames[lr.Shichen-1], lr.Month, lr.Day, lr.Shichen)
+}
+
+// syncLunarForTime 将基准时间切到 t，清空旧结果；若数字仍跟随农历自动填充，
+// 则按 t 重新计算数字。返回需要提示给用户的文案（为空表示无需提示）。
+func syncLunarForTime(v *ViewState, t time.Time) string {
+	v.TimeAnchor = t
+	v.Results = nil
+	v.Current = -1
+	v.Status = ""
+	if !v.NumbersFollowLunar {
+		return ""
+	}
+	lr, err := LunarFromDate(t)
+	if err != nil {
+		v.Numbers = [3]string{}
+		v.NumbersFollowLunar = false
+		return err.Error()
+	}
+	v.Numbers[0] = strconv.Itoa(lr.Month)
+	v.Numbers[1] = strconv.Itoa(lr.Day)
+	v.Numbers[2] = strconv.Itoa(lr.Shichen)
+	return lunarNotice(lr)
 }
 
 // applyEditKey 处理数字键盘的一次按键，返回是否需要整屏刷新。
@@ -598,6 +638,7 @@ func applyEditKey(v *ViewState, action string) bool {
 		}
 		if v.EditText == "" {
 			v.Numbers[field] = ""
+			v.NumbersFollowLunar = false
 			v.Results = nil
 			v.Current = -1
 			v.Status = ""
@@ -612,6 +653,7 @@ func applyEditKey(v *ViewState, action string) bool {
 			return false
 		}
 		v.Numbers[field] = strconv.Itoa(n)
+		v.NumbersFollowLunar = false
 		v.Results = nil
 		v.Current = -1
 		v.Status = ""

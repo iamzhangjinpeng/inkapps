@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"image"
+	"image/color"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
 
@@ -29,13 +32,14 @@ func TestMapPhysicalTouch(t *testing.T) {
 func TestApplyEditKey(t *testing.T) {
 	newState := func(editText string) *ViewState {
 		return &ViewState{
-			Numbers:   [3]string{"", "5", "8"},
-			Editing:   true,
-			EditField: 0,
-			EditText:  editText,
-			Results:   []int{1, 2, 3},
-			Current:   1,
-			Status:    "旧结果",
+			Numbers:            [3]string{"", "5", "8"},
+			NumbersFollowLunar: true,
+			Editing:            true,
+			EditField:          0,
+			EditText:           editText,
+			Results:            []int{1, 2, 3},
+			Current:            1,
+			Status:             "旧结果",
 		}
 	}
 
@@ -69,8 +73,13 @@ func TestApplyEditKey(t *testing.T) {
 	if full := applyEditKey(v, actKeyDone); !full {
 		t.Fatal("valid done should full refresh")
 	}
-	if v.Numbers[0] != "12" || v.Editing || v.EditField != -1 || v.Results != nil || v.Status != "" {
+	if v.Numbers[0] != "12" || v.Editing || v.EditField != -1 || v.Results != nil || v.Status != "" || v.NumbersFollowLunar {
 		t.Fatalf("done state = %+v", v)
+	}
+	// 上限 1000 合法，且手动修改后不再跟随农历。
+	v = newState("1000")
+	if full := applyEditKey(v, actKeyDone); !full || v.Numbers[0] != "1000" || v.NumbersFollowLunar {
+		t.Fatalf("upper bound done = %+v", v)
 	}
 	// 空值确定：清空该格。
 	v = newState("")
@@ -89,6 +98,77 @@ func TestApplyEditKey(t *testing.T) {
 	v.EditField = 9
 	if full := applyEditKey(v, actKeyDone); !full || v.Editing {
 		t.Fatalf("out-of-range field = %+v", v)
+	}
+}
+
+func TestMapPhysicalTouchClampsUnrotated(t *testing.T) {
+	if got := mapPhysicalTouch(-5, 5000, 1072, 1448, false); got != image.Pt(0, 1447) {
+		t.Fatalf("clamped top-left = %v", got)
+	}
+	if got := mapPhysicalTouch(5000, -3, 1072, 1448, false); got != image.Pt(1071, 0) {
+		t.Fatalf("clamped bottom-right = %v", got)
+	}
+}
+
+// 用真实的 Rotate90CW 结果验证横屏触摸反推，避免旋转方向变更后测试仍假通过。
+func TestLandscapeTouchMatchesRotate90CW(t *testing.T) {
+	physW, physH := 1072, 1448
+	logical := image.NewGray(image.Rect(0, 0, physH, physW))
+	want := image.Pt(300, 200)
+	logical.SetGray(want.X, want.Y, color.Gray{Y: 255})
+	rot := screensaver.Rotate90CW(logical)
+
+	phys := image.Pt(-1, -1)
+	for y := rot.Rect.Min.Y; y < rot.Rect.Max.Y && phys.X < 0; y++ {
+		for x := rot.Rect.Min.X; x < rot.Rect.Max.X; x++ {
+			if rot.GrayAt(x, y).Y == 255 {
+				phys = image.Pt(x, y)
+				break
+			}
+		}
+	}
+	if phys.X < 0 {
+		t.Fatal("rotated marker not found")
+	}
+	if got := mapPhysicalTouch(phys.X, phys.Y, physW, physH, true); got != want {
+		t.Fatalf("touch %v mapped to %v, want %v", phys, got, want)
+	}
+}
+
+func TestSyncLunarForTime(t *testing.T) {
+	anchor := time.Date(2026, 12, 22, 12, 0, 0, 0, time.Local)
+	next := anchor.AddDate(0, 0, 1)
+	want, err := LunarFromDate(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &ViewState{
+		TimeAnchor:         anchor,
+		Numbers:            [3]string{"11", "14", "7"},
+		NumbersFollowLunar: true,
+		Results:            []int{2, 0, 1},
+		Current:            1,
+		Status:             "旧结果",
+	}
+	msg := syncLunarForTime(v, next)
+	wantNums := [3]string{strconv.Itoa(want.Month), strconv.Itoa(want.Day), strconv.Itoa(want.Shichen)}
+	if v.Numbers != wantNums {
+		t.Fatalf("numbers = %v, want %v", v.Numbers, wantNums)
+	}
+	if msg == "" || v.TimeAnchor != next || v.Results != nil || v.Current != -1 || v.Status != "" {
+		t.Fatalf("unexpected state after sync: msg=%q state=%+v", msg, v)
+	}
+
+	// 手动输入的数字不应被日期切换覆盖。
+	manual := &ViewState{Numbers: [3]string{"1", "2", "3"}, NumbersFollowLunar: false}
+	if msg := syncLunarForTime(manual, next); msg != "" || manual.Numbers != [3]string{"1", "2", "3"} {
+		t.Fatalf("manual numbers changed: msg=%q numbers=%v", msg, manual.Numbers)
+	}
+
+	// 日期越界：清空跟随农历的数字并解除跟随。
+	edge := &ViewState{Numbers: [3]string{"11", "14", "7"}, NumbersFollowLunar: true}
+	if msg := syncLunarForTime(edge, time.Date(1800, 1, 1, 12, 0, 0, 0, time.Local)); msg == "" || edge.Numbers != [3]string{} || edge.NumbersFollowLunar {
+		t.Fatalf("out-of-range sync = %+v msg=%q", edge, msg)
 	}
 }
 
@@ -216,6 +296,18 @@ func TestRenderScreenHits(t *testing.T) {
 	if r := RenderScreen(fb, 648, 480, &land); !hasAction(r.Hits, actCast) {
 		t.Error("landscape idle missing cast hit")
 	}
+	landEdit := land
+	landEdit.Editing = true
+	landEdit.EditField = 0
+	landEdit.EditText = "12"
+	if r := RenderScreen(fb, 648, 480, &landEdit); !hasAction(r.Hits, actKeyDone) || !hasAction(r.Hits, actKeyDigit+"1") {
+		t.Error("landscape keypad missing key hits")
+	}
+	landSettings := land
+	landSettings.ShowSettings = true
+	if r := RenderScreen(fb, 648, 480, &landSettings); !hasAction(r.SettingsHits, actOrient+OrientLandscape) || !hasAction(r.SettingsHits, actExit) {
+		t.Error("landscape settings missing hits")
+	}
 
 	settings := base
 	settings.ShowSettings = true
@@ -224,5 +316,107 @@ func TestRenderScreenHits(t *testing.T) {
 		if !hasAction(r.SettingsHits, act) {
 			t.Errorf("settings missing hit %q", act)
 		}
+	}
+}
+
+func hitsInside(hits []HitRegion, rect image.Rectangle) string {
+	for _, h := range hits {
+		if h.Rect.Empty() || !h.Rect.In(rect) {
+			return h.Action + " " + h.Rect.String()
+		}
+	}
+	return ""
+}
+
+func TestRenderLayoutFitsAcrossResolutions(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	anchor := time.Date(2026, 12, 22, 19, 40, 0, 0, time.Local)
+	sizes := [][2]int{
+		{480, 648}, {600, 800}, {758, 1024}, {1072, 1448}, {1236, 1648}, {1860, 2480},
+		{648, 480}, {800, 600}, {1448, 1072}, {1648, 1236},
+	}
+	for _, sz := range sizes {
+		w, h := sz[0], sz[1]
+		bounds := image.Rect(0, 0, w, h)
+		base := ViewState{Current: -1, EditField: -1, Numbers: [3]string{"3", "5", "8"}, TimeAnchor: anchor}
+
+		idle := base
+		r := RenderScreen(fb, w, h, &idle)
+		if bad := hitsInside(r.Hits, bounds); bad != "" {
+			t.Errorf("%dx%d idle hit outside canvas: %s", w, h, bad)
+		}
+		// 底部一行不应有任何内容，确保底部提示文字不被裁切。
+		img := r.Canvas.Img
+		for x := 0; x < w; x++ {
+			if img.GrayAt(x, h-1).Y != grayPaper {
+				t.Errorf("%dx%d idle content touches bottom row at x=%d", w, h, x)
+				break
+			}
+		}
+
+		edit := base
+		edit.Editing = true
+		edit.EditField = 0
+		edit.EditText = "12"
+		re := RenderScreen(fb, w, h, &edit)
+		if len(re.Hits) == 0 {
+			t.Errorf("%dx%d keypad has no hits", w, h)
+		}
+		if bad := hitsInside(re.Hits, bounds); bad != "" {
+			t.Errorf("%dx%d keypad hit outside canvas: %s", w, h, bad)
+		}
+
+		settings := base
+		settings.ShowSettings = true
+		rs := RenderScreen(fb, w, h, &settings)
+		if len(rs.SettingsHits) == 0 {
+			t.Errorf("%dx%d settings has no hits", w, h)
+		}
+		if bad := hitsInside(rs.SettingsHits, bounds); bad != "" {
+			t.Errorf("%dx%d settings hit outside canvas: %s", w, h, bad)
+		}
+	}
+}
+
+func TestRenderScreenLunarOutOfRange(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	for _, y := range []int{1800, 2200} {
+		v := ViewState{Current: -1, EditField: -1, TimeAnchor: time.Date(y, 1, 1, 12, 0, 0, 0, time.Local)}
+		r := RenderScreen(fb, 480, 648, &v)
+		if r == nil || r.Canvas == nil {
+			t.Fatalf("year %d render returned nil", y)
+		}
+	}
+}
+
+func TestRenderCoverIcon(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	c := RenderCoverIcon(fb, 600, 900)
+	if c.Width() != 600 || c.Height() != 900 {
+		t.Fatalf("cover size = %dx%d", c.Width(), c.Height())
+	}
+	drawn := 0
+	for y := 0; y < c.Height(); y++ {
+		for x := 0; x < c.Width(); x++ {
+			if c.Img.GrayAt(x, y).Y != 0x18 {
+				drawn++
+			}
+		}
+	}
+	if drawn < 1000 {
+		t.Fatalf("cover looks empty: %d non-bg pixels", drawn)
 	}
 }
