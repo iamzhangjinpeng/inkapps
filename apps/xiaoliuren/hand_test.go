@@ -1,8 +1,11 @@
 package main
 
 import (
+	"image"
 	"math"
 	"testing"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
 
 func TestPixelHandShape(t *testing.T) {
@@ -79,6 +82,57 @@ func TestHandNodesInsideHand(t *testing.T) {
 	for _, pair := range [][2]float64{{liulian.X, daan.X}, {suxi.X, kongwang.X}, {chikou.X, xiaoji.X}} {
 		if d := pair[0] - pair[1]; d < -5 || d > 5 {
 			t.Errorf("tip and root of the same finger drifted too far: %.1f", d)
+		}
+	}
+}
+
+func TestHandNodeLabelsStayInsideBoxes(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	for _, cell := range []int{5, 12} {
+		pad := handNodeHiPad(cell)
+		w := int(math.Round(nodeBoxW*float64(cell))) + 4*pad + 20
+		h := int(math.Round(nodeBoxH*float64(cell))) + 4*pad + 20
+		for _, hex := range Hexagrams {
+			for _, state := range []nodeState{nodeNormal, nodeDim, nodeCurrent} {
+				c := ui.NewCanvas(w, h, graySoft)
+				p := &painter{fb: fb, c: c, w: w, h: h, s: 1}
+				cx, cy := float64(w/2), float64(h/2)
+				p.drawHandNode(hex, cx, cy, cell, state)
+
+				bw := int(math.Round(nodeBoxW * float64(cell)))
+				bh := int(math.Round(nodeBoxH * float64(cell)))
+				bx := int(math.Round(cx)) - bw/2
+				by := int(math.Round(cy)) - bh/2
+				boxes := []image.Rectangle{image.Rect(bx, by, bx+bw, by+bh)}
+				if state != nodeDim {
+					shadow := maxInt(1, cell/4)
+					boxes = append(boxes, image.Rect(bx+shadow, by+shadow, bx+bw+shadow, by+bh+shadow))
+				}
+				if state == nodeCurrent {
+					boxes = append(boxes, image.Rect(bx-2*pad, by-2*pad, bx+bw+2*pad, by+bh+2*pad))
+				}
+				for y := 0; y < h; y++ {
+					for x := 0; x < w; x++ {
+						inside := false
+						for _, r := range boxes {
+							if image.Pt(x, y).In(r) {
+								inside = true
+								break
+							}
+						}
+						if !inside && c.Img.GrayAt(x, y).Y != graySoft {
+							t.Errorf("cell %d node %s state %d: ink outside box at (%d,%d)", cell, hex.Key, state, x, y)
+							y = h
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 }

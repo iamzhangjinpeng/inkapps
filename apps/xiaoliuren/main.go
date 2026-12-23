@@ -575,12 +575,13 @@ func lunarNotice(lr LunarResult) string {
 // 则按 t 重新计算数字。返回需要提示给用户的文案（为空表示无需提示）。
 func syncLunarForTime(v *ViewState, t time.Time) string {
 	v.TimeAnchor = t
-	v.Results = nil
-	v.Current = -1
-	v.Status = ""
 	if !v.NumbersFollowLunar {
 		return ""
 	}
+	// 只有数字真正跟随农历重算时，旧卦果才失效。
+	v.Results = nil
+	v.Current = -1
+	v.Status = ""
 	lr, err := LunarFromDate(t)
 	if err != nil {
 		v.Numbers = [3]string{}

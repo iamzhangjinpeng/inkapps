@@ -160,10 +160,16 @@ func TestSyncLunarForTime(t *testing.T) {
 		t.Fatalf("unexpected state after sync: msg=%q state=%+v", msg, v)
 	}
 
-	// 手动输入的数字不应被日期切换覆盖。
-	manual := &ViewState{Numbers: [3]string{"1", "2", "3"}, NumbersFollowLunar: false}
+	// 手动输入的数字和当前结果不应被日期切换覆盖或清空。
+	manual := &ViewState{
+		Numbers: [3]string{"1", "2", "3"}, NumbersFollowLunar: false,
+		Results: []int{2, 0, 1}, Current: 1, Status: "旧结果",
+	}
 	if msg := syncLunarForTime(manual, next); msg != "" || manual.Numbers != [3]string{"1", "2", "3"} {
 		t.Fatalf("manual numbers changed: msg=%q numbers=%v", msg, manual.Numbers)
+	}
+	if manual.Results == nil || manual.Current != 1 || manual.Status != "旧结果" {
+		t.Fatalf("manual result cleared by time change: %+v", manual)
 	}
 
 	// 日期越界：清空跟随农历的数字并解除跟随。

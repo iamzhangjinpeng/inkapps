@@ -500,6 +500,12 @@ func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nod
 	face := p.facePx(ui.FontSerif, fontPx)
 	chH := face.Metrics().Height.Ceil()
 	if len(runes) == 2 {
+		// 字体实际行高约为字号的 1.4 倍，需按真实 metrics 回缩，避免双字超出方框。
+		for fontPx > 8 && 2*chH > innerH {
+			fontPx--
+			face = p.facePx(ui.FontSerif, fontPx)
+			chH = face.Metrics().Height.Ceil()
+		}
 		gap := maxInt(0, (innerH-2*chH)/3)
 		topY := y + border + (innerH-(2*chH+gap))/2
 		for i, r := range runes {
