@@ -27,6 +27,21 @@ const (
 	appName = "WeRead Home"
 )
 
+// syncDaemonCache runs up to two short sync phases. If the first phase exhausts its
+// budget (for example during long notebook scrolling), the second resumes from the
+// remaining stale sources instead of starving bookshelf/recommend until the next sleep.
+func syncDaemonCache(store *WeReadStore, timeout time.Duration) {
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		_, _ = store.SyncAll(ctx, false)
+		timedOut := ctx.Err() != nil
+		cancel()
+		if !timedOut {
+			return
+		}
+	}
+}
+
 func main() {
 	daemonMode := flag.Bool("daemon", false, "run background screensaver daemon")
 	dataDir := flag.String("data-dir", "/mnt/us/inkapps/wereadhome", "directory for config.json and cache")
@@ -62,9 +77,7 @@ func main() {
 			if store.HasAPIKey() && daemonSyncing.CompareAndSwap(false, true) {
 				go func() {
 					defer daemonSyncing.Store(false)
-					ctx, cancel := context.WithTimeout(context.Background(), daemonTimeout)
-					defer cancel()
-					_, _ = store.SyncAll(ctx, false)
+					syncDaemonCache(store, daemonTimeout)
 				}()
 			}
 			return img, nil
@@ -162,14 +175,18 @@ func main() {
 	defer cancelActiveSync()
 
 	pendingForce := false
+	pendingQueuedSync := false
 	pendingEnable := false
 	startAsyncSync := func(force bool) {
 		if st.Syncing {
+			pendingQueuedSync = true
 			if force {
 				pendingForce = true
 			}
 			return
 		}
+		pendingQueuedSync = false
+		pendingForce = false
 		cancelActiveSync()
 		syncSeq++
 		id := syncSeq
@@ -333,6 +350,7 @@ func main() {
 			} else {
 				pendingEnable = false
 				pendingForce = false
+				pendingQueuedSync = false
 				cancelActiveSync()
 				st.SyncErr = false
 				st.AuthFailed = false
@@ -350,21 +368,32 @@ func main() {
 			layout = redraw(res.full && !st.ShowMenu && !st.ShowQR)
 			if pendingForce {
 				pendingForce = false
+				pendingQueuedSync = false
 				st.Notice = "正在联网同步微信读书数据..."
 				startAsyncSync(true)
 				layout = redraw(false)
-			} else if res.isFullSync && pendingEnable {
-				pendingEnable = false
-				if !res.failed && store.HasCachedData() {
-					if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
-						st.Notice = err.Error()
-					} else {
-						st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+			} else {
+				if res.isFullSync && pendingEnable {
+					pendingEnable = false
+					if !res.failed && store.HasCachedData() {
+						if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
+							st.Notice = err.Error()
+						} else {
+							st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+						}
+						layout = redraw(true)
+					} else if res.failed {
+						st.Notice = "同步失败，未自动开启锁屏；请联网重试"
+						layout = redraw(false)
 					}
-					layout = redraw(true)
-				} else if res.failed {
-					st.Notice = "同步失败，未自动开启锁屏；请联网重试"
-					layout = redraw(false)
+				}
+				if pendingQueuedSync {
+					pendingQueuedSync = false
+					if !res.authFailed {
+						st.Notice = "正在刷新微信读书数据..."
+						startAsyncSync(false)
+						layout = redraw(false)
+					}
 				}
 			}
 		case ev, ok := <-touch.Events():
@@ -467,6 +496,7 @@ func main() {
 				case hit.Action == "clear_all":
 					pendingEnable = false
 					pendingForce = false
+					pendingQueuedSync = false
 					cancelActiveSync()
 					if err := store.ClearCredentialsAndCache(); err != nil {
 						st.Notice = "清除失败：" + err.Error()
@@ -523,15 +553,23 @@ func main() {
 				case hit.Action == "period:prev":
 					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, -1, time.Now())
 					if store.GetStat(st.Mode, st.BaseTime) == nil && store.HasAPIKey() {
-						st.Notice = "正在拉取历史周期..."
-						startAsyncPeriod(st.Mode, st.BaseTime)
+						if st.Syncing {
+							st.Notice = "正在同步数据，完成后再查看该历史周期"
+						} else {
+							st.Notice = "正在拉取历史周期..."
+							startAsyncPeriod(st.Mode, st.BaseTime)
+						}
 					}
 					layout = redraw(false)
 				case hit.Action == "period:next":
 					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, +1, time.Now())
 					if st.BaseTime > 0 && store.GetStat(st.Mode, st.BaseTime) == nil && store.HasAPIKey() {
-						st.Notice = "正在拉取历史周期..."
-						startAsyncPeriod(st.Mode, st.BaseTime)
+						if st.Syncing {
+							st.Notice = "正在同步数据，完成后再查看该历史周期"
+						} else {
+							st.Notice = "正在拉取历史周期..."
+							startAsyncPeriod(st.Mode, st.BaseTime)
+						}
 					}
 					layout = redraw(false)
 				case hit.Action == "quote:next":
@@ -622,13 +660,17 @@ func main() {
 				case strings.HasPrefix(hit.Action, "shelfsrc:"):
 					v := strings.TrimPrefix(hit.Action, "shelfsrc:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.BookshelfSource = v })
-					if v == ShelfSourceRecommend {
+					canSync := store.HasAPIKey()
+					label := BookshelfSourceLabelCN(v)
+					if canSync && st.Syncing {
+						st.Notice = "书架来源已切为「" + label + "」，将在当前同步完成后刷新"
+					} else if canSync && v == ShelfSourceRecommend {
 						st.Notice = "书架来源已切为「为你推荐」，正在刷新推荐..."
 					} else {
-						st.Notice = "书架来源已切为「我的书架」"
+						st.Notice = "书架来源已切为「" + label + "」"
 					}
 					layout = redraw(false)
-					if store.HasAPIKey() {
+					if canSync {
 						startAsyncSync(false)
 					}
 				case strings.HasPrefix(hit.Action, "tpl:"):
@@ -678,14 +720,15 @@ func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData 
 		topCover = store.LoadBookCover(periodStat.ReadLongest[0].BookID())
 	}
 	return WallpaperData{
-		Now:        now,
-		Config:     cfg,
-		PeriodStat: periodStat,
-		AnnualStat: annualStat,
-		Quote:      store.SelectQuote(now, seq),
-		TopCover:   topCover,
-		ShelfBooks: store.BookshelfBooks(cfg.BookshelfSource),
-		Seq:        seq,
+		Now:         now,
+		Config:      cfg,
+		PeriodStat:  periodStat,
+		AnnualStat:  annualStat,
+		Quote:       store.SelectQuote(now, seq),
+		TopCover:    topCover,
+		ShelfBooks:  store.BookshelfBooks(cfg.BookshelfSource),
+		ShelfSynced: store.BookshelfSynced(cfg.BookshelfSource),
+		Seq:         seq,
 	}
 }
 
@@ -756,14 +799,15 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		cfg := store.Config()
 		cfg.Template = tpl
 		return RenderWallpaper(fb, WallpaperData{
-			Now:        now,
-			Config:     cfg,
-			PeriodStat: monthly,
-			AnnualStat: annual,
-			Quote:      quote,
-			TopCover:   sampleCover,
-			ShelfBooks: store.BookshelfBooks(cfg.BookshelfSource),
-			Seq:        0,
+			Now:         now,
+			Config:      cfg,
+			PeriodStat:  monthly,
+			AnnualStat:  annual,
+			Quote:       quote,
+			TopCover:    sampleCover,
+			ShelfBooks:  store.BookshelfBooks(cfg.BookshelfSource),
+			ShelfSynced: true,
+			Seq:         0,
 		}, w, h)
 	}
 	mkHeatmapWP := func(hideKPI, hideBar bool) *image.Gray {

@@ -38,14 +38,15 @@ func wpPaletteFor(contrast string) wpPalette {
 
 // WallpaperData bundles all pre-fetched inputs needed to render any WeRead Home lockscreen.
 type WallpaperData struct {
-	Now        time.Time
-	Config     AppConfig
-	PeriodStat *ReadDataDetail // For cfg.LockMode (weekly/monthly/annually/overall)
-	AnnualStat *ReadDataDetail // For annual heatmap
-	Quote      *QuoteEntry
-	TopCover   image.Image
-	ShelfBooks []BookshelfBook
-	Seq        int
+	Now         time.Time
+	Config      AppConfig
+	PeriodStat  *ReadDataDetail // For cfg.LockMode (weekly/monthly/annually/overall)
+	AnnualStat  *ReadDataDetail // For annual heatmap
+	Quote       *QuoteEntry
+	TopCover    image.Image
+	ShelfBooks  []BookshelfBook
+	ShelfSynced bool
+	Seq         int
 }
 
 // RenderWallpaper renders the configured WeRead Home lockscreen template at (w, h).
@@ -170,7 +171,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 			catLabel += " · 最常读 " + authors[0].Name
 		}
 	case TplOneBookshelf:
-		drawOneBookshelfPanel(content, fb, chartRect, data.ShelfBooks, cfg.BookshelfSource, bookshelfSeed(data), cfg.Contrast)
+		drawOneBookshelfPanel(content, fb, chartRect, data.ShelfBooks, cfg.BookshelfSource, data.ShelfSynced, bookshelfSeed(data), cfg.Contrast)
 		catLabel = fmt.Sprintf("纸墨书架 · %s", BookshelfSourceLabelCN(cfg.BookshelfSource))
 		if len(data.ShelfBooks) > 0 {
 			catLabel += fmt.Sprintf(" · 共 %d 本", len(data.ShelfBooks))

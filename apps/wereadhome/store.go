@@ -770,6 +770,8 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	s.mu.RLock()
 	apiKey := strings.TrimSpace(s.cfg.APIKey)
 	lockMode := s.cfg.LockMode
+	template := s.cfg.Template
+	quoteRefresh := s.cfg.QuoteRefresh
 	shelfSource := s.cfg.BookshelfSource
 	client := s.client
 	qUpdated := s.qcache.UpdatedAt
@@ -784,7 +786,8 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	}
 
 	// Prioritize active lockMode and annually first so short-timeout daemon syncs
-	// always refresh the primary lockscreen charts even on slow Wi-Fi.
+	// always refresh the primary lockscreen charts even on slow Wi-Fi. Bookshelf
+	// templates instead refresh /shelf/sync and /book/recommend before stats/quotes.
 	ordered := []string{lockMode, ModeAnnually, ModeMonthly, ModeWeekly, ModeOverall}
 	seen := make(map[string]bool, len(ordered))
 	var modes []string
@@ -815,6 +818,43 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 
 	var firstErr error
 	synced := 0
+	quotesSynced := false
+	shelfSynced := false
+	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
+	activeTemplate := template
+	if activeTemplate == TplOneAuto && quoteRefresh != QuoteRefreshRandom {
+		activeTemplate = ResolveOneChartVariant(activeTemplate, quoteRefresh, now, 0)
+	}
+	bookshelfPriority := activeTemplate == TplOneBookshelf || activeTemplate == TplBookshelfPoster
+
+	syncShelfIfNeeded := func() {
+		if (needShelf || needRecommend) && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
+			updated, err := s.syncBookshelf(ctx, client, apiKey, gen, needShelf, needRecommend)
+			if updated {
+				shelfSynced = true
+			}
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	syncQuotesIfNeeded := func() {
+		if !needQuotes || ctx.Err() != nil || s.isStaleSyncFor(gen, apiKey) {
+			return
+		}
+		if err := s.syncQuotesIncremental(ctx, client, apiKey, gen); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else if !s.isStaleSyncFor(gen, apiKey) {
+			quotesSynced = true
+		}
+	}
+
+	if bookshelfPriority {
+		syncShelfIfNeeded()
+	}
+
 	for _, m := range modes {
 		if ctx.Err() != nil || s.isStaleSyncFor(gen, apiKey) {
 			break
@@ -845,22 +885,12 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	}
 
 	// Incrementally sync personal highlights & thoughts from top updated notebooks.
-	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
-	quotesSynced := false
-	if needQuotes && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
-		if err := s.syncQuotesIncremental(ctx, client, apiKey, gen); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-		} else if !s.isStaleSyncFor(gen, apiKey) {
-			quotesSynced = true
-		}
-	}
+	syncQuotesIfNeeded()
 
 	// Best-effort sync of personal bookshelf (/shelf/sync) and recommendations (/book/recommend).
-	shelfSynced := false
-	if (needShelf || needRecommend) && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
-		shelfSynced = s.syncBookshelf(ctx, client, apiKey, gen, needShelf, needRecommend)
+	// When a bookshelf template is active this already ran before stats/quotes.
+	if !bookshelfPriority {
+		syncShelfIfNeeded()
 	}
 
 	if s.isStaleSyncFor(gen, apiKey) {
@@ -1199,10 +1229,10 @@ func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) st
 }
 
 // syncBookshelf fetches /shelf/sync (filtering private entries) and optionally /book/recommend.
-// It returns true when at least one requested source succeeded and the cache was updated.
-func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, apiKey string, gen uint64, wantShelf, wantRecommend bool) bool {
+// It reports whether any source updated the cache, plus the first request error (if any).
+func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, apiKey string, gen uint64, wantShelf, wantRecommend bool) (bool, error) {
 	if !wantShelf && !wantRecommend {
-		return false
+		return false, nil
 	}
 	s.mu.RLock()
 	next := BookshelfCache{
@@ -1216,10 +1246,14 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 	next.normalizeTimestamps()
 
 	updated := false
+	var firstErr error
 	nowUnix := time.Now().Unix()
 
 	if wantShelf {
-		if resp, err := client.FetchShelf(ctx, apiKey); err == nil && resp != nil {
+		resp, err := client.FetchShelf(ctx, apiKey)
+		if err != nil {
+			firstErr = err
+		} else if resp != nil {
 			books := make([]BookshelfBook, 0, len(resp.Books)+len(resp.Albums)+1)
 			seen := make(map[string]bool, len(resp.Books)+len(resp.Albums))
 			for _, b := range resp.Books {
@@ -1280,7 +1314,7 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 				})
 			}
 			// mp is the special "文章收藏" shelf entry; count it as one visible shelf item.
-			if resp.HasMP() && !seen["mp:articles"] {
+			if resp.HasMP() {
 				books = append(books, BookshelfBook{
 					BookID: "mp:articles",
 					Title:  "文章收藏",
@@ -1308,7 +1342,13 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 		maxIdx := 0
 		for page := 0; page < 2 && len(recs) < 40 && ctx.Err() == nil; page++ {
 			resp, err := client.FetchRecommend(ctx, apiKey, 24, maxIdx)
-			if err != nil || resp == nil {
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				break
+			}
+			if resp == nil {
 				break
 			}
 			recOK = true
@@ -1353,20 +1393,23 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 		}
 	}
 
-	if !updated || s.isStaleSyncFor(gen, apiKey) {
-		return false
+	if s.isStaleSyncFor(gen, apiKey) {
+		return false, nil
+	}
+	if !updated {
+		return false, firstErr
 	}
 	s.mu.Lock()
 	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) != apiKey {
 		s.mu.Unlock()
-		return false
+		return false, nil
 	}
 	s.shelf = next
 	if s.dir != "" {
 		_ = writeJSONAtomic(s.bookshelfCachePath(), s.shelf, 0600)
 	}
 	s.mu.Unlock()
-	return true
+	return true, firstErr
 }
 
 // SetBookshelfCache replaces the in-memory bookshelf cache (used by sample preview & tests).
@@ -1384,6 +1427,18 @@ func (s *WeReadStore) SetBookshelfCache(sc BookshelfCache) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.shelf = sc
+}
+
+// BookshelfSynced reports whether the requested source has completed at least one
+// successful sync, allowing empty-state copy to distinguish "not synced" from
+// "synced but no public books to display".
+func (s *WeReadStore) BookshelfSynced(source string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if source == ShelfSourceRecommend {
+		return s.shelf.RecommendUpdatedAt > 0
+	}
+	return s.shelf.ShelfUpdatedAt > 0
 }
 
 // BookshelfBooks returns the books for the requested source only, enriching ReadTime from

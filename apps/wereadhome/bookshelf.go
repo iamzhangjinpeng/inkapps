@@ -19,10 +19,25 @@ func BookshelfSourceLabelCN(source string) string {
 	return "我的书架"
 }
 
+// bookshelfEmptyMessage distinguishes never-synced caches from a successful sync that
+// legitimately has no public entries to show (e.g. all private or no recommendations).
+func bookshelfEmptyMessage(source string, synced bool) string {
+	if !synced {
+		if source == ShelfSourceRecommend {
+			return "尚未同步推荐数据，请联网同步后查看"
+		}
+		return "尚未同步书架数据，请联网同步后查看"
+	}
+	if source == ShelfSourceRecommend {
+		return "暂无可展示的推荐书籍，稍后再试"
+	}
+	return "书架暂无可展示的公开书籍"
+}
+
 // DrawOrganicBookshelf renders a realistic, slightly messy multi-shelf bookcase in minimalist
 // 16-level e-ink style: varied heights & thicknesses, some books pulled forward over the plank,
 // some pushed back into the shelf, occasional diagonally leaning books and casual flat stacks.
-func DrawOrganicBookshelf(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, books []BookshelfBook, rows int, seed uint64, contrast string) {
+func DrawOrganicBookshelf(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, books []BookshelfBook, rows int, seed uint64, contrast, source string, synced bool) {
 	if rect.Dx() < 240 || rect.Dy() < 180 {
 		return
 	}
@@ -31,7 +46,7 @@ func DrawOrganicBookshelf(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, b
 	}
 	if len(books) == 0 {
 		f := mustFace(fb, ui.FontSans, clampInt(rect.Dx()/36, 16, 22))
-		msg := "暂无书架数据，请同步微信读书后查看"
+		msg := bookshelfEmptyMessage(source, synced)
 		mw := ui.MeasureString(f, msg)
 		c.DrawText(f, msg, rect.Min.X+(rect.Dx()-mw)/2, rect.Min.Y+rect.Dy()/2-12, 0x66, 0)
 		return
@@ -680,7 +695,7 @@ func blitRotatedSpine(dst, src *ui.Canvas, footX, footY, angle float64) {
 }
 
 // drawOneBookshelfPanel draws the 3-shelf bookcase inside the top 68% of ONE calendar template.
-func drawOneBookshelfPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, books []BookshelfBook, source string, seed uint64, contrast string) {
+func drawOneBookshelfPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, books []BookshelfBook, source string, synced bool, seed uint64, contrast string) {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 	titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
 	statFace := mustFace(fb, ui.FontSans, clampInt(w/40, 16, 23))
@@ -693,7 +708,24 @@ func drawOneBookshelfPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, 
 		c.DrawText(statFace, right, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-statFace.Metrics().Height.Ceil())/2, 0x55, 0)
 	}
 	curY := y0 + titleFace.Metrics().Height.Ceil() + 14
-	DrawOrganicBookshelf(c, fb, image.Rect(x0, curY, x0+w, y0+h), books, 3, seed, contrast)
+	DrawOrganicBookshelf(c, fb, image.Rect(x0, curY, x0+w, y0+h), books, 3, seed, contrast, source, synced)
+}
+
+// bookshelfPosterRows picks 3..5 shelves that hold the collection at this width, reducing
+// the cap to 4 rows on short screens so vertical spine titles remain readable.
+func bookshelfPosterRows(bookCount, contentW, screenH int) int {
+	if bookCount <= 0 {
+		return 3
+	}
+	maxRows := 5
+	if screenH < 1000 {
+		maxRows = 4
+	}
+	postW := clampInt(contentW/80, 8, 13)
+	innerW := maxInt(120, contentW-2*postW)
+	perRow := maxInt(4, innerW/46)
+	needRows := (bookCount + perRow - 1) / perRow
+	return clampInt(needRows, 3, maxRows)
 }
 
 // renderBookshelfPosterWallpaper renders a full-screen 4-to-5 shelf bookcase lockscreen.
@@ -719,18 +751,9 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 	footH := metaFace.Metrics().Height.Ceil() + roundInt(float64(h)*0.028)
 	shelfBot := h - footH - 12
 
-	rows := 3
-	if len(data.ShelfBooks) > 0 {
-		// Pick the fewest shelves (3..5) that can hold the collection at this width so
-		// poster shelves stay visually filled instead of leaving huge middle gaps.
-		postW := clampInt(cw/80, 8, 13)
-		innerW := maxInt(120, cw-2*postW)
-		perRow := maxInt(4, innerW/46)
-		needRows := (len(data.ShelfBooks) + perRow - 1) / perRow
-		rows = clampInt(needRows, 3, 5)
-	}
+	rows := bookshelfPosterRows(len(data.ShelfBooks), cw, h)
 	seed := bookshelfSeed(data)
-	DrawOrganicBookshelf(c, fb, image.Rect(pad, shelfTop, pad+cw, shelfBot), data.ShelfBooks, rows, seed, data.Config.Contrast)
+	DrawOrganicBookshelf(c, fb, image.Rect(pad, shelfTop, pad+cw, shelfBot), data.ShelfBooks, rows, seed, data.Config.Contrast, data.Config.BookshelfSource, data.ShelfSynced)
 
 	// Minimal footer.
 	footParts := []string{}

@@ -22,7 +22,7 @@
    - `/review/list/mine`（单书个人想法与点评 `content`/`abstract`，参数小写 `bookid`）
    - `/shelf/sync`（个人书架书籍列表，按官方口径包含 `books + albums + mp`，自动过滤 `secret == 1` 私密书籍/专辑，绝不上锁屏）
    - `/book/recommend`（个性化「为你推荐」书单，携带规范必填顶层 `context`，翻页使用上页最后一条 `searchIdx` 作为 `maxIdx`）
-4. **协议与频率克制**：每次 POST 顶层平铺业务参数并携带 `skill_version`（`1.0.7`）；遇到 `upgrade_info` 非阻塞忽略；前端首帧优先读本地缓存，后台异步更新；锁屏守护进程默认距上次同步 ≥ 2 小时才发起带短超时（6s）的静默更新，笔记本划线仅对最近更新（`sort` 变化）的 Top 12 本书做增量拉取。
+4. **协议与频率克制**：每次 POST 顶层平铺业务参数并携带 `skill_version`（`1.0.7`）；遇到 `upgrade_info` 非阻塞忽略；前端首帧优先读本地缓存，后台异步更新；锁屏守护进程默认距上次同步 ≥ 2 小时才发起静默更新，采用每段 6 秒、最多两段的后台预算——书架模板优先同步 `/shelf/sync` 与 `/book/recommend`，其余模板优先当前周期与年度统计，首段超时后第二段从剩余过期数据续传；笔记本划线仅对最近更新（`sort` 变化）的 Top 12 本书做增量拉取。
 
 ---
 
@@ -107,4 +107,4 @@ apps/wereadhome/
 1. **离线单元测试**：覆盖 Gateway 请求体平铺/鉴权/错误处理、时区与秒数格式化、`preferTime` 6:00 偏移映射、连续阅读天数计算、句库筛选与每日/随机轮换、Web 配置页 CSRF 拦截与 Key 校验。
 2. **离线预览渲染**：通过 `go run ./apps/wereadhome -preview-dir preview` 生成 1072×1448 样本 PNG（覆盖 5 页前台看板、onboarding、紧凑/高级设置弹窗、锁屏实时预览、9 套锁屏模板与书架封面图标），肉眼核验版式与字号。
 3. **跨平台构建验证**：`go test -race -count=1 ./...`、主机与 `GOOS=linux GOARCH=arm GOARM=7` 双端 `go vet`、`CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build` 以及 `sh -n scripts/WeReadHome.sh`。
-4. **锁屏守护进程**：先基于本地缓存立即渲染锁屏，再在 2 小时同步周期内后台静默刷新，避免慢网/断网阻塞锁屏出图。
+4. **锁屏守护进程**：先基于本地缓存立即渲染锁屏，再在 2 小时同步周期内后台静默刷新；后台同步按当前模板优先、最多两段 6 秒预算，避免慢网/断网阻塞锁屏出图或饿死书架/推荐数据；短屏（<1000px 高）满屏书架最多 4 层以保持书脊标题可读。

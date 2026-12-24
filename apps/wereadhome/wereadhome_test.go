@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1038,8 +1039,8 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 	store.mu.RLock()
 	gen := store.clearGen
 	store.mu.RUnlock()
-	if ok := store.syncBookshelf(context.Background(), store.client, "wrk-shelf-key", gen, true, true); !ok {
-		t.Fatalf("syncBookshelf reported no update on successful response")
+	if ok, err := store.syncBookshelf(context.Background(), store.client, "wrk-shelf-key", gen, true, true); !ok || err != nil {
+		t.Fatalf("syncBookshelf failed: ok=%v err=%v", ok, err)
 	}
 
 	if !sawRecommendContext {
@@ -1130,18 +1131,21 @@ func TestBookshelfSyncEmptyResultClearsStaleCache(t *testing.T) {
 	gen := store.clearGen
 	store.mu.RUnlock()
 	ctx := context.Background()
-	if ok := store.syncBookshelf(ctx, store.client, "wrk-empty-key", gen, true, false); !ok {
-		t.Fatalf("initial shelf sync failed")
+	if ok, err := store.syncBookshelf(ctx, store.client, "wrk-empty-key", gen, true, false); !ok || err != nil {
+		t.Fatalf("initial shelf sync failed: ok=%v err=%v", ok, err)
 	}
 	if len(store.BookshelfBooks(ShelfSourceMine)) != 1 {
 		t.Fatalf("expected 1 cached book before empty sync")
 	}
 	empty = true
-	if ok := store.syncBookshelf(ctx, store.client, "wrk-empty-key", gen, true, false); !ok {
-		t.Fatalf("empty shelf sync should still update cache")
+	if ok, err := store.syncBookshelf(ctx, store.client, "wrk-empty-key", gen, true, false); !ok || err != nil {
+		t.Fatalf("empty shelf sync should still update cache: ok=%v err=%v", ok, err)
 	}
 	if got := store.BookshelfBooks(ShelfSourceMine); len(got) != 0 {
 		t.Fatalf("empty shelf response must clear stale cache, got %+v", got)
+	}
+	if !store.BookshelfSynced(ShelfSourceMine) {
+		t.Fatalf("successful empty shelf sync should still mark source as synced")
 	}
 	if got := NewWeReadStore(dir).BookshelfBooks(ShelfSourceMine); len(got) != 0 {
 		t.Fatalf("empty shelf cache not persisted, got %+v", got)
@@ -1200,5 +1204,93 @@ func TestBookshelfSourceDoesNotCrossFallback(t *testing.T) {
 	}
 	if got := store.BookshelfBooks(ShelfSourceMine); len(got) != 1 {
 		t.Fatalf("mine source should keep own books: %+v", got)
+	}
+}
+
+func TestSyncAllPrioritizesBookshelfTemplate(t *testing.T) {
+	store := NewWeReadStore(t.TempDir())
+	if err := store.SetAPIKey("wrk-shelf-priority"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var calls []string
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		apiName, _ := body["api_name"].(string)
+		calls = append(calls, apiName)
+		if apiName == "/shelf/sync" {
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookId":"s1","title":"三体","secret":0}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0}`))
+	}))
+	if err := store.UpdateConfig(func(c *AppConfig) {
+		c.Template = TplBookshelfPoster
+		c.BookshelfSource = ShelfSourceMine
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if _, err := store.SyncAll(context.Background(), false); err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if len(calls) == 0 || calls[0] != "/shelf/sync" {
+		t.Fatalf("bookshelf template should sync /shelf/sync first, got %v", calls)
+	}
+	if len(store.BookshelfBooks(ShelfSourceMine)) != 1 || !store.BookshelfSynced(ShelfSourceMine) {
+		t.Fatalf("shelf cache not populated after prioritized sync")
+	}
+}
+
+func TestDaemonSyncTwoPhasesResumeAfterTimeout(t *testing.T) {
+	store := NewWeReadStore(t.TempDir())
+	if err := store.SetAPIKey("wrk-daemon-phase"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var shelfCalls atomic.Int32
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] == "/shelf/sync" {
+			if shelfCalls.Add(1) == 1 {
+				time.Sleep(120 * time.Millisecond)
+				return
+			}
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookId":"s1","title":"三体","secret":0}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0}`))
+	}))
+	now := time.Now().Unix()
+	store.mu.Lock()
+	for _, m := range []string{ModeMonthly, ModeAnnually, ModeWeekly, ModeOverall} {
+		store.stats[m] = &ReadDataDetail{FetchedAt: now}
+	}
+	store.qcache = QuoteCache{UpdatedAt: now, BookSortMap: map[string]int64{}}
+	store.mu.Unlock()
+
+	syncDaemonCache(store, 30*time.Millisecond)
+	if got := shelfCalls.Load(); got < 2 {
+		t.Fatalf("expected second daemon phase to retry stale shelf, shelfCalls=%d", got)
+	}
+	if len(store.BookshelfBooks(ShelfSourceMine)) != 1 {
+		t.Fatalf("second daemon phase did not populate shelf cache")
+	}
+}
+
+func TestBookshelfEmptyCopyAndShortPosterRows(t *testing.T) {
+	if got := bookshelfEmptyMessage(ShelfSourceMine, false); strings.Contains(got, "公开") {
+		t.Fatalf("never-synced mind shelf should ask to sync, got %q", got)
+	}
+	if got := bookshelfEmptyMessage(ShelfSourceMine, true); !strings.Contains(got, "公开") {
+		t.Fatalf("synced empty shelf should not tell user to sync again, got %q", got)
+	}
+	if got := bookshelfEmptyMessage(ShelfSourceRecommend, true); !strings.Contains(got, "推荐") {
+		t.Fatalf("unexpected synced empty recommend copy: %q", got)
+	}
+	if rows := bookshelfPosterRows(48, 550, 800); rows != 4 {
+		t.Fatalf("short screen poster should cap at 4 rows, got %d", rows)
+	}
+	if rows := bookshelfPosterRows(48, 960, 1448); rows != 3 {
+		t.Fatalf("large screen poster should stay at 3 rows for 48 books, got %d", rows)
 	}
 }
