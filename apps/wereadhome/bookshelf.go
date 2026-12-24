@@ -736,8 +736,9 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 	metaFace := mustFace(fb, ui.FontSans, clampInt(w/50, 15, 21))
 
 	// Pure fullscreen bookcase without a top title bar; leave room for top badges in preview.
+	// Ignore an implausible inset (same guard as wallpaper.go) so the shelf area cannot be squeezed away.
 	shelfTop := pad
-	if data.PreviewTopInset > shelfTop {
+	if data.PreviewTopInset > shelfTop && data.PreviewTopInset < h/4 {
 		shelfTop = data.PreviewTopInset
 	}
 	footH := metaFace.Metrics().Height.Ceil() + roundInt(float64(h)*0.028)

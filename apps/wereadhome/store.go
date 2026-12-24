@@ -1558,6 +1558,7 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 			lastIdx := maxIdx
 			for _, b := range resp.Books {
 				// Official discover.md: next maxIdx is the last item's searchIdx.
+				// Take the page maximum instead, so an out-of-order response still advances past it.
 				if b.SearchIdx > lastIdx {
 					lastIdx = b.SearchIdx
 				}
