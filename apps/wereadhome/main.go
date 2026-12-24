@@ -329,6 +329,7 @@ func main() {
 			}
 			if st.ShowMenu {
 				st.ShowMenu = false
+				st.ConfirmClear = false
 				layout = redraw(true)
 				resetIdle()
 				continue
@@ -448,12 +449,15 @@ func main() {
 					return
 				case hit.Action == "open_menu":
 					st.ShowMenu = true
+					st.ConfirmClear = false
 					layout = redraw(false)
 				case hit.Action == "close_menu":
 					st.ShowMenu = false
+					st.ConfirmClear = false
 					layout = redraw(true)
 				case hit.Action == "open_qr":
 					st.ShowMenu = false
+					st.ConfirmClear = false
 					if msg := openQR(); msg != "" {
 						st.Notice = msg
 					}
@@ -476,13 +480,21 @@ func main() {
 					startAsyncSync(true)
 					layout = redraw(false)
 				case hit.Action == "clear_all":
+					st.ConfirmClear = true
+					layout = redraw(false)
+				case hit.Action == "clear_cancel":
+					st.ConfirmClear = false
+					layout = redraw(false)
+				case hit.Action == "clear_confirm":
 					pendingEnable = false
 					pendingForce = false
 					pendingQueuedSync = false
 					cancelActiveSync()
+					st.ConfirmClear = false
 					if err := store.ClearCredentialsAndCache(); err != nil {
 						st.Notice = "清除失败：" + err.Error()
-						layout = redraw(false)
+						st.ShowMenu = false
+						layout = redraw(true)
 						break
 					}
 					st.SyncErr = false
@@ -681,6 +693,7 @@ func main() {
 			// Tap outside modal closes it cleanly.
 			if !handled && st.ShowMenu {
 				st.ShowMenu = false
+				st.ConfirmClear = false
 				layout = redraw(true)
 			}
 		}

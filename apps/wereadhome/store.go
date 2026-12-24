@@ -898,6 +898,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	content := s.cfg.Content
 	quoteRefresh := s.cfg.QuoteRefresh
 	shelfSource := s.cfg.BookshelfSource
+	sleepSeq := s.cfg.SleepSeq
 	client := s.client
 	qUpdated := s.qcache.UpdatedAt
 	shelfUpdated := s.shelf.ShelfUpdatedAt
@@ -947,8 +948,12 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	shelfSynced := false
 	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
 	activeContent := content
-	if activeContent == ContentAuto && quoteRefresh != QuoteRefreshRandom {
-		activeContent = ResolveActiveContent(activeContent, quoteRefresh, now, 0)
+	if activeContent == ContentAuto {
+		resolveSeq := 0
+		if quoteRefresh == QuoteRefreshRandom {
+			resolveSeq = sleepSeq
+		}
+		activeContent = ResolveActiveContent(activeContent, quoteRefresh, now, resolveSeq)
 	}
 	bookshelfPriority := activeContent == ContentBookshelf
 
@@ -1028,6 +1033,9 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 				c.LastSyncAt = now.Unix()
 			}
 		})
+		if firstErr != nil {
+			return fmt.Sprintf("部分同步完成（%s），部分数据失败", now.Format("15:04")), firstErr
+		}
 		return fmt.Sprintf("同步完成（%s）", now.Format("15:04")), nil
 	}
 	if firstErr != nil {
@@ -1079,6 +1087,7 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 	}
 
 	s.mu.RLock()
+	oldUpdatedAt := s.qcache.UpdatedAt
 	oldSort := make(map[string]int64, len(s.qcache.BookSortMap))
 	for k, v := range s.qcache.BookSortMap {
 		oldSort[k] = v
@@ -1199,6 +1208,14 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 
 	merged = deduplicateAndLimitQuotes(merged, maxCachedQuotes)
 
+	// If the context expired midway, keep the preserved cache but do not advance
+	// UpdatedAt; otherwise the aborted sync would look fresh for a full TTL.
+	aborted := ctx.Err() != nil
+	updatedAt := time.Now().Unix()
+	if aborted {
+		updatedAt = oldUpdatedAt
+	}
+
 	s.mu.Lock()
 	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" || !s.credentialMatchesDisk(apiKey) {
 		s.mu.Unlock()
@@ -1209,12 +1226,15 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 		TotalNoteCount: nb.TotalNoteCount,
 		BookSortMap:    newSort,
 		Quotes:         merged,
-		UpdatedAt:      time.Now().Unix(),
+		UpdatedAt:      updatedAt,
 	}
 	if s.dir != "" {
 		_ = writeJSONAtomic(s.quotesCachePath(), s.qcache, 0600)
 	}
 	s.mu.Unlock()
+	if aborted {
+		return ctx.Err()
+	}
 	return nil
 }
 

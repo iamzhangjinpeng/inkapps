@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -557,11 +558,15 @@ func TestSyncQuotesPreservesOldCacheOnMidwayCancel(t *testing.T) {
 			{ID: "old-b1", BookID: "b1", Text: "这是旧的b1划线缓存内容足够长用于测试", Kind: "highlight", CreateTime: 100},
 			{ID: "old-b2", BookID: "b2", Text: "这是旧的b2划线缓存内容足够长用于测试", Kind: "highlight", CreateTime: 100},
 		},
+		UpdatedAt: 123456,
 	}
 	store.mu.Unlock()
 
-	if err := store.syncQuotesIncremental(ctx, store.client, "wrk-key", gen); err != nil {
-		t.Fatalf("syncQuotesIncremental: %v", err)
+	if err := store.syncQuotesIncremental(ctx, store.client, "wrk-key", gen); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context canceled, got %v", err)
+	}
+	if store.qcache.UpdatedAt != 123456 {
+		t.Fatalf("aborted sync must not refresh UpdatedAt, got %d", store.qcache.UpdatedAt)
 	}
 	_, _, qs := store.QuoteSummary()
 	ids := map[string]bool{}
@@ -1122,6 +1127,139 @@ func TestHeatmapPanelOptionsPersistAndRender(t *testing.T) {
 	}
 }
 
+func TestEffectivePeriodDataUsesAnnualLabelOnFallback(t *testing.T) {
+	annual := &ReadDataDetail{TotalReadTime: 3600}
+	data := WallpaperData{Config: AppConfig{LockMode: ModeMonthly}, AnnualStat: annual}
+	stat, mode := effectivePeriodData(data)
+	if stat != annual || mode != ModeAnnually {
+		t.Fatalf("expected annual fallback with annual label, got stat=%p mode=%q", stat, mode)
+	}
+	monthly := &ReadDataDetail{TotalReadTime: 60}
+	data.PeriodStat = monthly
+	stat, mode = effectivePeriodData(data)
+	if stat != monthly || mode != ModeMonthly {
+		t.Fatalf("expected requested period when available, got stat=%p mode=%q", stat, mode)
+	}
+}
+
+func TestCoverImageConfigLimits(t *testing.T) {
+	if err := validateCoverImageConfig(image.Config{Width: 1200, Height: 1800}); err != nil {
+		t.Fatalf("normal cover rejected: %v", err)
+	}
+	for _, cfg := range []image.Config{
+		{Width: 0, Height: 100},
+		{Width: maxCoverImageDimension + 1, Height: 100},
+		{Width: 4000, Height: 4001},
+	} {
+		if err := validateCoverImageConfig(cfg); err == nil {
+			t.Fatalf("expected oversized/invalid cover rejected: %+v", cfg)
+		}
+	}
+}
+
+func TestSyncAllReportsPartialFailure(t *testing.T) {
+	store := NewWeReadStore(t.TempDir())
+	if err := store.SetAPIKey("wrk-partial"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		apiName, _ := body["api_name"].(string)
+		if apiName == "/readdata/detail" && body["mode"] == ModeWeekly {
+			_, _ = w.Write([]byte(`{"errcode":500,"errmsg":"temporary failure"}`))
+			return
+		}
+		if apiName == "/readdata/detail" {
+			_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":600,"readDays":1}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0}`))
+	}))
+	if err := store.UpdateConfig(func(c *AppConfig) {
+		c.LockMode = ModeWeekly
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	msg, err := store.SyncAll(context.Background(), true)
+	if err == nil {
+		t.Fatalf("expected partial sync error, got nil (%q)", msg)
+	}
+	if !strings.Contains(msg, "部分同步完成") {
+		t.Fatalf("expected partial-sync message, got %q", msg)
+	}
+	if store.GetStat(ModeMonthly, 0) == nil {
+		t.Fatalf("successful period data should still be cached")
+	}
+}
+
+func TestSmallScreenOneHeatmapShowsMonthlyBars(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	store := buildSampleStore(now)
+	render := func(hideKPI bool) (*image.Gray, *image.Gray) {
+		makeCfg := func(hideBar bool) AppConfig {
+			cfg := store.Config()
+			cfg.Content = ContentHeatmap
+			cfg.DisplayMode = DisplayOneCard
+			cfg.HeatmapHideKPI = hideKPI
+			cfg.HeatmapHideBar = hideBar
+			return cfg
+		}
+		data := func(cfg AppConfig) WallpaperData {
+			return WallpaperData{
+				Now: now, Config: cfg,
+				PeriodStat: store.GetStat(ModeMonthly, 0),
+				AnnualStat: store.GetStat(ModeAnnually, 0),
+			}
+		}
+		return RenderWallpaper(fb, data(makeCfg(false)), 600, 800), RenderWallpaper(fb, data(makeCfg(true)), 600, 800)
+	}
+	for _, hideKPI := range []bool{false, true} {
+		withBars, withoutBars := render(hideKPI)
+		if bytes.Equal(withBars.Pix, withoutBars.Pix) {
+			t.Fatalf("hideKPI=%v: 600x800 ONE heatmap should visibly render monthly bars when enabled", hideKPI)
+		}
+	}
+	// 600x800 ONE card geometry: availH=327, panelH=380; DrawBarChart needs
+	// ~114px to draw its title/axis/plot, so bars must not be dropped here.
+	for _, showKPI := range []bool{false, true} {
+		hmH, _, barH, bars := computeOneHeatmapLayout(327, 380, showKPI, true)
+		if !bars || barH < 115 || hmH < 100 {
+			t.Fatalf("showKPI=%v: expected visible bars on 600x800, got hmH=%d barH=%d bars=%v", showKPI, hmH, barH, bars)
+		}
+	}
+}
+
+func TestClearAllRequiresConfirmationOverlay(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	store := NewWeReadStore("")
+	if err := store.SetAPIKey("wrk-keep-me"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	now := time.Now()
+	st := UIState{ShowMenu: true, ConfirmClear: true, Now: now}
+	layout := RenderDashboard(fb, 600, 800, store, screensaver.Status{}, st)
+	actions := map[string]bool{}
+	for _, h := range layout.Hits {
+		actions[h.Action] = true
+	}
+	if !actions["clear_cancel"] || !actions["clear_confirm"] || actions["clear_all"] {
+		t.Fatalf("confirmation overlay should intercept clear actions, got %+v", actions)
+	}
+	if !store.HasAPIKey() {
+		t.Fatalf("rendering confirmation must not clear the API key")
+	}
+}
+
 func TestPreviewTemplateCyclingAndToolbar(t *testing.T) {
 	if got := cyclePreviewContent(ContentAuto, 1); got != ContentHeatmap {
 		t.Fatalf("expected %s, got %s", ContentHeatmap, got)
@@ -1428,6 +1566,39 @@ func TestSyncAllPrioritizesBookshelfTemplate(t *testing.T) {
 	}
 	if len(store.BookshelfBooks(ShelfSourceMine)) != 1 || !store.BookshelfSynced(ShelfSourceMine) {
 		t.Fatalf("shelf cache not populated after prioritized sync")
+	}
+
+	// Auto rotation + random quote refresh resolves to the current sleep seq;
+	// when that seq is the bookshelf variant, shelf sync must still run first.
+	store2 := NewWeReadStore(t.TempDir())
+	if err := store2.SetAPIKey("wrk-shelf-priority-auto"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var calls2 []string
+	store2.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		apiName, _ := body["api_name"].(string)
+		calls2 = append(calls2, apiName)
+		if apiName == "/shelf/sync" {
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookId":"s1","title":"三体","secret":0}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0}`))
+	}))
+	if err := store2.UpdateConfig(func(c *AppConfig) {
+		c.Content = ContentAuto
+		c.QuoteRefresh = QuoteRefreshRandom
+		c.SleepSeq = 4
+		c.BookshelfSource = ShelfSourceMine
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if _, err := store2.SyncAll(context.Background(), false); err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if len(calls2) == 0 || calls2[0] != "/shelf/sync" {
+		t.Fatalf("auto+random at bookshelf seq should sync /shelf/sync first, got %v", calls2)
 	}
 }
 

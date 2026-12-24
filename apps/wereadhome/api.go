@@ -767,9 +767,41 @@ func (c *GatewayClient) downloadCoverURL(ctx context.Context, targetURL string) 
 	if err != nil {
 		return nil, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	reader := bytes.NewReader(data)
+	cfg, _, err := image.DecodeConfig(reader)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCoverImageConfig(cfg); err != nil {
+		return nil, err
+	}
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(reader)
 	if err != nil {
 		return nil, err
 	}
 	return img, nil
+}
+
+const (
+	maxCoverImageDimension = 4096
+	maxCoverImagePixels    = 16_000_000
+)
+
+// validateCoverImageConfig rejects oversized decoded images before allocating
+// the full pixel buffer. A small compressed payload (or a hostile image) can
+// declare huge dimensions and exhaust Kindle memory during image.Decode.
+func validateCoverImageConfig(cfg image.Config) error {
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return fmt.Errorf("invalid cover dimensions %dx%d", cfg.Width, cfg.Height)
+	}
+	if cfg.Width > maxCoverImageDimension || cfg.Height > maxCoverImageDimension {
+		return fmt.Errorf("cover dimensions too large: %dx%d", cfg.Width, cfg.Height)
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxCoverImagePixels {
+		return fmt.Errorf("cover pixel count too large: %dx%d", cfg.Width, cfg.Height)
+	}
+	return nil
 }

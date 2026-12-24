@@ -190,7 +190,7 @@ func DrawBarChart(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, pts []Bar
 				c.FillRect(bx, plotY+plotH-barRad, barW, barRad, gray)
 			}
 		}
-		if i%labelStride == 0 || (n <= 12) {
+		if i%labelStride == 0 {
 			lw := ui.MeasureString(axisFace, p.Label)
 			lx := clampInt(cx-lw/2, plotX, plotX+plotW-lw)
 			c.DrawText(axisFace, p.Label, lx, plotY+plotH+6, 0x55, 0)

@@ -93,11 +93,8 @@ func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, conte
 	rect := image.Rect(padX, top, w-padX, bottom)
 	switch content {
 	case ContentBar:
-		stat := data.PeriodStat
-		if stat == nil {
-			stat = data.AnnualStat
-		}
-		drawOneBarPanel(c, fb, rect, stat, data.Config.LockMode, data.Now.Location())
+		stat, mode := effectivePeriodData(data)
+		drawOneBarPanel(c, fb, rect, stat, mode, data.Now.Location())
 	case ContentClock:
 		stat := data.AnnualStat
 		if stat == nil || len(stat.PreferTime) < 24 {
@@ -105,17 +102,13 @@ func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, conte
 		}
 		drawOneClockPanel(c, fb, rect, stat)
 	case ContentAuthor:
-		stat := data.PeriodStat
+		stat, mode := data.PeriodStat, data.Config.LockMode
 		if stat == nil || len(BuildAuthorWeights(stat)) == 0 {
-			stat = data.AnnualStat
+			stat, mode = data.AnnualStat, ModeAnnually
 		}
-		drawOneAuthorPanel(c, fb, rect, BuildAuthorWeights(stat), data.Config.LockMode)
+		drawOneAuthorPanel(c, fb, rect, BuildAuthorWeights(stat), mode)
 	default: // ContentHeatmap
-		stat := data.AnnualStat
-		if stat == nil {
-			stat = data.PeriodStat
-		}
-		drawOneHeatmapPanel(c, fb, rect, stat, data.Now, data.Config.HeatmapHideKPI, data.Config.HeatmapHideBar)
+		drawOneHeatmapPanel(c, fb, rect, data.AnnualStat, data.Now, data.Config.HeatmapHideKPI, data.Config.HeatmapHideBar)
 	}
 	return c.Img
 }
@@ -188,12 +181,9 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 	chartRect := image.Rect(pad, pad, cw-pad, chartH-pad/2)
 	switch contentType {
 	case ContentBar:
-		stat := data.PeriodStat
-		if stat == nil {
-			stat = data.AnnualStat
-		}
-		drawOneBarPanel(content, fb, chartRect, stat, cfg.LockMode, data.Now.Location())
-		catLabel = fmt.Sprintf("阅读趋势 · %s统计", ModeLabelCN(cfg.LockMode))
+		stat, mode := effectivePeriodData(data)
+		drawOneBarPanel(content, fb, chartRect, stat, mode, data.Now.Location())
+		catLabel = fmt.Sprintf("阅读趋势 · %s统计", ModeLabelCN(mode))
 		if stat != nil {
 			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
 		}
@@ -208,13 +198,13 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 			catLabel += " · " + stat.PreferTimeWord
 		}
 	case ContentAuthor:
-		stat := data.PeriodStat
+		stat, mode := data.PeriodStat, cfg.LockMode
 		if stat == nil || len(BuildAuthorWeights(stat)) == 0 {
-			stat = data.AnnualStat
+			stat, mode = data.AnnualStat, ModeAnnually
 		}
 		authors := BuildAuthorWeights(stat)
-		drawOneAuthorPanel(content, fb, chartRect, authors, cfg.LockMode)
-		catLabel = fmt.Sprintf("偏好作者 · %s阅读词云", ModeLabelCN(cfg.LockMode))
+		drawOneAuthorPanel(content, fb, chartRect, authors, mode)
+		catLabel = fmt.Sprintf("偏好作者 · %s阅读词云", ModeLabelCN(mode))
 		if len(authors) > 0 {
 			catLabel += " · 最常读 " + authors[0].Name
 		}
@@ -225,19 +215,20 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 			catLabel += fmt.Sprintf(" · 共 %d 本", len(data.ShelfBooks))
 		}
 	case ContentOverview:
+		stat, mode := effectivePeriodData(data)
 		drawOneOverviewPanel(content, fb, chartRect, data)
-		catLabel = fmt.Sprintf("数据总览 · %s阅读", ModeLabelCN(cfg.LockMode))
-		if data.PeriodStat != nil {
-			catLabel += " · " + FormatDurationCN(data.PeriodStat.TotalReadTime)
+		catLabel = fmt.Sprintf("数据总览 · %s阅读", ModeLabelCN(mode))
+		if stat != nil {
+			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
 		}
 	case ContentCover:
 		topTitle := drawOneCoverPanel(content, fb, chartRect, data)
-		catLabel = "最久阅读 · " + topTitle
+		catLabel = "最久阅读"
+		if topTitle != "" {
+			catLabel += " · " + topTitle
+		}
 	default: // ContentHeatmap
 		stat := data.AnnualStat
-		if stat == nil {
-			stat = data.PeriodStat
-		}
 		drawOneHeatmapPanel(content, fb, chartRect, stat, data.Now, cfg.HeatmapHideKPI, cfg.HeatmapHideBar)
 		catLabel = fmt.Sprintf("阅读统计 · %d 年度热力图", data.Now.Year())
 		if stat != nil {
@@ -264,7 +255,8 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 		// Reading cover uses the bottom "quote" slot for the book itself.
 		drawCoverInfoBlock(content, fb, infoRect, data, pal)
 	} else {
-		quoteText := BuildFallbackSummary(data.PeriodStat, cfg.LockMode)
+		stat, mode := effectivePeriodData(data)
+		quoteText := BuildFallbackSummary(stat, mode)
 		quoteAttr := ""
 		if data.Quote != nil && data.Quote.Text != "" {
 			quoteText = "“" + data.Quote.Text + "”"
@@ -299,6 +291,34 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 	}
 
 	return c.Img
+}
+
+func computeOneHeatmapLayout(availH, panelH int, showKPI, showBars bool) (hmH, kpiH, barH int, bars bool) {
+	const gap = 18
+	const minBarH = 115
+	const minHeatmapH = 100
+	hmH = roundInt(float64(panelH) * 0.42)
+	kpiH = clampInt(roundInt(float64(panelH)*0.16), 72, 106)
+	bars = showBars
+	if !bars {
+		return
+	}
+	// Only reserve vertical space for KPI cards when they are actually shown.
+	// On small screens shrink the heatmap down to its minimum readable height
+	// so an enabled monthly distribution chart is not silently dropped.
+	blockGaps := gap
+	if showKPI {
+		blockGaps += gap + kpiH
+	}
+	if availH-blockGaps-minHeatmapH >= minBarH {
+		if availH-hmH-blockGaps < minBarH {
+			hmH = availH - blockGaps - minBarH
+		}
+		barH = availH - hmH - blockGaps
+	} else {
+		bars = false
+	}
+	return
 }
 
 func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, now time.Time, hideKPI, hideBar bool) {
@@ -363,12 +383,7 @@ func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, an
 	// Keep the PANEL height fixed. Each add-on keeps its original block size; when some
 	// blocks are hidden, the remaining group is vertically centered in the same area.
 	gap := 18
-	hmH := roundInt(float64(h) * 0.42)
-	kpiH := clampInt(roundInt(float64(h)*0.16), 72, 106)
-	barH := availH - hmH - kpiH - 2*gap
-	if showBars && barH < 110 {
-		showBars = false
-	}
+	hmH, kpiH, barH, showBars := computeOneHeatmapLayout(availH, h, showKPI, showBars)
 
 	groupH := hmH
 	if showKPI {
@@ -494,10 +509,23 @@ func coverTopBook(data WallpaperData) (title, author string, readTime int64, ok 
 	return "", "", 0, false
 }
 
+// effectivePeriodData returns the data and the matching period label. When a
+// requested period is unavailable and rendering falls back to the annual
+// summary, every title/chart label must switch to the annual label too.
+func effectivePeriodData(data WallpaperData) (*ReadDataDetail, string) {
+	if data.PeriodStat != nil {
+		return data.PeriodStat, data.Config.LockMode
+	}
+	if data.AnnualStat != nil {
+		return data.AnnualStat, ModeAnnually
+	}
+	return nil, data.Config.LockMode
+}
+
 func drawOneCoverPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, data WallpaperData) string {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 	title, _, _, ok := coverTopBook(data)
-	heading := "最久阅读"
+	heading := ""
 	if ok && strings.TrimSpace(title) != "" {
 		heading = "《" + title + "》"
 	}
@@ -535,17 +563,16 @@ func drawCoverInfoBlock(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, dat
 		return
 	}
 	title, author, readTime, ok := coverTopBook(data)
-	if !ok || strings.TrimSpace(title) == "" {
-		title = "最久阅读"
-	}
-	titleText := "《" + title + "》"
-	meta := ModeLabelCN(data.Config.LockMode) + "最久阅读"
-	if ok {
+	meta := "本周期暂无阅读记录"
+	if ok && strings.TrimSpace(title) != "" {
 		meta = ModeLabelCN(data.Config.LockMode) + "已读 " + FormatDurationCN(readTime)
 		if strings.TrimSpace(author) != "" {
 			meta = author + " · " + meta
 		}
+	} else {
+		title = "最久阅读"
 	}
+	titleText := "《" + title + "》"
 
 	metaFace := mustFace(fb, ui.FontSans, clampInt(w/38, 14, 20))
 	meta = truncateToWidth(metaFace, meta, w)
@@ -581,14 +608,10 @@ func drawCoverInfoBlock(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, dat
 
 func drawOneOverviewPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, data WallpaperData) {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
-	cfg := data.Config
-	stat := data.PeriodStat
-	if stat == nil {
-		stat = data.AnnualStat
-	}
+	stat, mode := effectivePeriodData(data)
 	titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
 	subFace := mustFace(fb, ui.FontSans, clampInt(w/42, 15, 22))
-	title := ModeLabelCN(cfg.LockMode) + "数据总览"
+	title := ModeLabelCN(mode) + "数据总览"
 	c.DrawText(titleFace, title, x0, y0, 0x11, 1)
 
 	curY := y0 + titleFace.Metrics().Height.Ceil() + 18
@@ -637,7 +660,7 @@ func drawOneOverviewPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d
 		daily = data.AnnualStat.DailyReadTimes
 		gears = data.AnnualStat.ReadTimeGears
 	}
-	pts := BuildBarPoints(stat, cfg.LockMode, data.Now.Location())
+	pts := BuildBarPoints(stat, mode, data.Now.Location())
 	if avail >= 300 {
 		hmTitleFace := mustFace(fb, ui.FontSans, clampInt(w/48, 14, 19))
 		c.DrawText(hmTitleFace, fmt.Sprintf("%d 年度阅读热力图", data.Now.Year()), x0, curY, 0x11, 1)
@@ -648,10 +671,10 @@ func drawOneOverviewPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d
 		curY += hmH + 16
 		avail = y0 + h - curY
 		if avail >= 110 {
-			DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, ModeLabelCN(cfg.LockMode)+"阅读趋势")
+			DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, ModeLabelCN(mode)+"阅读趋势")
 		}
 	} else {
-		DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, ModeLabelCN(cfg.LockMode)+"阅读趋势")
+		DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, ModeLabelCN(mode)+"阅读趋势")
 	}
 }
 
@@ -671,10 +694,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 	c.DrawHLine(pad, cy, cw, 2, 0x11)
 	cy += clampInt(roundInt(float64(h)*0.016), 12, 24)
 
-	stat := data.PeriodStat
-	if stat == nil {
-		stat = data.AnnualStat
-	}
+	stat, mode := effectivePeriodData(data)
 
 	// Compute a vertical budget so all sections stay inside the footer on 600x800,
 	// 758x1024, and 1072x1448 screens instead of using large fixed heights.
@@ -715,7 +735,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 	}(), data.Now)
 
 	kpis := [4]struct{ lbl, val string }{
-		{ModeLabelCN(data.Config.LockMode) + "总时长", FormatDurationShort(totalSec)},
+		{ModeLabelCN(mode) + "总时长", FormatDurationShort(totalSec)},
 		{"有效天数", fmt.Sprintf("%d天", days)},
 		{"自然日均", FormatDurationShort(avgSec)},
 		{"连续阅读", fmt.Sprintf("%d天", curStreak)},
@@ -748,8 +768,8 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 	cy += hmH + gap
 
 	// Period trend bar chart
-	pts := BuildBarPoints(stat, data.Config.LockMode, data.Now.Location())
-	DrawBarChart(c, fb, image.Rect(pad, cy, pad+cw, cy+barsH), pts, ModeLabelCN(data.Config.LockMode)+"阅读趋势")
+	pts := BuildBarPoints(stat, mode, data.Now.Location())
+	DrawBarChart(c, fb, image.Rect(pad, cy, pad+cw, cy+barsH), pts, ModeLabelCN(mode)+"阅读趋势")
 	cy += barsH + gap
 
 	// Top 3 longest books use the remaining body height above the footer.
@@ -770,7 +790,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 			})
 		}
 	}
-	DrawHorizontalBars(c, fb, image.Rect(pad, cy, pad+cw, bodyBottom), topBars, ModeLabelCN(data.Config.LockMode)+"阅读最久")
+	DrawHorizontalBars(c, fb, image.Rect(pad, cy, pad+cw, bodyBottom), topBars, ModeLabelCN(mode)+"阅读最久")
 
 	// Footer
 	footFace := mustFace(fb, ui.FontSans, 16)
@@ -849,7 +869,8 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 	curY += 20
 
 	// Quote or summary below divider
-	quoteText := BuildFallbackSummary(data.PeriodStat, data.Config.LockMode)
+	quoteStat, quoteMode := effectivePeriodData(data)
+	quoteText := BuildFallbackSummary(quoteStat, quoteMode)
 	quoteAttr := ""
 	if data.Quote != nil && data.Quote.Text != "" {
 		quoteText = "“" + data.Quote.Text + "”"
@@ -944,9 +965,9 @@ func drawOneDateColumn(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, now 
 
 func buildWallpaperFooter(data WallpaperData) string {
 	parts := []string{data.Now.Format("2006.01.02")}
-	if data.PeriodStat != nil {
-		parts = append(parts, ModeLabelCN(data.Config.LockMode)+" "+FormatDurationShort(data.PeriodStat.TotalReadTime))
-		parts = append(parts, fmt.Sprintf("有效 %d天", data.PeriodStat.ReadDays))
+	if stat, mode := effectivePeriodData(data); stat != nil {
+		parts = append(parts, ModeLabelCN(mode)+" "+FormatDurationShort(stat.TotalReadTime))
+		parts = append(parts, fmt.Sprintf("有效 %d天", stat.ReadDays))
 	}
 	return strings.Join(parts, "  ·  ")
 }

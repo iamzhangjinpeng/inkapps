@@ -43,6 +43,7 @@ type UIState struct {
 	BaseTime      int64 // 0 = current period
 	QuoteIdx      int
 	ShowMenu      bool
+	ConfirmClear  bool
 	ShowQR        bool
 	QRURL         string
 	Notice        string
@@ -190,6 +191,9 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 			layout.Hits = renderQROverlay(c, fb, w, h, st.QRURL, store.MaskedAPIKey())
 		} else if st.ShowMenu {
 			layout.Hits = renderSettingsOverlay(c, fb, w, h, store, status, st)
+			if st.ConfirmClear {
+				layout.Hits = renderClearConfirmOverlay(c, fb, w, h)
+			}
 		}
 		return layout
 	}
@@ -396,6 +400,9 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		layout.Hits = renderQROverlay(c, fb, w, h, st.QRURL, store.MaskedAPIKey())
 	} else if st.ShowMenu {
 		layout.Hits = renderSettingsOverlay(c, fb, w, h, store, status, st)
+		if st.ConfirmClear {
+			layout.Hits = renderClearConfirmOverlay(c, fb, w, h)
+		}
 	}
 
 	return layout
@@ -1167,6 +1174,46 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	}
 
 	return hits
+}
+
+func renderClearConfirmOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int) []HitTarget {
+	mw := minInt(w-56, 680)
+	if mw < 300 {
+		mw = maxInt(w-24, 240)
+	}
+	pad := clampInt(mw/18, 22, 30)
+	mh := clampInt(h/3, 276, 340)
+	mx := (w - mw) / 2
+	my := (h - mh) / 2
+
+	c.FillRoundedRect(mx+10, my+10, mw, mh, 22, 0x88)
+	c.FillRoundedRect(mx, my, mw, mh, 22, 0xFF)
+	c.StrokeRoundedRect(mx, my, mw, mh, 22, 3, 0x11, 0xFF)
+
+	titleFace := mustFace(fb, ui.FontSans, clampInt(mw/24, 22, 28))
+	bodyFace := mustFace(fb, ui.FontSans, clampInt(mw/32, 16, 19))
+	btnFace := mustFace(fb, ui.FontSans, clampInt(mw/28, 17, 21))
+
+	c.DrawText(titleFace, "确认清除？", mx+pad, my+pad, 0x08, 2)
+	body := "将删除本机 API Key、阅读统计、金句、书架与封面缓存，此操作不可恢复。"
+	lines := ui.WrapText(bodyFace, body, mw-2*pad)
+	bodyY := my + pad + titleFace.Metrics().Height.Ceil() + 14
+	c.DrawWrappedText(bodyFace, lines, mx+pad, bodyY, 1.4, 0x44, 0)
+
+	bh := clampInt(mh/5, 52, 62)
+	by := my + mh - pad - bh
+	gap := 14
+	bw := (mw - 2*pad - gap) / 2
+	cancelR := image.Rect(mx+pad, by, mx+pad+bw, by+bh)
+	confirmR := image.Rect(mx+pad+bw+gap, by, mx+mw-pad, by+bh)
+	c.StrokeRoundedRect(cancelR.Min.X, cancelR.Min.Y, cancelR.Dx(), cancelR.Dy(), 12, 2, 0x33, 0xFF)
+	c.FillRoundedRect(confirmR.Min.X, confirmR.Min.Y, confirmR.Dx(), confirmR.Dy(), 12, 0x11)
+	c.DrawText(btnFace, "取消", cancelR.Min.X+(cancelR.Dx()-ui.MeasureString(btnFace, "取消"))/2, cancelR.Min.Y+(cancelR.Dy()-btnFace.Metrics().Height.Ceil())/2, 0x11, 0)
+	c.DrawText(btnFace, "确认清除", confirmR.Min.X+(confirmR.Dx()-ui.MeasureString(btnFace, "确认清除"))/2, confirmR.Min.Y+(confirmR.Dy()-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+	return []HitTarget{
+		{Rect: cancelR, Action: "clear_cancel"},
+		{Rect: confirmR, Action: "clear_confirm"},
+	}
 }
 
 func renderQROverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, url, maskedKey string) []HitTarget {
