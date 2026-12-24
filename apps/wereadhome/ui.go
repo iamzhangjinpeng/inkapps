@@ -990,16 +990,29 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		})
 	}
 
-	rows = append(rows, settingsRow{
-		label:      "圆角与对比度",
-		splitAfter: 2,
-		opts: []settingsOpt{
-			{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
-			{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
-			{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
-			{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
-		},
-	})
+	// Corner radius only applies to framed card layouts (ONE card or fullscreen book cover).
+	showCornerControls := cfg.DisplayMode == DisplayOneCard ||
+		(cfg.DisplayMode == DisplayFullscreen && cfg.Content == ContentCover)
+	if showCornerControls {
+		rows = append(rows, settingsRow{
+			label:      "圆角与对比度",
+			splitAfter: 2,
+			opts: []settingsOpt{
+				{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
+				{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
+				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
+				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
+			},
+		})
+	} else {
+		rows = append(rows, settingsRow{
+			label: "画面对比度",
+			opts: []settingsOpt{
+				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
+				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
+			},
+		})
+	}
 
 	// Quote settings only matter when the selected combination renders a quote:
 	// all ONE modes except reading cover (its bottom slot shows the book itself),
