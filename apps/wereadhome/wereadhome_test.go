@@ -683,6 +683,11 @@ func TestWebPageShowsCacheAndSyncStatus(t *testing.T) {
 	if !strings.Contains(body, "已有阅读数据") || !strings.Contains(body, "2026-12-24 14:32") {
 		t.Fatalf("web config page missing cache/sync status: %s", body)
 	}
+	for _, want := range []string{`id="saveForm"`, `id="saveBtn"`, "正在校验 API Key", "spinner", "fetch(form.action"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("web config page missing loading-state hook %q", want)
+		}
+	}
 }
 
 func TestSyncAllDoesNotResurrectCacheAfterClear(t *testing.T) {
@@ -807,12 +812,36 @@ func TestAuthError403AndCoverFallback(t *testing.T) {
 		}
 		_, _ = w.Write(buf.Bytes())
 	})
-	got, err := client.DownloadCover(context.Background(), "https://mock.weread.local/cover/s_123.png")
+	got, err := client.DownloadCover(context.Background(), "https://mock.weread.com/cover/s_123.png")
 	if err != nil {
 		t.Fatalf("DownloadCover fallback failed: %v", err)
 	}
 	if got.Bounds().Dx() != 4 || len(seenPaths) != 2 || !strings.Contains(seenPaths[0], "/t6_") || !strings.Contains(seenPaths[1], "/s_") {
 		t.Fatalf("unexpected fallback sequence: paths=%v bounds=%v", seenPaths, got.Bounds())
+	}
+}
+
+func TestCoverURLSafetyValidation(t *testing.T) {
+	bad := []string{
+		"http://cdn.example.com/cover.jpg",
+		"https://localhost/cover.jpg",
+		"https://printer.local/cover.jpg",
+		"https://127.0.0.1/cover.jpg",
+		"https://10.0.0.5/cover.jpg",
+		"https://192.168.1.8/cover.jpg",
+		"https://169.254.169.254/latest/meta-data",
+		"https://[::1]/cover.jpg",
+		"https://user:pass@cdn.example.com/cover.jpg",
+	}
+	for _, raw := range bad {
+		if _, err := validateCoverURL(raw); err == nil {
+			t.Fatalf("expected cover URL rejection for %q", raw)
+		}
+	}
+	for _, raw := range []string{"https://cdn.example.com/cover.jpg", "https://8.8.8.8/cover.jpg"} {
+		if _, err := validateCoverURL(raw); err != nil {
+			t.Fatalf("valid cover URL rejected %q: %v", raw, err)
+		}
 	}
 }
 
@@ -883,6 +912,84 @@ func TestSetAPIKeyWithStatIsAtomicAndCleared(t *testing.T) {
 	}
 	if store.HasAPIKey() || store.GetStat(ModeMonthly, 0) != nil {
 		t.Fatalf("clear did not remove key and stat")
+	}
+}
+
+func TestReplacingAPIKeyClearsPreviousAccountCaches(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	if err := store.SetAPIKey("wrk-old-account"); err != nil {
+		t.Fatalf("SetAPIKey old: %v", err)
+	}
+	store.PutStat(ModeMonthly, 0, &ReadDataDetail{TotalReadTime: 3600})
+	store.PutStat(ModeAnnually, 0, &ReadDataDetail{TotalReadTime: 7200})
+	store.PutStat(ModeMonthly, 1760000000, &ReadDataDetail{TotalReadTime: 1800})
+	store.mu.Lock()
+	store.qcache = QuoteCache{TotalBookCount: 2, TotalNoteCount: 3, BookSortMap: map[string]int64{"b1": 1}, Quotes: []QuoteEntry{{ID: "q1", Text: "旧账号句子"}}}
+	store.shelf = BookshelfCache{ShelfBooks: []BookshelfBook{{BookID: "b1", Title: "旧账号书"}}}
+	store.mu.Unlock()
+
+	// Adding account-scoped preferences under the same key must not clear data.
+	if err := store.UpdateConfig(func(c *AppConfig) {
+		c.PinnedQuoteID = "q1"
+		c.FavoriteQuoteIDs = []string{"q1"}
+		c.HiddenQuoteIDs = []string{"q2"}
+		c.FavoritesOnly = true
+		c.LastSyncAt = 12345
+	}); err != nil {
+		t.Fatalf("UpdateConfig prefs: %v", err)
+	}
+	if store.GetStat(ModeMonthly, 0) == nil {
+		t.Fatalf("same-key config update should preserve cached stats")
+	}
+
+	if err := store.SetAPIKeyWithStat("wrk-new-account", &ReadDataDetail{TotalReadTime: 60}); err != nil {
+		t.Fatalf("SetAPIKeyWithStat: %v", err)
+	}
+	cfg := store.Config()
+	if cfg.APIKey != "wrk-new-account" || cfg.PinnedQuoteID != "" || len(cfg.FavoriteQuoteIDs) != 0 || len(cfg.HiddenQuoteIDs) != 0 || cfg.FavoritesOnly || cfg.LastSyncAt != 0 {
+		t.Fatalf("key replacement did not reset account preferences: %+v", cfg)
+	}
+	if got := store.GetStat(ModeMonthly, 0); got == nil || got.TotalReadTime != 60 {
+		t.Fatalf("new key monthly stat missing: %+v", got)
+	}
+	if store.GetStat(ModeAnnually, 0) != nil || store.GetStat(ModeMonthly, 1760000000) != nil {
+		t.Fatalf("old-account stats survived key replacement")
+	}
+	if books, notes, quotes := store.QuoteSummary(); books != 0 || notes != 0 || len(quotes) != 0 {
+		t.Fatalf("old-account quotes survived key replacement: books=%d notes=%d quotes=%d", books, notes, len(quotes))
+	}
+	if shelf := store.BookshelfBooks(ShelfSourceMine); len(shelf) != 0 {
+		t.Fatalf("old-account shelf survived key replacement: %+v", shelf)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "stat_monthly_1760000000.json")); len(matches) != 0 {
+		t.Fatalf("old historical stat file survived key replacement")
+	}
+
+	// The plain SetAPIKey path must apply the same account-cache reset.
+	store.PutStat(ModeMonthly, 0, &ReadDataDetail{TotalReadTime: 999})
+	if err := store.SetAPIKey("wrk-third-account"); err != nil {
+		t.Fatalf("SetAPIKey third: %v", err)
+	}
+	if store.GetStat(ModeMonthly, 0) != nil {
+		t.Fatalf("SetAPIKey did not clear cached stats")
+	}
+}
+
+func TestHistoricalStatCacheFilesArePruned(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	store.PutStat(ModeMonthly, 0, &ReadDataDetail{TotalReadTime: 3600})
+	base := int64(1760000000)
+	for i := 0; i < maxHistoricalStatFiles+12; i++ {
+		store.PutStat(ModeMonthly, base+int64(i), &ReadDataDetail{TotalReadTime: int64(i)})
+	}
+	matches, _ := filepath.Glob(filepath.Join(dir, "stat_monthly_*.json"))
+	if len(matches) > maxHistoricalStatFiles {
+		t.Fatalf("historical stat cache grew to %d files (limit %d)", len(matches), maxHistoricalStatFiles)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "stat_monthly.json")); err != nil {
+		t.Fatalf("current-period stat file was pruned: %v", err)
 	}
 }
 
@@ -1004,6 +1111,19 @@ func TestPreviewTemplateCyclingAndToolbar(t *testing.T) {
 		if !actions["exit"] || !actions["open_menu"] || !actions["open_qr"] {
 			t.Fatalf("expected exit/open_menu/open_qr on default onboarding lockscreen home (%dx%d), got %v", dim[0], dim[1], actions)
 		}
+	}
+
+	// First-run data dashboard's preview button must return to the live lockscreen preview.
+	onboard := NewWeReadStore("")
+	onboardLayout := RenderDashboard(fb, 1072, 1448, onboard, screensaver.Status{}, UIState{
+		ShowDashboard: true, Tab: TabOverview, Mode: ModeMonthly, Now: time.Now(),
+	})
+	onboardActs := map[string]bool{}
+	for _, h := range onboardLayout.Hits {
+		onboardActs[h.Action] = true
+	}
+	if !onboardActs["close_dashboard"] || onboardActs["open_preview"] {
+		t.Fatalf("onboarding preview action should close dashboard, got %v", onboardActs)
 	}
 
 	// With API key configured, home view shows clean lockscreen preview with exit & menu badges only.
@@ -1346,8 +1466,8 @@ func TestSettingsOverlayFiltersByTemplate(t *testing.T) {
 	}
 
 	shelfActs := actionsFor(TplBookshelfPoster, 1072, 1448)
-	if !shelfActs["shelfsrc:"+ShelfSourceMine] || shelfActs["lockmode:"+ModeMonthly] || shelfActs["frame:"+FramePoster] || shelfActs["qref:"+QuoteRefreshDaily] || shelfActs["heatkpi:toggle"] {
-		t.Fatalf("bookshelf poster settings leaked irrelevant controls: %v", shelfActs)
+	if !shelfActs["shelfsrc:"+ShelfSourceMine] || !shelfActs["lockmode:"+ModeMonthly] || shelfActs["frame:"+FramePoster] || shelfActs["qref:"+QuoteRefreshDaily] || shelfActs["heatkpi:toggle"] {
+		t.Fatalf("bookshelf poster settings mismatch: %v", shelfActs)
 	}
 
 	posterActs := actionsFor(TplDataPoster, 1072, 1448)
@@ -1356,19 +1476,49 @@ func TestSettingsOverlayFiltersByTemplate(t *testing.T) {
 	}
 
 	hmActs := actionsFor(TplOneHeatmap, 1072, 1448)
-	if !hmActs["heatkpi:toggle"] || !hmActs["heatbar:toggle"] || hmActs["shelfsrc:"+ShelfSourceMine] {
+	if !hmActs["heatkpi:toggle"] || !hmActs["heatbar:toggle"] || !hmActs["lockmode:"+ModeMonthly] || hmActs["shelfsrc:"+ShelfSourceMine] {
 		t.Fatalf("ONE heatmap settings mismatch: %v", hmActs)
 	}
 
 	oneShelfActs := actionsFor(TplOneBookshelf, 1072, 1448)
-	if !oneShelfActs["shelfsrc:"+ShelfSourceMine] || oneShelfActs["heatkpi:toggle"] {
+	if !oneShelfActs["shelfsrc:"+ShelfSourceMine] || !oneShelfActs["lockmode:"+ModeMonthly] || oneShelfActs["heatkpi:toggle"] {
 		t.Fatalf("ONE bookshelf settings mismatch: %v", oneShelfActs)
 	}
 
-	// Ensure all template types fit smaller Kindle screens too.
-	for _, tpl := range []string{TplOneAuto, TplOneHeatmap, TplBookshelfPoster, TplDataPoster, TplBookCover} {
+	coverActs := actionsFor(TplBookCover, 1072, 1448)
+	if !coverActs["qref:"+QuoteRefreshDaily] || !coverActs["qsrc:"+QuoteSourceAll] || !coverActs["favscope:all"] || coverActs["heatkpi:toggle"] {
+		t.Fatalf("book cover settings mismatch: %v", coverActs)
+	}
+
+	// Ensure all template types fit smaller Kindle screens too (including 10-row ONE sheets on 600x800).
+	for _, tpl := range []string{TplOneAuto, TplOneBar, TplOneHeatmap, TplOneBookshelf, TplBookshelfPoster, TplDataPoster, TplBookCover} {
 		for _, dim := range [][2]int{{758, 1024}, {600, 800}} {
 			actionsFor(tpl, dim[0], dim[1])
+		}
+	}
+}
+
+func TestQROverlayResponsiveBounds(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	store := NewWeReadStore("")
+	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}, {600, 800}} {
+		layout := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, UIState{
+			ShowQR: true, QRURL: "http://192.168.1.50:8901", Now: time.Now(),
+		})
+		acts := map[string]bool{}
+		for _, hit := range layout.Hits {
+			acts[hit.Action] = true
+			if hit.Rect.Min.X < 0 || hit.Rect.Min.Y < 0 || hit.Rect.Max.X > dim[0] || hit.Rect.Max.Y > dim[1] {
+				t.Fatalf("QR hit %q (%v) overflows %dx%d", hit.Action, hit.Rect, dim[0], dim[1])
+			}
+		}
+		if !acts["close_qr"] || acts["exit"] || acts["open_menu"] {
+			t.Fatalf("QR overlay should only expose close_qr on %dx%d, got %v", dim[0], dim[1], acts)
 		}
 	}
 }

@@ -260,6 +260,10 @@ h1{margin:0 0 6px;font-size:20px;letter-spacing:-.2px}
 .btn-link{display:inline-block;margin-top:8px;padding:9px 14px;border-radius:10px;background:#111827;color:#fff;text-decoration:none;font-size:13.5px;font-weight:600}
 input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border:1px solid #d1d5db;font-size:14.5px;margin:10px 0 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .btn{width:100%;height:44px;border:none;border-radius:11px;background:#111827;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+.btn:disabled{opacity:.78;cursor:wait}
+.btn.loading{display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.spinner{width:15px;height:15px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 .btn-danger{background:#fff;color:#dc2626;border:1px solid #fecaca;margin-top:8px}
 .status{font-size:13px;color:#4b5563;background:#f9fafb;padding:9px 12px;border-radius:10px;border:1px solid #e5e7eb;margin-bottom:12px}
 .note{font-size:12.5px;color:#6b7280;margin:10px 0 0}
@@ -294,11 +298,12 @@ input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border
     {{end}}
     <div class="status">{{.SyncStatus}}</div>
 
-    <form method="post" action="/save">
+    <form id="saveForm" method="post" action="/save">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="text" name="api_key" placeholder="wrk-xxxxxxxxxxxxxxxx" autocomplete="off" spellcheck="false" required>
-      <button class="btn" type="submit">校验并保存到 Kindle</button>
+      <button id="saveBtn" class="btn" type="submit">校验并保存到 Kindle</button>
     </form>
+    <div id="formMsg" class="banner err" role="alert" style="display:none;margin:12px 0 0"></div>
 
     {{if .MaskedKey}}
     <form method="post" action="/clear" onsubmit="return confirm('确认清除本机保存的 API Key 与全部缓存数据？');">
@@ -310,6 +315,62 @@ input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border
     <p class="note">隐私说明：API Key 仅保存在你的 Kindle 本地（权限 0600），只直连微信读书官方 Agent Gateway，不经过任何第三方中转服务器。</p>
   </div>
 </div>
+<script>
+(function () {
+  var form = document.getElementById('saveForm');
+  if (!form || !window.fetch || !window.FormData) return;
+  var btn = document.getElementById('saveBtn');
+  var msg = document.getElementById('formMsg');
+  var input = form.querySelector('input[name="api_key"]');
+  var checking = false;
+  var originalHtml = btn ? btn.innerHTML : '';
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    if (checking) return;
+    checking = true;
+    if (msg) {
+      msg.style.display = 'none';
+      msg.textContent = '';
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('loading');
+      btn.setAttribute('aria-busy', 'true');
+      btn.innerHTML = '<span class="spinner" aria-hidden="true"></span>正在校验 API Key...';
+    }
+    if (input) input.readOnly = true;
+    fetch(form.action, {
+      method: 'POST',
+      body: new FormData(form),
+      credentials: 'same-origin'
+    }).then(function (resp) {
+      return resp.text().then(function (text) {
+        return { ok: resp.ok, text: text };
+      });
+    }).then(function (res) {
+      if (!res.ok) {
+        throw new Error((res.text || '').replace(/\s+/g, ' ').trim() || '校验请求失败');
+      }
+      document.open();
+      document.write(res.text);
+      document.close();
+    }).catch(function (err) {
+      checking = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove('loading');
+        btn.removeAttribute('aria-busy');
+        btn.innerHTML = originalHtml;
+      }
+      if (input) input.readOnly = false;
+      if (msg) {
+        msg.textContent = '校验请求失败：' + (err && err.message ? err.message : '请检查网络后重试');
+        msg.style.display = 'block';
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>`))
 

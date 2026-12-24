@@ -11,7 +11,9 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -607,33 +609,149 @@ func (c *GatewayClient) FetchRecommend(ctx context.Context, apiKey string, count
 	return &out, nil
 }
 
+// validateCoverURL restricts cover downloads to public HTTPS hosts, rejecting
+// credentials, local hostnames, and private/loopback/link-local IP literals.
+func validateCoverURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("empty cover url")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid cover url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, errors.New("cover url must use https")
+	}
+	if u.User != nil {
+		return nil, errors.New("cover url must not contain credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return nil, errors.New("cover url missing host")
+	}
+	if strings.Contains(host, "%") || host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return nil, errors.New("cover url host is not public")
+	}
+	if ip := net.ParseIP(host); ip != nil && !isPublicCoverIP(ip) {
+		return nil, errors.New("cover url host is not public")
+	}
+	return u, nil
+}
+
+func isPublicCoverIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 || (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) {
+			return false
+		}
+	}
+	return true
+}
+
+// coverHTTPClient clones the client with redirect validation and a dialer that only
+// connects to public IPs, preventing DNS rebinding into local/private networks.
+func coverHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		base = &http.Client{Timeout: httpTimeout}
+	}
+	cp := *base
+	prevRedirect := base.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 4 {
+			return errors.New("cover redirect limit exceeded")
+		}
+		if _, err := validateCoverURL(req.URL.String()); err != nil {
+			return err
+		}
+		if prevRedirect != nil {
+			return prevRedirect(req, via)
+		}
+		return nil
+	}
+	var tr *http.Transport
+	switch t := base.Transport.(type) {
+	case nil:
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = dt.Clone()
+		}
+	case *http.Transport:
+		tr = t.Clone()
+	}
+	if tr != nil {
+		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if !isPublicCoverIP(ip) {
+					return nil, fmt.Errorf("cover host %s is not public", host)
+				}
+				return dialer.DialContext(ctx, network, addr)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for _, rec := range ips {
+				if !isPublicCoverIP(rec.IP) {
+					continue
+				}
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(rec.IP.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("cover host %s has no public address", host)
+		}
+		cp.Transport = tr
+	}
+	return &cp
+}
+
 // DownloadCover downloads and decodes a book cover image with a strict size cap.
 func (c *GatewayClient) DownloadCover(ctx context.Context, rawURL string) (image.Image, error) {
 	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return nil, errors.New("empty cover url")
+	if _, err := validateCoverURL(rawURL); err != nil {
+		return nil, err
 	}
 	// Prefer larger WeRead cover resolution when s_ thumbnail is returned,
 	// falling back to the original URL if the upgraded variant is unavailable.
 	upgraded := strings.Replace(rawURL, "/s_", "/t6_", 1)
 	if upgraded != rawURL {
-		if img, err := c.downloadCoverURL(ctx, upgraded); err == nil {
-			return img, nil
+		if _, err := validateCoverURL(upgraded); err == nil {
+			if img, err := c.downloadCoverURL(ctx, upgraded); err == nil {
+				return img, nil
+			}
 		}
 	}
 	return c.downloadCoverURL(ctx, rawURL)
 }
 
 func (c *GatewayClient) downloadCoverURL(ctx context.Context, targetURL string) (image.Image, error) {
+	if _, err := validateCoverURL(targetURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "WeReadHome-Kindle/1.0")
-	client := c.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: httpTimeout}
-	}
+	client := coverHTTPClient(c.HTTPClient)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

@@ -411,7 +411,7 @@ func main() {
 						}
 						nextTpl := cyclePreviewTemplate(store.Config().Template, delta)
 						_ = store.UpdateConfig(func(c *AppConfig) { c.Template = nextTpl })
-						st.Notice = "已切换模板：" + templateLabelCN(nextTpl)
+						st.Notice = ""
 						layout = redraw(true)
 						continue
 					}

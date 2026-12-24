@@ -479,6 +479,35 @@ func (s *WeReadStore) saveConfigLocked() error {
 	return writeJSONAtomic(s.configPath(), s.cfg, 0600)
 }
 
+// resetAccountPreferencesLocked clears settings that reference the previous account's
+// quotes or sync history while preserving device/layout preferences.
+func resetAccountPreferencesLocked(cfg *AppConfig) {
+	cfg.PinnedQuoteID = ""
+	cfg.FavoriteQuoteIDs = nil
+	cfg.HiddenQuoteIDs = nil
+	cfg.FavoritesOnly = false
+	cfg.LastSyncAt = 0
+}
+
+// resetAccountCacheLocked removes every locally cached personal dataset so switching
+// API Keys can never show one account's stats, quotes, shelf, or covers under another.
+func (s *WeReadStore) resetAccountCacheLocked() {
+	s.stats = make(map[string]*ReadDataDetail)
+	s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
+	s.shelf = BookshelfCache{}
+	if s.dir == "" {
+		return
+	}
+	matches, _ := filepath.Glob(filepath.Join(s.dir, "stat_*.json"))
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
+	_ = os.Remove(s.quotesCachePath())
+	_ = os.Remove(s.bookshelfCachePath())
+	_ = os.RemoveAll(filepath.Join(s.dir, coverCacheSubdir))
+	_ = os.MkdirAll(filepath.Join(s.dir, coverCacheSubdir), 0755)
+}
+
 func (s *WeReadStore) Config() AppConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -528,8 +557,14 @@ func (s *WeReadStore) UpdateConfig(fn func(*AppConfig)) error {
 		if s.dir != "" {
 			cfg = s.readDiskConfig()
 		}
+		prevKey := strings.TrimSpace(cfg.APIKey)
 		fn(&cfg)
 		cfg.normalize()
+		if strings.TrimSpace(cfg.APIKey) != prevKey {
+			s.clearGen++
+			resetAccountPreferencesLocked(&cfg)
+			s.resetAccountCacheLocked()
+		}
 		s.cfg = cfg
 		return s.saveConfigLocked()
 	})
@@ -552,8 +587,14 @@ func (s *WeReadStore) SetAPIKeyWithStat(key string, d *ReadDataDetail) error {
 		if s.dir != "" {
 			cfg = s.readDiskConfig()
 		}
+		prevKey := strings.TrimSpace(cfg.APIKey)
 		cfg.APIKey = key
 		cfg.normalize()
+		if key != prevKey {
+			s.clearGen++
+			resetAccountPreferencesLocked(&cfg)
+			s.resetAccountCacheLocked()
+		}
 		s.cfg = cfg
 		if err := s.saveConfigLocked(); err != nil {
 			return err
@@ -579,24 +620,10 @@ func (s *WeReadStore) ClearCredentialsAndCache() error {
 			cfg = s.readDiskConfig()
 		}
 		cfg.APIKey = ""
-		cfg.PinnedQuoteID = ""
-		cfg.FavoriteQuoteIDs = nil
-		cfg.HiddenQuoteIDs = nil
-		cfg.FavoritesOnly = false
-		cfg.LastSyncAt = 0
+		resetAccountPreferencesLocked(&cfg)
 		s.cfg = cfg
-		s.stats = make(map[string]*ReadDataDetail)
-		s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
-		s.shelf = BookshelfCache{}
+		s.resetAccountCacheLocked()
 		if s.dir != "" {
-			matches, _ := filepath.Glob(filepath.Join(s.dir, "stat_*.json"))
-			for _, m := range matches {
-				_ = os.Remove(m)
-			}
-			_ = os.Remove(s.quotesCachePath())
-			_ = os.Remove(s.bookshelfCachePath())
-			_ = os.RemoveAll(filepath.Join(s.dir, coverCacheSubdir))
-			_ = os.MkdirAll(filepath.Join(s.dir, coverCacheSubdir), 0755)
 			return s.saveConfigLocked()
 		}
 		return nil
@@ -629,6 +656,9 @@ func (s *WeReadStore) PutStat(mode string, baseTime int64, d *ReadDataDetail) {
 	s.stats[statKey(mode, baseTime)] = d
 	if s.dir != "" {
 		_ = writeJSONAtomic(s.statCachePath(mode, baseTime), d, 0600)
+		if baseTime > 0 && mode != ModeOverall {
+			s.pruneHistoricalStatsLocked()
+		}
 	}
 }
 
@@ -646,8 +676,44 @@ func (s *WeReadStore) putStatIfGen(gen uint64, apiKey, mode string, baseTime int
 	s.stats[statKey(mode, baseTime)] = d
 	if s.dir != "" {
 		_ = writeJSONAtomic(s.statCachePath(mode, baseTime), d, 0600)
+		if baseTime > 0 && mode != ModeOverall {
+			s.pruneHistoricalStatsLocked()
+		}
 	}
 	return true
+}
+
+const maxHistoricalStatFiles = 48
+
+// pruneHistoricalStatsLocked keeps historical period cache files bounded while leaving
+// the four current-period files (stat_<mode>.json, no timestamp suffix) untouched.
+func (s *WeReadStore) pruneHistoricalStatsLocked() {
+	if s.dir == "" {
+		return
+	}
+	matches, _ := filepath.Glob(filepath.Join(s.dir, "stat_*_*.json"))
+	if len(matches) <= maxHistoricalStatFiles {
+		return
+	}
+	type cacheFile struct {
+		path  string
+		mtime time.Time
+	}
+	files := make([]cacheFile, 0, len(matches))
+	for _, m := range matches {
+		if info, err := os.Stat(m); err == nil {
+			files = append(files, cacheFile{path: m, mtime: info.ModTime()})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].mtime.Equal(files[j].mtime) {
+			return files[i].mtime.After(files[j].mtime)
+		}
+		return files[i].path > files[j].path
+	})
+	for _, f := range files[maxHistoricalStatFiles:] {
+		_ = os.Remove(f.path)
+	}
 }
 
 func (s *WeReadStore) isStaleSync(gen uint64) bool {
@@ -1400,7 +1466,7 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 		return false, firstErr
 	}
 	s.mu.Lock()
-	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) != apiKey {
+	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" || !s.credentialMatchesDisk(apiKey) {
 		s.mu.Unlock()
 		return false, nil
 	}

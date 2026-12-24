@@ -47,6 +47,10 @@ type WallpaperData struct {
 	ShelfBooks  []BookshelfBook
 	ShelfSynced bool
 	Seq         int
+	// PreviewTopInset reserves space for the interactive home badges so full-screen
+	// templates do not draw titles under the top-left exit/top-right menu controls.
+	// Daemon-rendered lockscreens leave this at zero.
+	PreviewTopInset int
 }
 
 // RenderWallpaper renders the configured WeRead Home lockscreen template at (w, h).
@@ -83,9 +87,13 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 	var cardRect, contentRect image.Rectangle
 	var cardRadius int
 	var headerY, headerH, footerY, footerH int
+	previewTopInset := 0
 
 	if !isCard {
-		contentRect = image.Rect(0, 0, w, h)
+		if data.PreviewTopInset > 0 && data.PreviewTopInset < h/4 {
+			previewTopInset = data.PreviewTopInset
+		}
+		contentRect = image.Rect(0, previewTopInset, w, h)
 	} else {
 		marginX := roundInt(float64(w) * 0.065)
 		cardY := roundInt(float64(h) * 0.105)
@@ -116,7 +124,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 
 	cw, ch := contentRect.Dx(), contentRect.Dy()
 	content := c
-	if isCard {
+	if isCard || previewTopInset > 0 {
 		content = ui.NewCanvas(cw, ch, pal.card)
 	} else {
 		content.Fill(pal.card)
@@ -231,6 +239,8 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		footText = truncateToWidth(footFace, footText, cardRect.Dx())
 		fw := ui.MeasureString(footFace, footText)
 		c.DrawText(footFace, footText, (w-fw)/2, footerY+(footerH-footFace.Metrics().Height.Ceil())/2, pal.muted, 0)
+	} else if previewTopInset > 0 {
+		copyGrayAt(c.Img, content.Img, 0, previewTopInset)
 	}
 
 	return c.Img
@@ -433,19 +443,39 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 	brand := "WeRead Home"
 	bw := ui.MeasureString(brandFace, brand)
 	c.DrawText(brandFace, brand, (w-bw)/2, cy, 0x08, 1)
-	cy += brandFace.Metrics().Height.Ceil() + 18
+	cy += brandFace.Metrics().Height.Ceil() + clampInt(roundInt(float64(h)*0.012), 10, 18)
 	c.DrawHLine(pad, cy, cw, 2, 0x11)
-	cy += 24
+	cy += clampInt(roundInt(float64(h)*0.016), 12, 24)
 
 	stat := data.PeriodStat
 	if stat == nil {
 		stat = data.AnnualStat
 	}
 
+	// Compute a vertical budget so all sections stay inside the footer on 600x800,
+	// 758x1024, and 1072x1448 screens instead of using large fixed heights.
+	bodyBottom := h - pad - 36
+	bodyH := maxInt(bodyBottom-cy, 320)
+	gap := clampInt(roundInt(float64(bodyH)*0.022), 12, 26)
+	kpiH := clampInt(roundInt(float64(bodyH)*0.095), 84, 112)
+	hmTitleFaceSize := clampInt(w/34, 18, 22)
+	hmTitle := mustFace(fb, ui.FontSans, hmTitleFaceSize)
+	hmTitleH := hmTitle.Metrics().Height.Ceil() + clampInt(roundInt(float64(bodyH)*0.008), 6, 10)
+	hmH := clampInt(roundInt(float64(bodyH)*0.20), 120, 230)
+	barsH := clampInt(roundInt(float64(bodyH)*0.27), 155, 320)
+	const minTop3H = 130
+	if avail := bodyH - 3*gap - kpiH - hmTitleH - minTop3H; avail > 0 && hmH+barsH > avail {
+		scale := float64(avail) / float64(hmH+barsH)
+		hmH = maxInt(96, int(math.Floor(float64(hmH)*scale)))
+		barsH = maxInt(110, int(math.Floor(float64(barsH)*scale)))
+	}
+
 	// 4 KPI row
-	kpiH := 112
-	gap := 14
-	cardW := (cw - 3*gap) / 4
+	kgap := 14
+	cardW := (cw - 3*kgap) / 4
+	kPad := clampInt(cardW/9, 10, 14)
+	kLbl := mustFace(fb, ui.FontSans, clampInt(w/42, 14, 16))
+	kValSize := clampInt(w/38, 24, 28)
 	totalSec, avgSec := int64(0), int64(0)
 	days := 0
 	if stat != nil {
@@ -466,21 +496,24 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 		{"自然日均", FormatDurationShort(avgSec)},
 		{"连续阅读", fmt.Sprintf("%d天", curStreak)},
 	}
-	kLbl := mustFace(fb, ui.FontSans, 16)
-	kVal := mustFace(fb, ui.FontSans, 28)
+	labelTop := clampInt(kpiH/9, 10, 16)
+	valueBottom := clampInt(kpiH/8, 10, 16)
 	for i, k := range kpis {
-		kx := pad + i*(cardW+gap)
+		kx := pad + i*(cardW+kgap)
 		c.StrokeRoundedRect(kx, cy, cardW, kpiH, 12, 2, 0x22, 0xFF)
-		c.DrawText(kLbl, k.lbl, kx+14, cy+16, 0x55, 0)
-		c.DrawText(kVal, k.val, kx+14, cy+50, 0x08, 1)
+		c.DrawText(kLbl, k.lbl, kx+kPad, cy+labelTop, 0x55, 0)
+		kVal := fitFaceToWidth(fb, ui.FontSans, k.val, cardW-2*kPad, kValSize, 16)
+		valY := cy + kpiH - kVal.Metrics().Height.Ceil() - valueBottom
+		if minY := cy + labelTop + kLbl.Metrics().Height.Ceil() + 4; valY < minY {
+			valY = minY
+		}
+		c.DrawText(kVal, k.val, kx+kPad, valY, 0x08, 1)
 	}
-	cy += kpiH + 30
+	cy += kpiH + gap
 
 	// Annual heatmap block
-	hmTitle := mustFace(fb, ui.FontSans, 22)
 	c.DrawText(hmTitle, fmt.Sprintf("%d 年度阅读热力图", data.Now.Year()), pad, cy, 0x11, 1)
-	cy += hmTitle.Metrics().Height.Ceil() + 10
-	hmH := 230
+	cy += hmTitleH
 	var daily map[string]int64
 	var gears []int64
 	if data.AnnualStat != nil {
@@ -488,15 +521,14 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 		gears = data.AnnualStat.ReadTimeGears
 	}
 	DrawAnnualHeatmap(c, fb, image.Rect(pad, cy, pad+cw, cy+hmH), data.Now.Year(), daily, gears, data.Now.Location())
-	cy += hmH + 26
+	cy += hmH + gap
 
 	// Period trend bar chart
-	barH := 320
 	pts := BuildBarPoints(stat, data.Config.LockMode, data.Now.Location())
-	DrawBarChart(c, fb, image.Rect(pad, cy, pad+cw, cy+barH), pts, ModeLabelCN(data.Config.LockMode)+"阅读趋势")
-	cy += barH + 28
+	DrawBarChart(c, fb, image.Rect(pad, cy, pad+cw, cy+barsH), pts, ModeLabelCN(data.Config.LockMode)+"阅读趋势")
+	cy += barsH + gap
 
-	// Top 3 longest books
+	// Top 3 longest books use the remaining body height above the footer.
 	var topBars []HBarItem
 	if stat != nil && len(stat.ReadLongest) > 0 {
 		maxT := stat.ReadLongest[0].ReadTime
@@ -514,7 +546,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 			})
 		}
 	}
-	DrawHorizontalBars(c, fb, image.Rect(pad, cy, pad+cw, h-pad-36), topBars, ModeLabelCN(data.Config.LockMode)+"阅读最久")
+	DrawHorizontalBars(c, fb, image.Rect(pad, cy, pad+cw, bodyBottom), topBars, ModeLabelCN(data.Config.LockMode)+"阅读最久")
 
 	// Footer
 	footFace := mustFace(fb, ui.FontSans, 16)

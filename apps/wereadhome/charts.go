@@ -112,7 +112,22 @@ func DrawBarChart(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, pts []Bar
 	}
 	yMax := ((maxSec + stepSec - 1) / stepSec) * stepSec
 
-	yAxisW := ui.MeasureString(axisFace, FormatDurationShort(yMax)) + 14
+	gridLevels := 3
+	axisLabels := make([]string, gridLevels+1)
+	yAxisW := 0
+	for i := 0; i <= gridLevels; i++ {
+		frac := float64(i) / float64(gridLevels)
+		valSec := int64(math.Round(float64(yMax) * frac))
+		lbl := "0"
+		if valSec > 0 {
+			lbl = FormatDurationShort(valSec)
+		}
+		axisLabels[i] = lbl
+		if lw := ui.MeasureString(axisFace, lbl); lw > yAxisW {
+			yAxisW = lw
+		}
+	}
+	yAxisW += 14
 	xAxisH := axisFace.Metrics().Height.Ceil() + 10
 	plotX := x0 + yAxisW
 	plotW := w - yAxisW - 6
@@ -123,7 +138,6 @@ func DrawBarChart(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, pts []Bar
 	}
 
 	// Horizontal dotted gridlines (0, 33%, 66%, 100%).
-	gridLevels := 3
 	for i := 0; i <= gridLevels; i++ {
 		frac := float64(i) / float64(gridLevels)
 		gy := plotY + plotH - int(math.Round(float64(plotH)*frac))
@@ -132,11 +146,7 @@ func DrawBarChart(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, pts []Bar
 		} else {
 			drawDottedHLine(c, plotX, gy, plotW, 0xBB)
 		}
-		valSec := int64(math.Round(float64(yMax) * frac))
-		lbl := "0"
-		if valSec > 0 {
-			lbl = FormatDurationShort(valSec)
-		}
+		lbl := axisLabels[i]
 		lw := ui.MeasureString(axisFace, lbl)
 		c.DrawText(axisFace, lbl, plotX-lw-10, gy-axisFace.Metrics().Height.Ceil()/2, 0x66, 0)
 	}
@@ -1117,6 +1127,26 @@ func mustFace(fb *ui.FontBook, family ui.FontRole, px int) font.Face {
 		f, _ = fb.Face(ui.FontSans, px)
 	}
 	return f
+}
+
+// fitFaceToWidth picks the largest font size in [minPx, maxPx] whose rendered text
+// fits maxW, preventing KPI values from crossing card borders on narrow screens.
+func fitFaceToWidth(fb *ui.FontBook, family ui.FontRole, text string, maxW, maxPx, minPx int) font.Face {
+	if minPx < 10 {
+		minPx = 10
+	}
+	if maxPx < minPx {
+		maxPx = minPx
+	}
+	if maxW > 0 {
+		for px := maxPx; px >= minPx; px-- {
+			f := mustFace(fb, family, px)
+			if ui.MeasureString(f, text) <= maxW {
+				return f
+			}
+		}
+	}
+	return mustFace(fb, family, minPx)
 }
 
 func truncateToWidth(face font.Face, s string, maxW int) string {
