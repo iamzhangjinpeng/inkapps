@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -64,17 +65,20 @@ const (
 
 // AppConfig holds user settings and the local WeRead Skill API Key.
 type AppConfig struct {
-	APIKey        string `json:"api_key"`
-	Template      string `json:"template"`
-	Frame         string `json:"frame"`
-	Corner        string `json:"corner"`
-	Contrast      string `json:"contrast"`
-	LockMode      string `json:"lock_mode"`     // weekly / monthly / annually / overall
-	QuoteRefresh  string `json:"quote_refresh"` // daily / random
-	QuoteSource   string `json:"quote_source"`  // all / thought / summary
-	PinnedQuoteID string `json:"pinned_quote_id,omitempty"`
-	SleepSeq      int    `json:"sleep_seq"`
-	LastSyncAt    int64  `json:"last_sync_at"`
+	APIKey           string   `json:"api_key"`
+	Template         string   `json:"template"`
+	Frame            string   `json:"frame"`
+	Corner           string   `json:"corner"`
+	Contrast         string   `json:"contrast"`
+	LockMode         string   `json:"lock_mode"`     // weekly / monthly / annually / overall
+	QuoteRefresh     string   `json:"quote_refresh"` // daily / random
+	QuoteSource      string   `json:"quote_source"`  // all / thought / summary
+	PinnedQuoteID    string   `json:"pinned_quote_id,omitempty"`
+	FavoriteQuoteIDs []string `json:"favorite_quote_ids,omitempty"`
+	HiddenQuoteIDs   []string `json:"hidden_quote_ids,omitempty"`
+	FavoritesOnly    bool     `json:"favorites_only,omitempty"`
+	SleepSeq         int      `json:"sleep_seq"`
+	LastSyncAt       int64    `json:"last_sync_at"`
 }
 
 func defaultConfig() AppConfig {
@@ -119,6 +123,51 @@ func (c *AppConfig) normalize() {
 	default:
 		c.QuoteSource = QuoteSourceAll
 	}
+	c.FavoriteQuoteIDs = dedupeIDs(c.FavoriteQuoteIDs)
+	c.HiddenQuoteIDs = dedupeIDs(c.HiddenQuoteIDs)
+	// A quote cannot be both hidden and pinned/favorited at the same time.
+	if len(c.HiddenQuoteIDs) > 0 {
+		hidden := make(map[string]bool, len(c.HiddenQuoteIDs))
+		for _, id := range c.HiddenQuoteIDs {
+			hidden[id] = true
+		}
+		if hidden[c.PinnedQuoteID] {
+			c.PinnedQuoteID = ""
+		}
+		var kept []string
+		for _, id := range c.FavoriteQuoteIDs {
+			if !hidden[id] {
+				kept = append(kept, id)
+			}
+		}
+		c.FavoriteQuoteIDs = kept
+	}
+}
+
+func dedupeIDs(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, id := range in {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func containsID(ids []string, id string) bool {
+	for _, v := range ids {
+		if v == id {
+			return true
+		}
+	}
+	return false
 }
 
 // QuoteEntry represents a single curated personal highlight or thought for Kindle display.
@@ -129,7 +178,8 @@ type QuoteEntry struct {
 	Author     string `json:"author"`
 	Text       string `json:"text"`
 	Thought    string `json:"thought,omitempty"`
-	Kind       string `json:"kind"` // "highlight" or "thought"
+	Abstract   string `json:"abstract,omitempty"`
+	Kind       string `json:"kind"` // "highlight", "thought", or "summary"
 	CreateTime int64  `json:"create_time"`
 }
 
@@ -194,6 +244,12 @@ func (s *WeReadStore) Reload() {
 	if s.dir == "" {
 		return
 	}
+	// Reset every in-memory copy before reading disk so deleting config/cache files
+	// (for example via "清除Key与缓存") can never leave stale credentials or personal
+	// reading data visible in the long-running lockscreen daemon.
+	s.cfg = defaultConfig()
+	s.stats = make(map[string]*ReadDataDetail)
+	s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
 	s.loadAll()
 }
 
@@ -213,19 +269,21 @@ func (s *WeReadStore) quotesCachePath() string {
 }
 
 func (s *WeReadStore) loadAll() {
+	cfg := defaultConfig()
 	if data, err := os.ReadFile(s.configPath()); err == nil {
-		var cfg AppConfig
-		if json.Unmarshal(data, &cfg) == nil {
-			cfg.normalize()
-			s.cfg = cfg
+		var diskCfg AppConfig
+		if json.Unmarshal(data, &diskCfg) == nil {
+			diskCfg.normalize()
+			cfg = diskCfg
 		}
 	}
 	// Also allow WEREAD_API_KEY env fallback if config has none.
-	if s.cfg.APIKey == "" {
+	if cfg.APIKey == "" {
 		if envKey := strings.TrimSpace(os.Getenv("WEREAD_API_KEY")); envKey != "" {
-			s.cfg.APIKey = envKey
+			cfg.APIKey = envKey
 		}
 	}
+	s.cfg = cfg
 	for _, m := range []string{ModeWeekly, ModeMonthly, ModeAnnually, ModeOverall} {
 		if data, err := os.ReadFile(s.statCachePath(m, 0)); err == nil {
 			var d ReadDataDetail
@@ -240,7 +298,27 @@ func (s *WeReadStore) loadAll() {
 			if qc.BookSortMap == nil {
 				qc.BookSortMap = make(map[string]int64)
 			}
+			migrateQuoteCache(&qc)
 			s.qcache = qc
+		}
+	}
+}
+
+// migrateQuoteCache upgrades caches written by earlier builds where
+// reviews always used Kind="thought" and stored the book abstract in Text.
+func migrateQuoteCache(qc *QuoteCache) {
+	for i := range qc.Quotes {
+		q := &qc.Quotes[i]
+		if q.Kind != "thought" && q.Kind != "summary" && q.Kind != "highlight" {
+			q.Kind = "highlight"
+		}
+		if q.Kind == "thought" && q.Abstract == "" && q.Thought != "" && q.Text != "" && q.Text != q.Thought {
+			q.Abstract = q.Text
+			q.Text = q.Thought
+		}
+		if q.Kind == "thought" && q.Thought == "" && q.Text != "" {
+			q.Kind = "summary"
+			q.Abstract = q.Text
 		}
 	}
 }
@@ -256,18 +334,76 @@ func writeJSONAtomic(path string, v any, perm os.FileMode) error {
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, perm); err != nil {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if _, err := f.Write(raw); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// withConfigLock serializes read-modify-write transactions on config.json across
+// the interactive UI, the lockscreen daemon, and the temporary web server.
+func (s *WeReadStore) withConfigLock(fn func() error) error {
+	var lockFile *os.File
+	if s.dir != "" {
+		if f, err := os.OpenFile(s.configPath()+".lock", os.O_CREATE|os.O_RDWR, 0600); err == nil {
+			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err == nil {
+				lockFile = f
+			} else {
+				_ = f.Close()
+			}
+		}
+	}
+	defer func() {
+		if lockFile != nil {
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+		}
+	}()
+	return fn()
+}
+
+// readDiskConfig returns the current on-disk config without env fallback, so
+// updating one field never persists an environment-only API key.
+func (s *WeReadStore) readDiskConfig() AppConfig {
+	cfg := defaultConfig()
+	if data, err := os.ReadFile(s.configPath()); err == nil {
+		var diskCfg AppConfig
+		if json.Unmarshal(data, &diskCfg) == nil {
+			diskCfg.normalize()
+			cfg = diskCfg
+		}
+	}
+	return cfg
 }
 
 func (s *WeReadStore) saveConfigLocked() error {
@@ -290,6 +426,13 @@ func (s *WeReadStore) HasAPIKey() bool {
 	return strings.TrimSpace(s.cfg.APIKey) != ""
 }
 
+// HasCachedData reports whether any locally cached reading stats or quotes exist.
+func (s *WeReadStore) HasCachedData() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.stats) > 0 || len(s.qcache.Quotes) > 0
+}
+
 func (s *WeReadStore) MaskedAPIKey() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -304,11 +447,20 @@ func (s *WeReadStore) MaskedAPIKey() string {
 }
 
 func (s *WeReadStore) UpdateConfig(fn func(*AppConfig)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	fn(&s.cfg)
-	s.cfg.normalize()
-	return s.saveConfigLocked()
+	return s.withConfigLock(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// Merge onto the latest on-disk config instead of overwriting the whole file with
+		// a stale in-memory snapshot held by the long-running daemon process.
+		cfg := s.cfg
+		if s.dir != "" {
+			cfg = s.readDiskConfig()
+		}
+		fn(&cfg)
+		cfg.normalize()
+		s.cfg = cfg
+		return s.saveConfigLocked()
+	})
 }
 
 func (s *WeReadStore) SetAPIKey(key string) error {
@@ -319,24 +471,31 @@ func (s *WeReadStore) SetAPIKey(key string) error {
 
 // ClearCredentialsAndCache wipes the API Key and all cached personal data from disk.
 func (s *WeReadStore) ClearCredentialsAndCache() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cfg.APIKey = ""
-	s.cfg.PinnedQuoteID = ""
-	s.cfg.LastSyncAt = 0
-	s.stats = make(map[string]*ReadDataDetail)
-	s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
-	if s.dir != "" {
-		matches, _ := filepath.Glob(filepath.Join(s.dir, "stat_*.json"))
-		for _, m := range matches {
-			_ = os.Remove(m)
+	return s.withConfigLock(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cfg := s.readDiskConfig()
+		cfg.APIKey = ""
+		cfg.PinnedQuoteID = ""
+		cfg.FavoriteQuoteIDs = nil
+		cfg.HiddenQuoteIDs = nil
+		cfg.FavoritesOnly = false
+		cfg.LastSyncAt = 0
+		s.cfg = cfg
+		s.stats = make(map[string]*ReadDataDetail)
+		s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
+		if s.dir != "" {
+			matches, _ := filepath.Glob(filepath.Join(s.dir, "stat_*.json"))
+			for _, m := range matches {
+				_ = os.Remove(m)
+			}
+			_ = os.Remove(s.quotesCachePath())
+			_ = os.RemoveAll(filepath.Join(s.dir, coverCacheSubdir))
+			_ = os.MkdirAll(filepath.Join(s.dir, coverCacheSubdir), 0755)
+			return s.saveConfigLocked()
 		}
-		_ = os.Remove(s.quotesCachePath())
-		_ = os.RemoveAll(filepath.Join(s.dir, coverCacheSubdir))
-		_ = os.MkdirAll(filepath.Join(s.dir, coverCacheSubdir), 0755)
-		return s.saveConfigLocked()
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *WeReadStore) GetStat(mode string, baseTime int64) *ReadDataDetail {
@@ -376,20 +535,97 @@ func (s *WeReadStore) QuoteSummary() (books int, notes int, quotes []QuoteEntry)
 	return s.qcache.TotalBookCount, s.qcache.TotalNoteCount, cp
 }
 
+// VisibleQuotes returns cached quotes excluding locally hidden entries.
+func (s *WeReadStore) VisibleQuotes() []QuoteEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	hidden := make(map[string]bool, len(s.cfg.HiddenQuoteIDs))
+	for _, id := range s.cfg.HiddenQuoteIDs {
+		hidden[id] = true
+	}
+	out := make([]QuoteEntry, 0, len(s.qcache.Quotes))
+	for _, q := range s.qcache.Quotes {
+		if !hidden[q.ID] {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// ToggleFavoriteQuote adds/removes a quote from the local favorites list.
+func (s *WeReadStore) ToggleFavoriteQuote(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	return s.UpdateConfig(func(c *AppConfig) {
+		if containsID(c.FavoriteQuoteIDs, id) {
+			out := c.FavoriteQuoteIDs[:0]
+			for _, v := range c.FavoriteQuoteIDs {
+				if v != id {
+					out = append(out, v)
+				}
+			}
+			c.FavoriteQuoteIDs = out
+			return
+		}
+		out := c.HiddenQuoteIDs[:0]
+		for _, v := range c.HiddenQuoteIDs {
+			if v != id {
+				out = append(out, v)
+			}
+		}
+		c.HiddenQuoteIDs = out
+		c.FavoriteQuoteIDs = append(c.FavoriteQuoteIDs, id)
+	})
+}
+
+// ToggleHiddenQuote hides/unhides a quote locally so it is excluded from lockscreen rotation.
+func (s *WeReadStore) ToggleHiddenQuote(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	return s.UpdateConfig(func(c *AppConfig) {
+		if containsID(c.HiddenQuoteIDs, id) {
+			out := c.HiddenQuoteIDs[:0]
+			for _, v := range c.HiddenQuoteIDs {
+				if v != id {
+					out = append(out, v)
+				}
+			}
+			c.HiddenQuoteIDs = out
+			return
+		}
+		c.HiddenQuoteIDs = append(c.HiddenQuoteIDs, id)
+		if c.PinnedQuoteID == id {
+			c.PinnedQuoteID = ""
+		}
+		out := c.FavoriteQuoteIDs[:0]
+		for _, v := range c.FavoriteQuoteIDs {
+			if v != id {
+				out = append(out, v)
+			}
+		}
+		c.FavoriteQuoteIDs = out
+	})
+}
+
+func (s *WeReadStore) UnhideAllQuotes() error {
+	return s.UpdateConfig(func(c *AppConfig) { c.HiddenQuoteIDs = nil })
+}
+
 // SyncAll fetches active reading statistics and incrementally refreshes personal highlights.
 func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	s.mu.RLock()
 	apiKey := strings.TrimSpace(s.cfg.APIKey)
-	lastSync := s.cfg.LastSyncAt
 	lockMode := s.cfg.LockMode
 	client := s.client
+	qUpdated := s.qcache.UpdatedAt
 	s.mu.RUnlock()
 
 	if apiKey == "" {
 		return "请先在菜单中扫码配置微信读书 API Key", fmt.Errorf("missing api key")
-	}
-	if !force && lastSync > 0 && time.Since(time.Unix(lastSync, 0)) < defaultSyncTTL {
-		return "已是最新缓存", nil
 	}
 
 	// Prioritize active lockMode and annually first so short-timeout daemon syncs
@@ -405,11 +641,29 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		modes = append(modes, m)
 	}
 
+	now := time.Now()
+	if !force {
+		allFresh := true
+		for _, m := range modes {
+			if !statFresh(s.GetStat(m, 0), now) {
+				allFresh = false
+				break
+			}
+		}
+		quotesFresh := qUpdated > 0 && now.Sub(time.Unix(qUpdated, 0)) < defaultSyncTTL
+		if allFresh && quotesFresh {
+			return "已是最新缓存", nil
+		}
+	}
+
 	var firstErr error
 	synced := 0
 	for _, m := range modes {
 		if ctx.Err() != nil {
 			break
+		}
+		if !force && statFresh(s.GetStat(m, 0), now) {
+			continue
 		}
 		d, err := client.FetchReadData(ctx, apiKey, m, 0)
 		if err != nil {
@@ -432,19 +686,35 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	}
 
 	// Incrementally sync personal highlights & thoughts from top updated notebooks.
-	if synced > 0 {
-		if ctx.Err() == nil {
-			_ = s.syncQuotesIncremental(ctx, client, apiKey)
+	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
+	quotesSynced := false
+	if needQuotes && ctx.Err() == nil {
+		if err := s.syncQuotesIncremental(ctx, client, apiKey); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			quotesSynced = true
 		}
+	}
+
+	if synced > 0 || quotesSynced {
 		_ = s.UpdateConfig(func(c *AppConfig) {
-			c.LastSyncAt = time.Now().Unix()
+			c.LastSyncAt = now.Unix()
 		})
-		return fmt.Sprintf("同步完成（%s）", time.Now().Format("15:04")), nil
+		return fmt.Sprintf("同步完成（%s）", now.Format("15:04")), nil
 	}
 	if firstErr != nil {
 		return "同步失败：" + firstErr.Error(), firstErr
 	}
 	return "暂无新数据", nil
+}
+
+func statFresh(d *ReadDataDetail, now time.Time) bool {
+	if d == nil || d.FetchedAt <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(d.FetchedAt, 0)) < defaultSyncTTL
 }
 
 // SyncPeriod fetches a specific mode + baseTime on demand (e.g., historical week/month/year).
@@ -491,6 +761,7 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 	s.mu.RUnlock()
 
 	newSort := make(map[string]int64, len(nb.Books))
+	handled := make(map[string]bool, len(nb.Books))
 	var merged []QuoteEntry
 
 	for _, b := range nb.Books {
@@ -500,15 +771,20 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 		if b.BookID == "" {
 			continue
 		}
-		newSort[b.BookID] = b.Sort
+		handled[b.BookID] = true
 		// Reuse cached quotes if book's notebook sort timestamp hasn't changed.
 		if prev, ok := oldSort[b.BookID]; ok && prev == b.Sort && len(existingByBook[b.BookID]) > 0 {
+			newSort[b.BookID] = b.Sort
 			merged = append(merged, existingByBook[b.BookID]...)
 			continue
 		}
 		var bookQuotes []QuoteEntry
+		fetchErr := false
 		if b.NoteCount > 0 {
-			if bm, err := client.FetchBookmarks(ctx, apiKey, b.BookID); err == nil {
+			bm, err := client.FetchBookmarks(ctx, apiKey, b.BookID)
+			if err != nil {
+				fetchErr = true
+			} else {
 				for _, item := range bm.Updated {
 					txt := cleanQuoteText(item.MarkText)
 					if !isGoodQuoteLength(txt) {
@@ -526,35 +802,70 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 				}
 			}
 		}
-		if b.ReviewCount > 0 {
-			if rv, err := client.FetchMineReviews(ctx, apiKey, b.BookID, 15); err == nil {
+		if b.ReviewCount > 0 && ctx.Err() == nil {
+			rv, err := client.FetchMineReviews(ctx, apiKey, b.BookID, 15)
+			if err != nil {
+				fetchErr = true
+			} else {
 				for _, wrap := range rv.Reviews {
 					r := wrap.Review
 					content := cleanQuoteText(r.Content)
 					abstract := cleanQuoteText(r.Abstract)
-					text := content
-					thought := ""
-					if abstract != "" && isGoodQuoteLength(abstract) {
-						text = abstract
-						thought = content
-					}
-					if !isGoodQuoteLength(text) {
+					contentGood := isGoodQuoteLength(content)
+					abstractGood := isGoodQuoteLength(abstract)
+					if !contentGood && !abstractGood {
 						continue
 					}
-					bookQuotes = append(bookQuotes, QuoteEntry{
+					entry := QuoteEntry{
 						ID:         "rv:" + r.ReviewID,
 						BookID:     b.BookID,
 						BookTitle:  b.Book.Title,
 						Author:     b.Book.Author,
-						Text:       text,
-						Thought:    thought,
-						Kind:       "thought",
 						CreateTime: r.CreateTime,
-					})
+					}
+					if contentGood {
+						entry.Kind = "thought"
+						entry.Text = content
+						entry.Thought = content
+						if abstractGood {
+							entry.Abstract = abstract
+						}
+					} else {
+						entry.Kind = "summary"
+						entry.Text = abstract
+						entry.Abstract = abstract
+					}
+					bookQuotes = append(bookQuotes, entry)
 				}
 			}
 		}
+		if fetchErr || ctx.Err() != nil {
+			// Preserve this book's previous cache and old sort marker so the next sync retries.
+			if prev, ok := oldSort[b.BookID]; ok {
+				newSort[b.BookID] = prev
+			}
+			if old, ok := existingByBook[b.BookID]; ok {
+				merged = append(merged, old...)
+			}
+			continue
+		}
+		newSort[b.BookID] = b.Sort
 		merged = append(merged, bookQuotes...)
+	}
+
+	// If the context expires partway through, preserve all untouched books instead of
+	// overwriting the cache with a partial subset.
+	if ctx.Err() != nil {
+		for bookID, old := range existingByBook {
+			if !handled[bookID] {
+				merged = append(merged, old...)
+			}
+		}
+		for bookID, prev := range oldSort {
+			if _, ok := newSort[bookID]; !ok {
+				newSort[bookID] = prev
+			}
+		}
 	}
 
 	merged = deduplicateAndLimitQuotes(merged, maxCachedQuotes)
@@ -610,29 +921,70 @@ func deduplicateAndLimitQuotes(in []QuoteEntry, limit int) []QuoteEntry {
 	return out
 }
 
-// SelectQuote chooses a quote according to config (pinned / daily / random / source filter).
+// SelectQuote chooses a quote according to config (pinned / daily / random / source / favorites / hidden).
 func (s *WeReadStore) SelectQuote(now time.Time, seq int) *QuoteEntry {
 	s.mu.RLock()
 	cfg := s.cfg
 	all := s.qcache.Quotes
 	s.mu.RUnlock()
 
-	if cfg.QuoteSource == QuoteSourceSummary || len(all) == 0 {
+	if len(all) == 0 {
 		return nil
 	}
-	var pool []QuoteEntry
+	hidden := make(map[string]bool, len(cfg.HiddenQuoteIDs))
+	for _, id := range cfg.HiddenQuoteIDs {
+		hidden[id] = true
+	}
+	var visible []QuoteEntry
 	for _, q := range all {
-		if cfg.PinnedQuoteID != "" && q.ID == cfg.PinnedQuoteID {
-			cp := q
-			return &cp
+		if !hidden[q.ID] {
+			visible = append(visible, q)
 		}
-		if cfg.QuoteSource == QuoteSourceThought && q.Kind != "thought" {
-			continue
+	}
+	if len(visible) == 0 {
+		return nil
+	}
+	if cfg.PinnedQuoteID != "" {
+		for _, q := range visible {
+			if q.ID == cfg.PinnedQuoteID {
+				cp := q
+				return &cp
+			}
+		}
+	}
+	var pool []QuoteEntry
+	for _, q := range visible {
+		switch cfg.QuoteSource {
+		case QuoteSourceThought:
+			if q.Thought == "" {
+				continue
+			}
+			q.Text = q.Thought
+		case QuoteSourceSummary:
+			if q.Abstract == "" {
+				continue
+			}
+			q.Text = q.Abstract
 		}
 		pool = append(pool, q)
 	}
 	if len(pool) == 0 {
-		pool = all
+		if cfg.QuoteSource == QuoteSourceSummary {
+			return nil
+		}
+		pool = visible
+	}
+	if cfg.FavoritesOnly {
+		fav := make([]QuoteEntry, 0, len(pool))
+		for _, q := range pool {
+			if containsID(cfg.FavoriteQuoteIDs, q.ID) {
+				fav = append(fav, q)
+			}
+		}
+		// Do not leave the lockscreen blank when the user has not favorited any matching quote yet.
+		if len(fav) > 0 {
+			pool = fav
+		}
 	}
 	var idx int
 	if cfg.QuoteRefresh == QuoteRefreshRandom {
@@ -668,6 +1020,27 @@ func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) st
 	}
 }
 
+// ApplyPreset applies one of the three curated lockscreen presets.
+func ApplyPreset(cfg *AppConfig, preset string) {
+	switch preset {
+	case "one":
+		cfg.Template = TplOneAuto
+		cfg.Frame = FramePoster
+		cfg.Corner = CornerRound
+		cfg.Contrast = ContrastHigh
+	case "poster":
+		cfg.Template = TplDataPoster
+		cfg.Frame = FrameFullscreen
+		cfg.Corner = CornerRound
+		cfg.Contrast = ContrastHigh
+	case "cover":
+		cfg.Template = TplBookCover
+		cfg.Frame = FrameFullscreen
+		cfg.Corner = CornerRound
+		cfg.Contrast = ContrastHigh
+	}
+}
+
 // NextSleepSeq increments and persists the sleep counter used for per-sleep rotation.
 func (s *WeReadStore) NextSleepSeq() int {
 	var next int
@@ -690,17 +1063,27 @@ func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClie
 	if err != nil {
 		return
 	}
-	f, err := os.Create(dst + ".tmp")
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return
+	}
+	f, err := os.CreateTemp(dir, ".cover-*.tmp")
 	if err != nil {
 		return
 	}
+	tmp := f.Name()
 	if err := png.Encode(f, img); err != nil {
-		f.Close()
-		_ = os.Remove(dst + ".tmp")
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return
 	}
-	f.Close()
-	_ = os.Rename(dst+".tmp", dst)
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 func (s *WeReadStore) coverFilePath(bookID string) string {

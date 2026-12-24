@@ -524,7 +524,7 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 	// Book title + reading time
 	titleFace := mustFace(fb, ui.FontSerif, 30)
 	metaFace := mustFace(fb, ui.FontSans, 19)
-	bookTitle := "最近在读"
+	bookTitle := "最久阅读"
 	bookSub := fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
 	if data.PeriodStat != nil && len(data.PeriodStat.ReadLongest) > 0 {
 		top := data.PeriodStat.ReadLongest[0]

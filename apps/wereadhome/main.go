@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,15 +43,11 @@ func main() {
 
 	if *daemonMode {
 		// Load fonts on-demand per sleep draw so the idle daemon stays at ~4MB RAM on KPW4.
+		var daemonSyncing atomic.Bool
 		renderForDaemon := func(w, h int) (*image.Gray, error) {
 			// Always reload config & caches from disk so interactive UI edits take effect immediately
 			// and NextSleepSeq never overwrites newly saved settings with stale in-memory config.
 			store.Reload()
-			if store.HasAPIKey() {
-				ctx, cancel := context.WithTimeout(context.Background(), daemonTimeout)
-				_, _ = store.SyncAll(ctx, false)
-				cancel()
-			}
 			dfb, err := ui.LoadSystemFonts()
 			if err != nil {
 				return nil, err
@@ -59,23 +56,18 @@ func main() {
 
 			now := time.Now()
 			seq := store.NextSleepSeq()
-			cfg := store.Config()
-			periodStat := store.GetStat(cfg.LockMode, 0)
-			annualStat := store.GetStat(ModeAnnually, 0)
-			var topCover image.Image
-			if periodStat != nil && len(periodStat.ReadLongest) > 0 {
-				topCover = store.LoadBookCover(periodStat.ReadLongest[0].BookID())
+			img := RenderWallpaper(dfb, wallpaperDataFor(store, now, seq), w, h)
+			// Cache-first: draw the lockscreen immediately from local data, then refresh
+			// quietly in the background so slow/offline Wi-Fi never delays the lock screen.
+			if store.HasAPIKey() && daemonSyncing.CompareAndSwap(false, true) {
+				go func() {
+					defer daemonSyncing.Store(false)
+					ctx, cancel := context.WithTimeout(context.Background(), daemonTimeout)
+					defer cancel()
+					_, _ = store.SyncAll(ctx, false)
+				}()
 			}
-			wd := WallpaperData{
-				Now:        now,
-				Config:     cfg,
-				PeriodStat: periodStat,
-				AnnualStat: annualStat,
-				Quote:      store.SelectQuote(now, seq),
-				TopCover:   topCover,
-				Seq:        seq,
-			}
-			return RenderWallpaper(dfb, wd, w, h), nil
+			return img, nil
 		}
 		if err := screensaver.RunDaemon(appID, appName, renderForDaemon); err != nil {
 			fmt.Fprintf(os.Stderr, "wereadhome daemon error: %v\n", err)
@@ -135,27 +127,50 @@ func main() {
 	}
 
 	type syncMsg struct {
-		notice string
-		full   bool
+		notice     string
+		full       bool
+		failed     bool
+		authFailed bool
 	}
 	syncCh := make(chan syncMsg, 8)
+	syncReqCh := make(chan bool, 4)
 	sendSync := func(m syncMsg) {
 		select {
 		case syncCh <- m:
 		default:
 		}
 	}
+	requestSync := func(force bool) {
+		select {
+		case syncReqCh <- force:
+		default:
+		}
+	}
 
+	pendingForce := false
+	pendingEnable := false
 	startAsyncSync := func(force bool) {
 		if st.Syncing {
+			if force {
+				pendingForce = true
+			}
 			return
 		}
 		st.Syncing = true
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			msg, _ := store.SyncAll(ctx, force)
-			sendSync(syncMsg{notice: msg, full: true})
+			msg, err := store.SyncAll(ctx, force)
+			failed, authFailed := false, false
+			if err != nil {
+				failed = true
+				var ae *APIError
+				if isAuthError(err, &ae) {
+					authFailed = true
+					msg = "API Key 已失效或过期，请在菜单中更新 Key"
+				}
+			}
+			sendSync(syncMsg{notice: msg, full: true, failed: failed, authFailed: authFailed})
 		}()
 	}
 
@@ -177,6 +192,7 @@ func main() {
 	}
 
 	var webSrv *ConfigWebServer
+	webEventCh := make(chan string, 4)
 	closeWeb := func() {
 		if webSrv != nil {
 			webSrv.Close()
@@ -186,6 +202,22 @@ func main() {
 		st.QRURL = ""
 	}
 	defer closeWeb()
+	openQR := func() string {
+		closeWeb()
+		ws, err := StartConfigWebServer(store, func(msg string) {
+			select {
+			case webEventCh <- msg:
+			default:
+			}
+		})
+		if err != nil {
+			return err.Error()
+		}
+		webSrv = ws
+		st.ShowQR = true
+		st.QRURL = ws.URL()
+		return ""
+	}
 
 	redraw := func(full bool) *ScreenLayout {
 		st.Now = time.Now()
@@ -240,12 +272,63 @@ func main() {
 			fmt.Fprintln(os.Stderr, "wereadhome: power key pressed, exiting UI")
 			return
 		case <-idleCh:
+			if st.ShowQR {
+				// Phone-side configuration needs time; keep the QR page alive while the phone
+				// is active and only close the local server after 10 minutes of real inactivity.
+				if webSrv != nil && webSrv.IdleFor() < 10*time.Minute {
+					resetIdle()
+					continue
+				}
+				closeWeb()
+				pendingEnable = false
+				st.Notice = "配置页长时间无操作，已自动关闭"
+				layout = redraw(true)
+				resetIdle()
+				continue
+			}
+			if st.ShowMenu || st.ShowPreview {
+				resetIdle()
+				continue
+			}
 			fmt.Fprintln(os.Stderr, "wereadhome: idle timeout reached, exiting UI")
 			return
+		case force := <-syncReqCh:
+			startAsyncSync(force)
+		case msg := <-webEventCh:
+			closeWeb()
+			st.Notice = msg
+			if strings.HasPrefix(msg, "API Key 已保存") {
+				st.SyncErr = false
+				st.AuthFailed = false
+				layout = redraw(true)
+				requestSync(true)
+			} else {
+				pendingEnable = false
+				st.SyncErr = false
+				st.AuthFailed = false
+				layout = redraw(true)
+			}
 		case res := <-syncCh:
 			st.Syncing = false
 			st.Notice = res.notice
+			st.SyncErr = res.failed && !res.authFailed
+			st.AuthFailed = res.authFailed
 			layout = redraw(res.full && !st.ShowMenu && !st.ShowQR)
+			if pendingForce {
+				pendingForce = false
+				st.Notice = "正在联网同步微信读书数据..."
+				startAsyncSync(true)
+				layout = redraw(false)
+			}
+			if pendingEnable && !res.failed && store.HasCachedData() {
+				pendingEnable = false
+				if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
+					st.Notice = err.Error()
+				} else {
+					st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+				}
+				layout = redraw(true)
+			}
 		case ev, ok := <-touch.Events():
 			if !ok {
 				return
@@ -285,34 +368,30 @@ func main() {
 					return
 				case hit.Action == "open_menu":
 					st.ShowMenu = true
+					st.ShowAdvanced = false
 					layout = redraw(false)
 				case hit.Action == "close_menu":
 					st.ShowMenu = false
 					layout = redraw(true)
 				case hit.Action == "open_qr":
 					st.ShowMenu = false
-					ws, err := StartConfigWebServer(store, func(msg string) {
-						sendSync(syncMsg{notice: msg, full: false})
-						if store.HasAPIKey() {
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-								defer cancel()
-								m, _ := store.SyncAll(ctx, true)
-								sendSync(syncMsg{notice: m, full: true})
-							}()
-						}
-					})
-					if err != nil {
-						st.Notice = err.Error()
-						layout = redraw(false)
-					} else {
-						webSrv = ws
-						st.ShowQR = true
-						st.QRURL = ws.URL()
-						layout = redraw(false)
+					if msg := openQR(); msg != "" {
+						st.Notice = msg
 					}
+					layout = redraw(false)
 				case hit.Action == "close_qr":
+					pendingEnable = false
 					closeWeb()
+					layout = redraw(true)
+				case hit.Action == "open_preview":
+					st.ShowMenu = false
+					st.ShowPreview = true
+					layout = redraw(true)
+				case hit.Action == "close_preview":
+					st.ShowPreview = false
+					layout = redraw(true)
+				case hit.Action == "toggle_advanced":
+					st.ShowAdvanced = !st.ShowAdvanced
 					layout = redraw(true)
 				case hit.Action == "sync":
 					st.ShowMenu = false
@@ -320,11 +399,32 @@ func main() {
 					startAsyncSync(true)
 					layout = redraw(false)
 				case hit.Action == "clear_all":
+					pendingEnable = false
 					_ = store.ClearCredentialsAndCache()
+					st.SyncErr = false
+					st.AuthFailed = false
 					st.Notice = "已清除 API Key 与全部本地缓存"
 					st.ShowMenu = false
 					layout = redraw(true)
 				case hit.Action == "ss:enable":
+					st.ShowMenu = false
+					if !store.HasCachedData() {
+						// Content-first: never enable a blank lockscreen. Guide the user through
+						// Key configuration + sync, then continue enabling automatically.
+						pendingEnable = true
+						if !store.HasAPIKey() {
+							if msg := openQR(); msg != "" {
+								st.Notice = msg
+							} else {
+								st.Notice = "请扫码配置 API Key，完成后将自动同步并开启锁屏"
+							}
+						} else {
+							st.Notice = "正在同步微信读书数据，完成后将自动开启锁屏..."
+							startAsyncSync(true)
+						}
+						layout = redraw(false)
+						break
+					}
 					if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 						st.Notice = err.Error()
 					} else {
@@ -366,16 +466,62 @@ func main() {
 					st.QuoteIdx++
 					layout = redraw(false)
 				case hit.Action == "quote:pin":
-					_, _, qs := store.QuoteSummary()
-					if len(qs) > 0 {
-						q := qs[st.QuoteIdx%len(qs)]
-						_ = store.UpdateConfig(func(c *AppConfig) { c.PinnedQuoteID = q.ID })
+					quoteID := layout.ShownQuoteID
+					if quoteID == "" {
+						_, _, qs := store.QuoteSummary()
+						if len(qs) > 0 {
+							quoteID = qs[st.QuoteIdx%len(qs)].ID
+						}
+					}
+					if quoteID != "" {
+						_ = store.UpdateConfig(func(c *AppConfig) { c.PinnedQuoteID = quoteID })
 						st.Notice = "已固定为锁屏金句"
 					}
 					layout = redraw(false)
 				case hit.Action == "quote:unpin":
 					_ = store.UpdateConfig(func(c *AppConfig) { c.PinnedQuoteID = "" })
 					st.Notice = "已恢复自动轮换金句"
+					layout = redraw(false)
+				case hit.Action == "quote:favorite":
+					quoteID := layout.ShownQuoteID
+					if quoteID != "" {
+						wasFav := containsID(store.Config().FavoriteQuoteIDs, quoteID)
+						_ = store.ToggleFavoriteQuote(quoteID)
+						if wasFav {
+							st.Notice = "已取消收藏"
+						} else {
+							st.Notice = "已收藏，可在菜单中开启「仅收藏轮换」"
+						}
+					}
+					layout = redraw(false)
+				case hit.Action == "quote:hide":
+					quoteID := layout.ShownQuoteID
+					if quoteID != "" {
+						_ = store.ToggleHiddenQuote(quoteID)
+						st.Notice = "已隐藏此句，不再用于锁屏轮换"
+					}
+					layout = redraw(false)
+				case hit.Action == "quote:unhide_all":
+					_ = store.UnhideAllQuotes()
+					st.Notice = "已恢复全部隐藏句子"
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "preset:"):
+					preset := strings.TrimPrefix(hit.Action, "preset:")
+					_ = store.UpdateConfig(func(c *AppConfig) { ApplyPreset(c, preset) })
+					st.Notice = "已应用预设，可点「预览锁屏」查看效果"
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "contrast:"):
+					v := strings.TrimPrefix(hit.Action, "contrast:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.Contrast = v })
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "favscope:"):
+					v := strings.TrimPrefix(hit.Action, "favscope:") == "only"
+					_ = store.UpdateConfig(func(c *AppConfig) { c.FavoritesOnly = v })
+					if v {
+						st.Notice = "锁屏金句将优先从收藏句库中轮换"
+					} else {
+						st.Notice = "锁屏金句已恢复全部句库轮换"
+					}
 					layout = redraw(false)
 				case strings.HasPrefix(hit.Action, "tpl:"):
 					v := strings.TrimPrefix(hit.Action, "tpl:")
@@ -411,6 +557,26 @@ func main() {
 				layout = redraw(true)
 			}
 		}
+	}
+}
+
+// wallpaperDataFor assembles everything RenderWallpaper needs from local config + cache.
+func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData {
+	cfg := store.Config()
+	periodStat := store.GetStat(cfg.LockMode, 0)
+	annualStat := store.GetStat(ModeAnnually, 0)
+	var topCover image.Image
+	if periodStat != nil && len(periodStat.ReadLongest) > 0 {
+		topCover = store.LoadBookCover(periodStat.ReadLongest[0].BookID())
+	}
+	return WallpaperData{
+		Now:        now,
+		Config:     cfg,
+		PeriodStat: periodStat,
+		AnnualStat: annualStat,
+		Quote:      store.SelectQuote(now, seq),
+		TopCover:   topCover,
+		Seq:        seq,
 	}
 }
 
@@ -491,6 +657,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		}, w, h)
 	}
 
+	stInactive := screensaver.Status{}
 	samples := []struct {
 		name string
 		img  *image.Gray
@@ -501,6 +668,9 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-ui-ranking.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabRanking, Mode: ModeMonthly, Now: now}).Canvas.Img},
 		{"wereadhome-ui-notes.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabNotes, Mode: ModeMonthly, Now: now}).Canvas.Img},
 		{"wereadhome-ui-settings.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, Now: now}).Canvas.Img},
+		{"wereadhome-ui-settings-advanced.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, ShowAdvanced: true, Now: now}).Canvas.Img},
+		{"wereadhome-lock-preview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowPreview: true, Now: now}).Canvas.Img},
+		{"wereadhome-onboarding.png", RenderDashboard(fb, w, h, NewWeReadStore(""), stInactive, UIState{Tab: TabOverview, Mode: ModeMonthly, Now: now}).Canvas.Img},
 		{"wereadhome-lock-one-heatmap.png", mkWP(TplOneHeatmap)},
 		{"wereadhome-lock-one-bar.png", mkWP(TplOneBar)},
 		{"wereadhome-lock-one-clock.png", mkWP(TplOneClock)},
@@ -529,6 +699,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 func buildSampleStore(now time.Time) *WeReadStore {
 	store := NewWeReadStore("")
 	_ = store.SetAPIKey("wrk-sample-preview-only")
+	_ = store.UpdateConfig(func(c *AppConfig) { c.LastSyncAt = now.Unix() })
 
 	cmp := 0.18
 	readRate := 88.0

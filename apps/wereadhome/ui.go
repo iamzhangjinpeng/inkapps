@@ -30,22 +30,27 @@ type HitTarget struct {
 
 // ScreenLayout holds the rendered dashboard frame and all touch hitboxes.
 type ScreenLayout struct {
-	Canvas *ui.Canvas
-	Hits   []HitTarget
+	Canvas       *ui.Canvas
+	Hits         []HitTarget
+	ShownQuoteID string
 }
 
 // UIState holds transient UI navigation and overlay states.
 type UIState struct {
-	Tab      int
-	Mode     string
-	BaseTime int64 // 0 = current period
-	QuoteIdx int
-	ShowMenu bool
-	ShowQR   bool
-	QRURL    string
-	Notice   string
-	Syncing  bool
-	Now      time.Time
+	Tab          int
+	Mode         string
+	BaseTime     int64 // 0 = current period
+	QuoteIdx     int
+	ShowMenu     bool
+	ShowAdvanced bool
+	ShowQR       bool
+	QRURL        string
+	ShowPreview  bool
+	Notice       string
+	Syncing      bool
+	SyncErr      bool
+	AuthFailed   bool
+	Now          time.Time
 }
 
 // RenderDashboard renders the full interactive WeRead Home screen including optional overlays.
@@ -62,43 +67,80 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	pad := roundInt(float64(w) * 0.045)
 	cw := w - 2*pad
 
+	// Lockscreen full-screen preview (uses real cache, or bundled sample data before setup).
+	if st.ShowPreview {
+		pstore := store
+		if !store.HasCachedData() {
+			pstore = buildSampleStore(st.Now)
+			userCfg := store.Config()
+			_ = pstore.UpdateConfig(func(c *AppConfig) {
+				sampleKey := c.APIKey
+				*c = userCfg
+				if c.APIKey == "" {
+					c.APIKey = sampleKey
+				}
+			})
+		}
+		seq := pstore.Config().SleepSeq + 1
+		c.Img = RenderWallpaper(fb, wallpaperDataFor(pstore, st.Now, seq), w, h)
+		bw, bh := 152, 48
+		bx, by := w-bw-24, 24
+		c.FillRoundedRect(bx-4, by-4, bw+8, bh+8, 12, 0xFF)
+		c.StrokeRoundedRect(bx, by, bw, bh, 10, 2, 0x22, 0xFF)
+		pf := mustFace(fb, ui.FontSans, 20)
+		c.DrawText(pf, "退出预览", bx+(bw-ui.MeasureString(pf, "退出预览"))/2, by+(bh-pf.Metrics().Height.Ceil())/2, 0x11, 1)
+		layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(bx, by, bx+bw, by+bh), Action: "close_preview"})
+		return layout
+	}
+
+	onboarding := !store.HasAPIKey() && !store.HasCachedData()
+
 	// 1. Top Header Bar
 	topH := 86
 	brandFace := mustFace(fb, ui.FontSans, clampInt(w/28, 28, 38))
 	c.DrawText(brandFace, "WeRead Home", pad, (topH-brandFace.Metrics().Height.Ceil())/2, 0x08, 2)
+	brandW := ui.MeasureString(brandFace, "WeRead Home")
+	subHdrFace := mustFace(fb, ui.FontSans, 17)
+	c.DrawText(subHdrFace, "阅读统计锁屏", pad+brandW+14, (topH-subHdrFace.Metrics().Height.Ceil())/2+4, 0x66, 0)
 
-	// Period segmented pill tabs on right
-	modes := []string{ModeWeekly, ModeMonthly, ModeAnnually, ModeOverall}
-	segW := 320
-	segH := 48
-	segX := w - pad - segW
-	segY := (topH - segH) / 2
-	c.StrokeRoundedRect(segX, segY, segW, segH, 24, 2, 0x22, 0xFF)
-	tabW := segW / 4
-	segFace := mustFace(fb, ui.FontSans, 19)
-	for i, m := range modes {
-		tx := segX + i*tabW
-		if m == st.Mode {
-			c.FillRoundedRect(tx+3, segY+3, tabW-6, segH-6, 21, 0x11)
-			lbl := ModeLabelCN(m)
-			lw := ui.MeasureString(segFace, lbl)
-			c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0xFF, 1)
-		} else {
-			lbl := ModeLabelCN(m)
-			lw := ui.MeasureString(segFace, lbl)
-			c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0x22, 0)
+	// Period segmented pill tabs on right (hidden during first-run onboarding).
+	if !onboarding {
+		modes := []string{ModeWeekly, ModeMonthly, ModeAnnually, ModeOverall}
+		segW := 320
+		segH := 48
+		segX := w - pad - segW
+		segY := (topH - segH) / 2
+		c.StrokeRoundedRect(segX, segY, segW, segH, 24, 2, 0x22, 0xFF)
+		tabW := segW / 4
+		segFace := mustFace(fb, ui.FontSans, 19)
+		for i, m := range modes {
+			tx := segX + i*tabW
+			if m == st.Mode {
+				c.FillRoundedRect(tx+3, segY+3, tabW-6, segH-6, 21, 0x11)
+				lbl := ModeLabelCN(m)
+				lw := ui.MeasureString(segFace, lbl)
+				c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+			} else {
+				lbl := ModeLabelCN(m)
+				lw := ui.MeasureString(segFace, lbl)
+				c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0x22, 0)
+			}
+			layout.Hits = append(layout.Hits, HitTarget{
+				Rect:   image.Rect(tx, segY-6, tx+tabW, segY+segH+6),
+				Action: "mode:" + m,
+			})
 		}
-		layout.Hits = append(layout.Hits, HitTarget{
-			Rect:   image.Rect(tx, segY-6, tx+tabW, segY+segH+6),
-			Action: "mode:" + m,
-		})
 	}
 	c.DrawHLine(pad, topH, cw, 2, 0x22)
 
 	// 2. Period Stepper Sub-bar (< 2026年12月 >) + Notice pill
 	subY := topH + 14
 	subH := 48
-	if st.Mode != ModeOverall {
+	if onboarding {
+		pFace := mustFace(fb, ui.FontSans, 20)
+		lbl := "配置 API Key 后可按本周 / 本月 / 本年 / 总计查看阅读统计"
+		c.DrawText(pFace, lbl, (w-ui.MeasureString(pFace, lbl))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x66, 0)
+	} else if st.Mode != ModeOverall {
 		pLabel := formatPeriodLabel(st.Mode, st.BaseTime, st.Now)
 		pFace := mustFace(fb, ui.FontSans, 22)
 		pw := ui.MeasureString(pFace, pLabel)
@@ -119,6 +161,13 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		pFace := mustFace(fb, ui.FontSans, 22)
 		lbl := "全部历史阅读总览"
 		c.DrawText(pFace, lbl, (w-ui.MeasureString(pFace, lbl))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x11, 1)
+	}
+	// Sync freshness / failure hint on the right side of the stepper bar.
+	if !onboarding {
+		statusLbl, statusGray := syncStatusLabel(store, store.Config(), st, st.Now)
+		statusFace := mustFace(fb, ui.FontSans, 17)
+		sw := ui.MeasureString(statusFace, statusLbl)
+		c.DrawText(statusFace, statusLbl, w-pad-sw, subY+(subH-statusFace.Metrics().Height.Ceil())/2+3, statusGray, 0)
 	}
 
 	// Bottom navigation bar geometry
@@ -217,7 +266,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	if st.ShowQR {
 		layout.Hits = renderQROverlay(c, fb, w, h, st.QRURL, store.MaskedAPIKey())
 	} else if st.ShowMenu {
-		layout.Hits = renderSettingsOverlay(c, fb, w, h, store, status)
+		layout.Hits = renderSettingsOverlay(c, fb, w, h, store, status, st)
 	}
 
 	return layout
@@ -235,12 +284,16 @@ func renderOnboardingEmpty(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, 
 	c.DrawText(titleFace, t, cx-ui.MeasureString(titleFace, t)/2, cy, 0x08, 2)
 	cy += 60
 
-	desc := "通过微信读书官方 Skill API Key，即可在 Kindle 上查看阅读统计图表、年度热力图、24h 节律与个人划线，并设为 ONE 日历风格锁屏。"
+	desc := "通过微信读书官方 Skill API Key，查看阅读统计、年度热力图、24h 节律与个人划线，并设为墨水屏锁屏。先配置或预览，再开启锁屏。"
 	lines := ui.WrapText(bodyFace, desc, rect.Dx()-100)
 	h := c.DrawWrappedText(bodyFace, lines, rect.Min.X+50, cy, 1.48, 0x33, 0)
-	cy += h + 46
+	cy += h + 16
+	note := "非微信读书官方应用，仅只读访问你本人的官方 Skill 数据。"
+	noteFace := mustFace(fb, ui.FontSans, 17)
+	c.DrawText(noteFace, note, cx-ui.MeasureString(noteFace, note)/2, cy, 0x77, 0)
+	cy += 48
 
-	btnW, btnH := 340, 68
+	btnW, btnH := 360, 66
 	bx := cx - btnW/2
 	c.FillRoundedRect(bx, cy, btnW, btnH, 14, 0x11)
 	bLabel := "手机扫码配置 API Key"
@@ -248,6 +301,14 @@ func renderOnboardingEmpty(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, 
 	layout.Hits = append(layout.Hits, HitTarget{
 		Rect:   image.Rect(bx, cy, bx+btnW, cy+btnH),
 		Action: "open_qr",
+	})
+	cy += btnH + 18
+	c.StrokeRoundedRect(bx, cy, btnW, btnH, 14, 2, 0x22, 0xFF)
+	pLabel := "先看锁屏预览（示例）"
+	c.DrawText(btnFace, pLabel, cx-ui.MeasureString(btnFace, pLabel)/2, cy+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x11, 1)
+	layout.Hits = append(layout.Hits, HitTarget{
+		Rect:   image.Rect(bx, cy, bx+btnW, cy+btnH),
+		Action: "open_preview",
 	})
 }
 
@@ -541,24 +602,45 @@ func renderTabRanking(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *Re
 
 func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *WeReadStore, st UIState, layout *ScreenLayout) {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
-	books, totalNotes, quotes := store.QuoteSummary()
+	books, totalNotes, _ := store.QuoteSummary()
+	quotes := store.VisibleQuotes()
 	cfg := store.Config()
+	hiddenN := len(cfg.HiddenQuoteIDs)
 
 	// Top summary row
 	hdrFace := mustFace(fb, ui.FontSans, 24)
 	subFace := mustFace(fb, ui.FontSans, 19)
 	c.DrawText(hdrFace, "我的笔记与锁屏金句", x0, y0, 0x08, 1)
-	sumStr := fmt.Sprintf("共 %d 本书 · %d 条笔记 · 已精选 %d 句", books, totalNotes, len(quotes))
+	favN := 0
+	for _, q := range quotes {
+		if containsID(cfg.FavoriteQuoteIDs, q.ID) {
+			favN++
+		}
+	}
+	sumStr := fmt.Sprintf("共 %d 本书 · %d 条笔记 · 可见 %d 句 · 已收藏 %d 句", books, totalNotes, len(quotes), favN)
 	c.DrawText(subFace, sumStr, x0, y0+38, 0x55, 0)
+	if hiddenN > 0 {
+		restoreLbl := fmt.Sprintf("已隐藏 %d 句 · 恢复", hiddenN)
+		rw := ui.MeasureString(subFace, restoreLbl) + 24
+		rr := image.Rect(x0+w-rw, y0+30, x0+w, y0+70)
+		c.StrokeRoundedRect(rr.Min.X, rr.Min.Y, rr.Dx(), rr.Dy(), 10, 1, 0x55, 0xFF)
+		c.DrawText(subFace, restoreLbl, rr.Min.X+12, rr.Min.Y+8, 0x22, 0)
+		layout.Hits = append(layout.Hits, HitTarget{Rect: rr, Action: "quote:unhide_all"})
+	}
 
 	cardTop := y0 + 84
-	btnH := 64
-	cardBot := y0 + h - btnH - 26
+	btnH := 56
+	rowGap := 12
+	reserve := 2*btnH + rowGap + 22
+	cardBot := y0 + h - reserve
 	cardRect := image.Rect(x0, cardTop, x0+w, cardBot)
 	c.StrokeRoundedRect(cardRect.Min.X, cardRect.Min.Y, cardRect.Dx(), cardRect.Dy(), 18, 2, 0x22, 0xFA)
 
 	if len(quotes) == 0 {
 		msg := "暂无已缓存的个人划线。请在配置 API Key 后点击「刷新」同步你的微信读书笔记。"
+		if hiddenN > 0 {
+			msg = "当前所有句子都已隐藏。点击右上角「恢复」可重新显示。"
+		}
 		lns := ui.WrapText(subFace, msg, cardRect.Dx()-80)
 		th := ui.MeasureWrappedHeight(subFace, lns, 1.5)
 		c.DrawWrappedText(subFace, lns, cardRect.Min.X+40, cardRect.Min.Y+(cardRect.Dy()-th)/2, 1.5, 0x55, 0)
@@ -572,9 +654,17 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	idx = idx % len(quotes)
 	q := quotes[idx]
 
+	layout.ShownQuoteID = q.ID
+	isFav := containsID(cfg.FavoriteQuoteIDs, q.ID)
 	badge := "个人划线"
-	if q.Kind == "thought" {
+	switch q.Kind {
+	case "thought":
 		badge = "个人想法"
+	case "summary":
+		badge = "阅读摘要"
+	}
+	if isFav {
+		badge += " · 已收藏"
 	}
 	if cfg.PinnedQuoteID != "" && cfg.PinnedQuoteID == q.ID {
 		badge += " · 已设为锁屏金句"
@@ -591,16 +681,26 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	drawAutoFitQuote(c, fb, image.Rect(cardRect.Min.X+44, cardRect.Min.Y+88, cardRect.Max.X-44, cardRect.Max.Y-40),
 		"“"+q.Text+"”", attr, 0x11, 0x55)
 
-	// Bottom action buttons: 换一条 / 设为锁屏金句 (or 取消锁定)
-	by := cardBot + 20
+	// Bottom action buttons (2 rows): 换一条 / 锁屏固定；收藏 / 隐藏。
+	by := cardBot + 18
 	gap := 18
 	halfW := (w - gap) / 2
-	btnFace := mustFace(fb, ui.FontSans, 22)
+	btnFace := mustFace(fb, ui.FontSans, 21)
+	drawBtn := func(x, y, bw int, label, action string, primary, selected bool) {
+		if primary {
+			c.FillRoundedRect(x, y, bw, btnH, 12, 0x18)
+			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+		} else if selected {
+			c.FillRoundedRect(x, y, bw, btnH, 12, 0x11)
+			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+		} else {
+			c.StrokeRoundedRect(x, y, bw, btnH, 12, 2, 0x22, 0xFF)
+			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x11, 1)
+		}
+		layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(x, y, x+bw, y+btnH), Action: action})
+	}
 
-	c.StrokeRoundedRect(x0, by, halfW, btnH, 12, 2, 0x22, 0xFF)
-	nextLbl := fmt.Sprintf("换一条 (%d/%d)", idx+1, len(quotes))
-	c.DrawText(btnFace, nextLbl, x0+(halfW-ui.MeasureString(btnFace, nextLbl))/2, by+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x11, 1)
-	layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(x0, by, x0+halfW, by+btnH), Action: "quote:next"})
+	drawBtn(x0, by, halfW, fmt.Sprintf("换一条 (%d/%d)", idx+1, len(quotes)), "quote:next", false, false)
 
 	pinLbl := "设为锁屏金句"
 	pinAction := "quote:pin"
@@ -608,17 +708,27 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 		pinLbl = "取消锁屏固定"
 		pinAction = "quote:unpin"
 	}
-	c.FillRoundedRect(x0+halfW+gap, by, halfW, btnH, 12, 0x18)
-	c.DrawText(btnFace, pinLbl, x0+halfW+gap+(halfW-ui.MeasureString(btnFace, pinLbl))/2, by+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
-	layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(x0+halfW+gap, by, x0+w, by+btnH), Action: pinAction})
+	drawBtn(x0+halfW+gap, by, halfW, pinLbl, pinAction, true, false)
+
+	by2 := by + btnH + rowGap
+	favLbl := "收藏此句"
+	if isFav {
+		favLbl = "已收藏（点击取消）"
+	}
+	drawBtn(x0, by2, halfW, favLbl, "quote:favorite", false, isFav)
+	drawBtn(x0+halfW+gap, by2, halfW, "隐藏此句（不再轮换）", "quote:hide", false, false)
 }
 
-func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status) []HitTarget {
+func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status, st UIState) []HitTarget {
 	var hits []HitTarget
 	cfg := store.Config()
+	expanded := st.ShowAdvanced
 
 	mw := minInt(w-84, 860)
-	mh := minInt(h-160, 880)
+	mh := minInt(h-160, 440)
+	if expanded {
+		mh = minInt(h-110, 1280)
+	}
 	mx := (w - mw) / 2
 	my := (h - mh) / 2
 
@@ -641,7 +751,7 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	hits = append(hits, HitTarget{Rect: closeR, Action: "close_menu"})
 	cy += 52
 
-	// Lockscreen status banner
+	// Lockscreen status banner + last sync freshness
 	ssText := "当前锁屏：Kindle 原生屏保"
 	if status.Active {
 		if status.IsCurrentOwner(appID) {
@@ -650,8 +760,10 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 			ssText = "当前锁屏：" + status.OwnerName + "（开启将自动切换）"
 		}
 	}
+	syncLbl, _ := syncStatusLabel(store, cfg, st, st.Now)
+	ssLine := truncateToWidth(sFace, ssText+" · "+syncLbl, iw-28)
 	c.FillRoundedRect(mx+pad, cy, iw, 44, 10, 0xF0)
-	c.DrawText(sFace, ssText, mx+pad+14, cy+10, 0x22, 0)
+	c.DrawText(sFace, ssLine, mx+pad+14, cy+10, 0x22, 0)
 	cy += 58
 
 	drawRow := func(label string, opts []struct {
@@ -683,7 +795,7 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		cy += bh + 20
 	}
 
-	// Lockscreen enable / disable
+	// Lockscreen enable / disable (content-first handled by main loop)
 	drawRow("锁屏开关", []struct {
 		lbl, act string
 		sel      bool
@@ -692,72 +804,121 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		{"关闭并恢复原生", "ss:disable", !status.IsCurrentOwner(appID)},
 	})
 
-	// 7 Templates (4 ONE-style + 3 poster/cover)
-	drawRow("锁屏模板（ONE 日历 / 海报）", []struct {
+	// One-tap presets: cover the three common use cases before exposing advanced options.
+	drawRow("一键预设", []struct {
 		lbl, act string
 		sel      bool
 	}{
-		{"ONE·自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
-		{"ONE·年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
-		{"ONE·周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
-		{"ONE·24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
+		{"ONE · 日历风", "preset:one", cfg.Template == TplOneAuto || cfg.Template == TplOneHeatmap || cfg.Template == TplOneBar || cfg.Template == TplOneClock || cfg.Template == TplOneAuthor},
+		{"纯数据海报", "preset:poster", cfg.Template == TplDataPoster},
+		{"最久阅读封面", "preset:cover", cfg.Template == TplBookCover},
 	})
+
+	advancedLbl := "高级设置"
+	if expanded {
+		advancedLbl = "收起高级"
+	}
 	drawRow("", []struct {
 		lbl, act string
 		sel      bool
 	}{
-		{"ONE·作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
-		{"纯数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
-		{"在读书籍封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
-	})
-
-	// Frame & corner
-	drawRow("外框与圆角", []struct {
-		lbl, act string
-		sel      bool
-	}{
-		{"海报框", "frame:" + FramePoster, cfg.Frame == FramePoster},
-		{"留白卡", "frame:" + FrameCard, cfg.Frame == FrameCard},
-		{"全屏", "frame:" + FrameFullscreen, cfg.Frame == FrameFullscreen},
-		{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
-		{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
-	})
-
-	// Lockscreen stat period
-	drawRow("锁屏统计周期", []struct {
-		lbl, act string
-		sel      bool
-	}{
-		{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
-		{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
-		{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
-		{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
-	})
-
-	// Quote refresh & source
-	drawRow("锁屏划线刷新 & 来源", []struct {
-		lbl, act string
-		sel      bool
-	}{
-		{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
-		{"每次锁屏随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
-		{"划线+想法", "qsrc:" + QuoteSourceAll, cfg.QuoteSource == QuoteSourceAll},
-		{"仅阅读摘要", "qsrc:" + QuoteSourceSummary, cfg.QuoteSource == QuoteSourceSummary},
-	})
-
-	// Account & Sync
-	keyLabel := "扫码配置 API Key"
-	if store.HasAPIKey() {
-		keyLabel = "更新 Key (" + store.MaskedAPIKey() + ")"
-	}
-	drawRow("账号与数据", []struct {
-		lbl, act string
-		sel      bool
-	}{
-		{keyLabel, "open_qr", false},
+		{"预览锁屏", "open_preview", false},
+		{advancedLbl, "toggle_advanced", expanded},
 		{"立即全量同步", "sync", false},
-		{"清除Key与缓存", "clear_all", false},
 	})
+
+	if expanded {
+		// All 7 templates
+		drawRow("锁屏模板（ONE 日历 / 海报）", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{"ONE·自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
+			{"ONE·年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
+			{"ONE·周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
+			{"ONE·24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
+		})
+		drawRow("", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{"ONE·作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
+			{"纯数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
+			{"最久阅读封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
+		})
+
+		// Frame & corner
+		drawRow("外框与圆角", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{"海报框", "frame:" + FramePoster, cfg.Frame == FramePoster},
+			{"留白卡", "frame:" + FrameCard, cfg.Frame == FrameCard},
+			{"全屏", "frame:" + FrameFullscreen, cfg.Frame == FrameFullscreen},
+			{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
+			{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
+		})
+
+		// Contrast (previously missing from UI)
+		drawRow("画面对比度", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
+			{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
+		})
+
+		// Lockscreen stat period
+		drawRow("锁屏统计周期", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
+			{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
+			{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
+			{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
+		})
+
+		// Quote refresh & source
+		drawRow("锁屏划线刷新 & 来源", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
+			{"每次锁屏随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
+			{"划线+想法", "qsrc:" + QuoteSourceAll, cfg.QuoteSource == QuoteSourceAll},
+			{"仅个人想法", "qsrc:" + QuoteSourceThought, cfg.QuoteSource == QuoteSourceThought},
+			{"仅阅读摘要", "qsrc:" + QuoteSourceSummary, cfg.QuoteSource == QuoteSourceSummary},
+		})
+
+		// Local quote pool curation scope
+		hiddenN := len(cfg.HiddenQuoteIDs)
+		restoreLbl := "恢复隐藏句"
+		if hiddenN > 0 {
+			restoreLbl = fmt.Sprintf("恢复隐藏句(%d)", hiddenN)
+		}
+		drawRow("锁屏句库（仅本地筛选）", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{"全部句库", "favscope:all", !cfg.FavoritesOnly},
+			{"仅收藏轮换", "favscope:only", cfg.FavoritesOnly},
+			{restoreLbl, "quote:unhide_all", false},
+		})
+
+		// Account & data
+		keyLabel := "扫码配置 API Key"
+		if store.HasAPIKey() {
+			keyLabel = "更新 Key (" + store.MaskedAPIKey() + ")"
+		}
+		drawRow("账号与数据", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{keyLabel, "open_qr", false},
+			{"清除Key与缓存", "clear_all", false},
+		})
+	}
 
 	return hits
 }
@@ -812,6 +973,32 @@ func renderQROverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, url, maskedKey str
 	c.FillRoundedRect(bx, by, btnW, btnH, 12, 0x18)
 	c.DrawText(sFace, "完成并关闭", cx-ui.MeasureString(sFace, "完成并关闭")/2, by+(btnH-sFace.Metrics().Height.Ceil())/2, 0xFF, 1)
 	return []HitTarget{{Rect: image.Rect(bx, by, bx+btnW, by+btnH), Action: "close_qr"}}
+}
+
+func syncStatusLabel(store *WeReadStore, cfg AppConfig, st UIState, now time.Time) (string, uint8) {
+	if st.AuthFailed {
+		return "Key 失效 · 显示缓存", 0x08
+	}
+	if st.SyncErr {
+		return "同步失败 · 显示缓存", 0x08
+	}
+	if !store.HasAPIKey() && store.HasCachedData() {
+		return "离线缓存", 0x44
+	}
+	if cfg.LastSyncAt > 0 {
+		t := time.Unix(cfg.LastSyncAt, 0).In(now.Location())
+		if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+			return "今日 " + t.Format("15:04"), 0x44
+		}
+		if t.Year() == now.Year() {
+			return t.Format("01-02 15:04"), 0x44
+		}
+		return t.Format("2006-01-02 15:04"), 0x44
+	}
+	if store.HasCachedData() {
+		return "本地缓存", 0x55
+	}
+	return "尚未同步", 0x55
 }
 
 func formatPeriodLabel(mode string, baseTime int64, now time.Time) string {

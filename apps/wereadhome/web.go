@@ -9,7 +9,10 @@ import (
 	"html/template"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
@@ -19,13 +22,16 @@ import (
 // official WeRead Skill API Key (obtained from https://weread.qq.com/r/weread-skills)
 // from a phone browser without typing on Kindle.
 type ConfigWebServer struct {
-	store     *WeReadStore
-	srv       *http.Server
-	url       string
-	port      int
-	fwOpened  bool
-	csrfToken string
-	onUpdated func(msg string)
+	store        *WeReadStore
+	srv          *http.Server
+	url          string
+	host         string
+	port         int
+	fwOpened     bool
+	tokenMu      sync.RWMutex
+	csrfToken    string
+	onUpdated    func(msg string)
+	lastActivity atomic.Int64
 }
 
 func generateCSRFToken() string {
@@ -37,26 +43,87 @@ func generateCSRFToken() string {
 }
 
 func newConfigWebServer(store *WeReadStore, onUpdated func(msg string)) *ConfigWebServer {
-	return &ConfigWebServer{
+	ws := &ConfigWebServer{
 		store:     store,
 		csrfToken: generateCSRFToken(),
 		onUpdated: onUpdated,
 	}
+	ws.lastActivity.Store(time.Now().UnixNano())
+	return ws
+}
+
+// touch records phone-side HTTP activity so the Kindle UI can keep the QR page alive.
+func (ws *ConfigWebServer) touch() {
+	ws.lastActivity.Store(time.Now().UnixNano())
+}
+
+// IdleFor returns how long since the last local HTTP request.
+func (ws *ConfigWebServer) IdleFor() time.Duration {
+	ns := ws.lastActivity.Load()
+	if ns <= 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, ns))
+}
+
+func (ws *ConfigWebServer) currentCSRF() string {
+	ws.tokenMu.RLock()
+	defer ws.tokenMu.RUnlock()
+	return ws.csrfToken
+}
+
+func (ws *ConfigWebServer) rotateCSRF() string {
+	ws.tokenMu.Lock()
+	defer ws.tokenMu.Unlock()
+	ws.csrfToken = generateCSRFToken()
+	return ws.csrfToken
 }
 
 func (ws *ConfigWebServer) validCSRF(token string) bool {
-	if ws.csrfToken == "" || len(token) != len(ws.csrfToken) {
+	current := ws.currentCSRF()
+	if current == "" || len(token) != len(current) {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(ws.csrfToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(token), []byte(current)) == 1
+}
+
+// sameOrigin rejects foreign Host headers and cross-site Origin/Referer values,
+// protecting the local config page against DNS rebinding and CSRF.
+func (ws *ConfigWebServer) sameOrigin(r *http.Request) bool {
+	if ws.host != "" && !strings.EqualFold(r.Host, ws.host) {
+		return false
+	}
+	want := "http://" + r.Host
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !strings.EqualFold(origin, want) {
+		return false
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || !strings.EqualFold(u.Scheme, "http") || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func (ws *ConfigWebServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		if !ws.sameOrigin(r) {
+			http.Error(w, "非法来源", http.StatusForbidden)
+			return
+		}
 		ws.renderPage(w, r.URL.Query().Get("msg"))
 	})
 	mux.HandleFunc("/save", func(w http.ResponseWriter, r *http.Request) {
+		if !ws.sameOrigin(r) {
+			http.Error(w, "非法来源", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
@@ -85,12 +152,19 @@ func (ws *ConfigWebServer) handler() http.Handler {
 		if detail != nil {
 			ws.store.PutStat(ModeMonthly, 0, detail)
 		}
+		ws.rotateCSRF()
+		// Return a standalone success page instead of a redirect: the Kindle side closes this
+		// temporary server right after receiving the callback, so the phone never needs a second request.
+		ws.renderResultPage(w, "配置成功", "API Key 已保存并校验通过，Kindle 正在同步你的微信读书数据。现在可以关闭此页面。")
 		if ws.onUpdated != nil {
 			ws.onUpdated("API Key 已保存，正在同步阅读数据...")
 		}
-		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已保存并验证通过！Kindle 正在同步你的微信读书数据。"), http.StatusSeeOther)
 	})
 	mux.HandleFunc("/clear", func(w http.ResponseWriter, r *http.Request) {
+		if !ws.sameOrigin(r) {
+			http.Error(w, "非法来源", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
@@ -100,11 +174,12 @@ func (ws *ConfigWebServer) handler() http.Handler {
 			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
+		ws.rotateCSRF()
 		_ = ws.store.ClearCredentialsAndCache()
+		ws.renderResultPage(w, "已清除", "已清除本机 API Key 与全部阅读缓存。现在可以关闭此页面。")
 		if ws.onUpdated != nil {
 			ws.onUpdated("已清除 API Key 与本地缓存")
 		}
-		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已清除本机 API Key 与全部阅读缓存"), http.StatusSeeOther)
 	})
 	return mux
 }
@@ -114,20 +189,25 @@ func StartConfigWebServer(store *WeReadStore, onUpdated func(msg string)) (*Conf
 	if ip == "" {
 		return nil, fmt.Errorf("未检测到局域网 Wi-Fi IP，请先连接 Wi-Fi")
 	}
-	ln, err := net.Listen("tcp", ":8901")
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "8901"))
 	if err != nil {
-		ln, err = net.Listen("tcp", ":0")
+		ln, err = net.Listen("tcp", net.JoinHostPort(ip, "0"))
 		if err != nil {
 			return nil, fmt.Errorf("启动局域网配置页失败: %w", err)
 		}
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
+	addr := ln.Addr().(*net.TCPAddr)
 	ws := newConfigWebServer(store, onUpdated)
-	ws.url = fmt.Sprintf("http://%s:%d", ip, port)
-	ws.port = port
-	ws.fwOpened = screensaver.OpenFirewallPort(port)
+	ws.host = net.JoinHostPort(ip, fmt.Sprintf("%d", addr.Port))
+	ws.url = "http://" + ws.host
+	ws.port = addr.Port
+	ws.fwOpened = screensaver.OpenFirewallPort(ws.port)
+	h := ws.handler()
 	ws.srv = &http.Server{
-		Handler:           ws.handler(),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws.touch()
+			h.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -212,6 +292,7 @@ input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border
     {{if .MaskedKey}}
     <div class="status">当前已配置 Key：<code>{{.MaskedKey}}</code></div>
     {{end}}
+    <div class="status">{{.SyncStatus}}</div>
 
     <form method="post" action="/save">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -232,22 +313,65 @@ input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border
 </body>
 </html>`))
 
+var resultPageTmpl = template.Must(template.New("result").Parse(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>WeRead Home · {{.Title}}</title>
+<style>
+body{margin:0;padding:28px 18px;background:#f5f6f8;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;line-height:1.6}
+.card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:24px 20px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+h1{margin:0 0 12px;font-size:21px}
+p{margin:0;color:#374151;font-size:15px}
+.note{margin-top:14px;color:#6b7280;font-size:13px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>{{.Title}}</h1>
+  <p>{{.Message}}</p>
+  <p class="note">WeRead Home · 仅在本机局域网临时服务中处理，不经过第三方服务器。</p>
+</div>
+</body>
+</html>`))
+
+func (ws *ConfigWebServer) renderResultPage(w http.ResponseWriter, title, msg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = resultPageTmpl.Execute(w, struct {
+		Title   string
+		Message string
+	}{Title: title, Message: msg})
+}
+
 func (ws *ConfigWebServer) renderPage(w http.ResponseWriter, msg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	isErr := msg != "" && !strings.HasPrefix(msg, "已保存") && !strings.HasPrefix(msg, "已清除")
+	cfg := ws.store.Config()
+	syncStatus := "本地缓存：暂无"
+	if ws.store.HasCachedData() {
+		syncStatus = "本地缓存：已有阅读数据"
+	}
+	if cfg.LastSyncAt > 0 {
+		syncStatus += " · 上次同步 " + time.Unix(cfg.LastSyncAt, 0).Format("2006-01-02 15:04")
+	}
 	_ = configPageTmpl.Execute(w, struct {
 		OfficialURL string
 		MaskedKey   string
+		SyncStatus  string
 		Msg         string
 		IsErr       bool
 		CSRF        string
 	}{
 		OfficialURL: wereadSkillPage,
 		MaskedKey:   ws.store.MaskedAPIKey(),
+		SyncStatus:  syncStatus,
 		Msg:         msg,
 		IsErr:       isErr,
-		CSRF:        ws.csrfToken,
+		CSRF:        ws.currentCSRF(),
 	})
 }

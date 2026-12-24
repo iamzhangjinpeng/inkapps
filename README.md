@@ -26,7 +26,8 @@ inkapps/
 │   ├── wifitransfer/      # 独立原生「无线快传」（手机扫码完整无线文件管理 + 快捷传书/传图）
 │   ├── inkclock/          # 独立原生「墨水时钟」（机械翻页时钟 + 番茄专注钟，横竖屏 + 深浅双主题）
 │   ├── inkweb/            # 独立原生「墨水网页」（全屏 Chromium Web App 启动器 + 扫码配站 + 切站面板）
-│   └── xiaoliuren/        # 独立原生「小六壬」（像素手掌掌诀 + 月上起日/日上起时 + 农历换算 + 横竖屏）
+│   ├── xiaoliuren/        # 独立原生「小六壬」（像素手掌掌诀 + 月上起日/日上起时 + 农历换算 + 横竖屏）
+│   └── wereadhome/        # 独立原生「WeRead Home」（微信读书统计看板 + 锁屏热力/词云/书籍封面）
 ├── scripts/
 │   ├── BookOfAnswers.sh   # 《答案之书》书架入口（含精装封面）
 │   ├── LocalScreensaver.sh# 《本地屏保》书架入口（含相册封面）
@@ -36,7 +37,8 @@ inkapps/
 │   ├── WiFiTransfer.sh    # 《无线快传》书架入口（含无线传输封面）
 │   ├── InkClock.sh        # 《墨水时钟》书架入口（含翻页时钟封面）
 │   ├── InkWeb.sh          # 《墨水网页》书架入口（含全屏网页封面）
-│   └── XiaoLiuRen.sh      # 《小六壬》书架入口（含像素手掌封面）
+│   ├── XiaoLiuRen.sh      # 《小六壬》书架入口（含像素手掌封面）
+│   └── WeReadHome.sh      # 《WeRead Home》书架入口（含阅读统计封面）
 └── Makefile
 ```
 
@@ -139,6 +141,19 @@ inkapps/
 | :---: | :---: | :---: |
 | <img src="docs/images/xiaoliuren-result.png" width="220" alt="小六壬竖屏起卦结果" /> | <img src="docs/images/xiaoliuren-landscape.png" width="280" alt="小六壬横屏起卦结果" /> | <img src="docs/images/xiaoliuren-keypad.png" width="220" alt="小六壬数字键盘" /> |
 
+### 10. `wereadhome`（WeRead Home · 微信读书统计看板与锁屏）
+
+- **官方 Skill 只读接入**：通过微信读书官方 Agent Gateway 与个人 `WEREAD_API_KEY` 获取阅读统计、个人划线与想法；非微信读书官方应用，不抓取 Cookie、不逆向登录态、不访问 Skill 之外的接口。
+- **配置与首次使用流程**：Kindle 上生成二维码，手机扫码粘贴并校验 Key；配置期间暂停空闲退出，手机端长时间无操作自动关闭本地服务，保存后自动关页并开始同步。支持无 Key 时先看本地示例锁屏预览；未配置且无缓存时不会直接开启空白锁屏，同步完成后自动继续开启。
+- **5 页阅读看板**：总览 KPI、年度 53×7 灰度热力图、24 小时阅读节律玫瑰图、偏好作者词云与最久阅读排行、个人笔记/划线回顾；支持本周/本月/本年/总计及历史周期翻页，并显示上次同步时间、同步失败或 Key 失效状态。
+- **7 套锁屏模板与预设**：ONE 日历风（自动轮换 / 年度热力 / 周期柱图 / 24h 时钟 / 作者词云）、纯数据海报、最久阅读封面；设置页提供「ONE 日历风 / 纯数据海报 / 最久阅读封面」一键预设与高级设置分层，支持海报框 / 留白卡 / 全屏、圆角 / 直角、高对比 / 经典灰、锁屏统计周期、划线刷新与来源筛选，并可全屏实时预览锁屏。
+- **本地句库筛选**：笔记页支持收藏句子、隐藏不想再看到的句子、恢复隐藏句，以及设置里开启「仅收藏轮换」；所有筛选仅保存在本地，不增加微信读书接口请求。
+- **缓存优先与隐私安全**：锁屏守护进程先立即用本地缓存出图，再在同步周期内后台静默刷新，断网或慢 Wi-Fi 不拖慢锁屏；API Key 与缓存保存在 `inkapps/wereadhome/`，配置网页仅绑定当前局域网 IP，带 Host/Origin 校验与一次性 CSRF 令牌；设置里可一键清除 Key 与全部本地缓存。
+
+| 统计看板总览 | 锁屏 ONE·作者词云 | 锁屏实时预览 | 设置与一键预设 |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/images/wereadhome-overview.png" width="200" alt="WeRead Home 统计看板总览" /> | <img src="docs/images/wereadhome-lockscreen.png" width="200" alt="WeRead Home 锁屏作者词云" /> | <img src="docs/images/wereadhome-preview.png" width="200" alt="WeRead Home 锁屏实时预览" /> | <img src="docs/images/wereadhome-settings.png" width="200" alt="WeRead Home 设置面板" /> |
+
 ## 安装与更新
 
 ### 首次安装（免命令行拖拽，适合所有用户）
@@ -155,6 +170,7 @@ inkapps/
    - `InkClock.zip` — 「墨水时钟」
    - `InkWeb.zip` — 「墨水网页」
    - `XiaoLiuRen.zip` — 「小六壬」
+   - `WeReadHome.zip` — 「WeRead Home」
 2. 解压后可看到 `inkapps`（内含 `inkapps/bin/<应用二进制>`）和 `documents`（内含书架启动脚本 `*.sh`）两个文件夹；
 3. 用 USB 线将 Kindle 连上电脑，把这两个文件夹拖进 Kindle U 盘根目录：
    - **Windows**：提示合并文件夹时选「是」，提示同名文件时选「替换目标中的文件」；
@@ -169,10 +185,10 @@ inkapps/
   1. 前往 **[Releases](https://github.com/iamzhangjinpeng/inkapps/releases)** 下载最新版对应的 `*.zip` 并解压；
   2. USB 连接 Kindle，将解压后的 `inkapps/bin/<应用名>` 覆盖到 Kindle 的 `inkapps/bin/`，将 `documents/<应用名>.sh` 覆盖到 Kindle 的 `documents/`（也可按上述首次安装的「合并」方式直接拖入根目录）；
   3. 安全弹出拔线即可使用新版。
-  4. **屏保类应用特别说明**（「本地屏保」「单向历」「ONE壁纸」「摇滚封面」）：如果你此前已开启旧版锁屏守护进程，更新后只需在书架打开对应应用，点菜单里的**「开启」**一次，程序会自动检测到二进制已更新并无缝热重启后台守护进程（无需先点「关闭恢复原生」）。
+  4. **屏保类应用特别说明**（「本地屏保」「单向历」「ONE壁纸」「摇滚封面」「WeRead Home」）：如果你此前已开启旧版锁屏守护进程，更新后只需在书架打开对应应用，点菜单里的**「开启」**一次，程序会自动检测到二进制已更新并无缝热重启后台守护进程（无需先点「关闭恢复原生」）。
 - **开发者（命令行一键更新）**：
   ```sh
-  # 拉取最新代码并一次性更新全部 9 个应用
+  # 拉取最新代码并一次性更新全部 10 个应用
   git pull && make deploy-all KINDLE=/Volumes/Kindle
 
   # 或只更新指定应用（例如墨水网页 + 摇滚封面）
@@ -188,7 +204,7 @@ make preview
 # 2. 交叉编译全部 Kindle ARM 静态单文件（dist/）
 make build-all
 
-# 3. 本地打包 9 个独立拖拽安装包（dist/release/*.zip）
+# 3. 本地打包 10 个独立拖拽安装包（dist/release/*.zip）
 make release-zips
 
 # 4. USB 连接 Kindle 后按需独立部署（或 make deploy-all 一键全部部署）
@@ -201,6 +217,7 @@ make deploy-wifitransfer KINDLE=/Volumes/Kindle    # 部署《无线快传》
 make deploy-inkclock KINDLE=/Volumes/Kindle        # 部署《墨水时钟》
 make deploy-inkweb KINDLE=/Volumes/Kindle          # 部署《墨水网页》
 make deploy-xiaoliuren KINDLE=/Volumes/Kindle      # 部署《小六壬》
+make deploy-wereadhome KINDLE=/Volumes/Kindle      # 部署《WeRead Home》
 ```
 
 ### 问题排查与反馈
