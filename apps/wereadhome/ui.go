@@ -687,15 +687,16 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	halfW := (w - gap) / 2
 	btnFace := mustFace(fb, ui.FontSans, 21)
 	drawBtn := func(x, y, bw int, label, action string, primary, selected bool) {
+		lbl := truncateToWidth(btnFace, label, bw-16)
 		if primary {
 			c.FillRoundedRect(x, y, bw, btnH, 12, 0x18)
-			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+			c.DrawText(btnFace, lbl, x+(bw-ui.MeasureString(btnFace, lbl))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
 		} else if selected {
 			c.FillRoundedRect(x, y, bw, btnH, 12, 0x11)
-			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+			c.DrawText(btnFace, lbl, x+(bw-ui.MeasureString(btnFace, lbl))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
 		} else {
 			c.StrokeRoundedRect(x, y, bw, btnH, 12, 2, 0x22, 0xFF)
-			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x11, 1)
+			c.DrawText(btnFace, lbl, x+(bw-ui.MeasureString(btnFace, lbl))/2, y+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x11, 1)
 		}
 		layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(x, y, x+bw, y+btnH), Action: action})
 	}
@@ -726,8 +727,45 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 
 	mw := minInt(w-84, 860)
 	mh := minInt(h-160, 440)
+	pad := 36
+	topPad := 30
+	hdrStep := 52
+	bannerH := 44
+	bannerStep := 58
+	labelGap := 32
+	bh := 50
+	rowGap := 20
+	subGap := 10
+	tPx, sPx, bPx := 28, 19, 19
+
 	if expanded {
 		mh = minInt(h-110, 1280)
+		if h < 1260 {
+			mw = minInt(w-48, 860)
+			mh = minInt(h-48, 1280)
+			pad = 24
+			if mh < 820 {
+				topPad = 14
+				hdrStep = 38
+				bannerH = 32
+				bannerStep = 38
+				labelGap = 20
+				bh = 32
+				rowGap = 8
+				subGap = 4
+				tPx, sPx, bPx = 22, 15, 15
+			} else {
+				topPad = 20
+				hdrStep = 44
+				bannerH = 36
+				bannerStep = 46
+				labelGap = 24
+				bh = 38
+				rowGap = 10
+				subGap = 4
+				tPx, sPx, bPx = 24, 17, 17
+			}
+		}
 	}
 	mx := (w - mw) / 2
 	my := (h - mh) / 2
@@ -736,20 +774,20 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	c.FillRoundedRect(mx+10, my+10, mw, mh, 24, 0x99)
 	c.StrokeRoundedRect(mx, my, mw, mh, 24, 3, 0x11, 0xFF)
 
-	pad := 36
 	iw := mw - 2*pad
-	cy := my + 30
+	cy := my + topPad
 
-	tFace := mustFace(fb, ui.FontSans, 28)
-	sFace := mustFace(fb, ui.FontSans, 19)
-	bFace := mustFace(fb, ui.FontSans, 19)
+	tFace := mustFace(fb, ui.FontSans, tPx)
+	sFace := mustFace(fb, ui.FontSans, sPx)
+	bFace := mustFace(fb, ui.FontSans, bPx)
 
 	c.DrawText(tFace, "WeRead Home 设置", mx+pad, cy, 0x08, 2)
-	closeR := image.Rect(mx+mw-pad-84, cy-4, mx+mw-pad, cy+42)
+	closeH := maxInt(34, hdrStep-10)
+	closeR := image.Rect(mx+mw-pad-84, cy-4, mx+mw-pad, cy-4+closeH)
 	c.StrokeRoundedRect(closeR.Min.X, closeR.Min.Y, closeR.Dx(), closeR.Dy(), 10, 2, 0x33, 0xFF)
-	c.DrawText(bFace, "关闭", closeR.Min.X+22, closeR.Min.Y+10, 0x11, 0)
+	c.DrawText(bFace, "关闭", closeR.Min.X+(closeR.Dx()-ui.MeasureString(bFace, "关闭"))/2, closeR.Min.Y+(closeR.Dy()-bFace.Metrics().Height.Ceil())/2, 0x11, 0)
 	hits = append(hits, HitTarget{Rect: closeR, Action: "close_menu"})
-	cy += 52
+	cy += hdrStep
 
 	// Lockscreen status banner + last sync freshness
 	ssText := "当前锁屏：Kindle 原生屏保"
@@ -762,9 +800,9 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	}
 	syncLbl, _ := syncStatusLabel(store, cfg, st, st.Now)
 	ssLine := truncateToWidth(sFace, ssText+" · "+syncLbl, iw-28)
-	c.FillRoundedRect(mx+pad, cy, iw, 44, 10, 0xF0)
-	c.DrawText(sFace, ssLine, mx+pad+14, cy+10, 0x22, 0)
-	cy += 58
+	c.FillRoundedRect(mx+pad, cy, iw, bannerH, 10, 0xF0)
+	c.DrawText(sFace, ssLine, mx+pad+14, cy+(bannerH-sFace.Metrics().Height.Ceil())/2, 0x22, 0)
+	cy += bannerStep
 
 	drawRow := func(label string, opts []struct {
 		lbl, act string
@@ -772,13 +810,12 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	}) {
 		if label != "" {
 			c.DrawText(sFace, label, mx+pad, cy, 0x44, 1)
-			cy += 32
+			cy += labelGap
 		} else {
-			cy -= 10
+			cy -= subGap
 		}
 		gap := 10
 		bw := (iw - gap*(len(opts)-1)) / len(opts)
-		bh := 50
 		for i, o := range opts {
 			bx := mx + pad + i*(bw+gap)
 			if o.sel {
@@ -792,7 +829,7 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 			}
 			hits = append(hits, HitTarget{Rect: image.Rect(bx, cy, bx+bw, cy+bh), Action: o.act})
 		}
-		cy += bh + 20
+		cy += bh + rowGap
 	}
 
 	// Lockscreen enable / disable (content-first handled by main loop)

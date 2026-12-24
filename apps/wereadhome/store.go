@@ -194,12 +194,13 @@ type QuoteCache struct {
 
 // WeReadStore manages local configuration, cached reading stats, quotes, and cover thumbnails.
 type WeReadStore struct {
-	mu     sync.RWMutex
-	dir    string
-	cfg    AppConfig
-	stats  map[string]*ReadDataDetail // key: mode or mode_baseTime
-	qcache QuoteCache
-	client *GatewayClient
+	mu       sync.RWMutex
+	dir      string
+	cfg      AppConfig
+	stats    map[string]*ReadDataDetail // key: mode or mode_baseTime
+	qcache   QuoteCache
+	client   *GatewayClient
+	clearGen uint64
 }
 
 func NewWeReadStore(dir string) *WeReadStore {
@@ -417,7 +418,14 @@ func (s *WeReadStore) saveConfigLocked() error {
 func (s *WeReadStore) Config() AppConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	cp := s.cfg
+	if len(s.cfg.FavoriteQuoteIDs) > 0 {
+		cp.FavoriteQuoteIDs = append([]string(nil), s.cfg.FavoriteQuoteIDs...)
+	}
+	if len(s.cfg.HiddenQuoteIDs) > 0 {
+		cp.HiddenQuoteIDs = append([]string(nil), s.cfg.HiddenQuoteIDs...)
+	}
+	return cp
 }
 
 func (s *WeReadStore) HasAPIKey() bool {
@@ -474,7 +482,11 @@ func (s *WeReadStore) ClearCredentialsAndCache() error {
 	return s.withConfigLock(func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		cfg := s.readDiskConfig()
+		s.clearGen++
+		cfg := s.cfg
+		if s.dir != "" {
+			cfg = s.readDiskConfig()
+		}
 		cfg.APIKey = ""
 		cfg.PinnedQuoteID = ""
 		cfg.FavoriteQuoteIDs = nil
@@ -527,6 +539,30 @@ func (s *WeReadStore) PutStat(mode string, baseTime int64, d *ReadDataDetail) {
 	}
 }
 
+// putStatIfGen writes a stat only if no ClearCredentialsAndCache occurred since gen
+// and an API key is still present.
+func (s *WeReadStore) putStatIfGen(gen uint64, mode string, baseTime int64, d *ReadDataDetail) bool {
+	if d == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" {
+		return false
+	}
+	s.stats[statKey(mode, baseTime)] = d
+	if s.dir != "" {
+		_ = writeJSONAtomic(s.statCachePath(mode, baseTime), d, 0600)
+	}
+	return true
+}
+
+func (s *WeReadStore) isStaleSync(gen uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == ""
+}
+
 func (s *WeReadStore) QuoteSummary() (books int, notes int, quotes []QuoteEntry) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -560,7 +596,7 @@ func (s *WeReadStore) ToggleFavoriteQuote(id string) error {
 	}
 	return s.UpdateConfig(func(c *AppConfig) {
 		if containsID(c.FavoriteQuoteIDs, id) {
-			out := c.FavoriteQuoteIDs[:0]
+			out := make([]string, 0, len(c.FavoriteQuoteIDs))
 			for _, v := range c.FavoriteQuoteIDs {
 				if v != id {
 					out = append(out, v)
@@ -569,14 +605,14 @@ func (s *WeReadStore) ToggleFavoriteQuote(id string) error {
 			c.FavoriteQuoteIDs = out
 			return
 		}
-		out := c.HiddenQuoteIDs[:0]
+		out := make([]string, 0, len(c.HiddenQuoteIDs))
 		for _, v := range c.HiddenQuoteIDs {
 			if v != id {
 				out = append(out, v)
 			}
 		}
 		c.HiddenQuoteIDs = out
-		c.FavoriteQuoteIDs = append(c.FavoriteQuoteIDs, id)
+		c.FavoriteQuoteIDs = append(append([]string(nil), c.FavoriteQuoteIDs...), id)
 	})
 }
 
@@ -588,7 +624,7 @@ func (s *WeReadStore) ToggleHiddenQuote(id string) error {
 	}
 	return s.UpdateConfig(func(c *AppConfig) {
 		if containsID(c.HiddenQuoteIDs, id) {
-			out := c.HiddenQuoteIDs[:0]
+			out := make([]string, 0, len(c.HiddenQuoteIDs))
 			for _, v := range c.HiddenQuoteIDs {
 				if v != id {
 					out = append(out, v)
@@ -597,11 +633,11 @@ func (s *WeReadStore) ToggleHiddenQuote(id string) error {
 			c.HiddenQuoteIDs = out
 			return
 		}
-		c.HiddenQuoteIDs = append(c.HiddenQuoteIDs, id)
+		c.HiddenQuoteIDs = append(append([]string(nil), c.HiddenQuoteIDs...), id)
 		if c.PinnedQuoteID == id {
 			c.PinnedQuoteID = ""
 		}
-		out := c.FavoriteQuoteIDs[:0]
+		out := make([]string, 0, len(c.FavoriteQuoteIDs))
 		for _, v := range c.FavoriteQuoteIDs {
 			if v != id {
 				out = append(out, v)
@@ -622,6 +658,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	lockMode := s.cfg.LockMode
 	client := s.client
 	qUpdated := s.qcache.UpdatedAt
+	gen := s.clearGen
 	s.mu.RUnlock()
 
 	if apiKey == "" {
@@ -659,7 +696,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	var firstErr error
 	synced := 0
 	for _, m := range modes {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.isStaleSync(gen) {
 			break
 		}
 		if !force && statFresh(s.GetStat(m, 0), now) {
@@ -677,30 +714,38 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 			}
 			continue
 		}
-		s.PutStat(m, 0, d)
+		if !s.putStatIfGen(gen, m, 0, d) {
+			return "已取消同步", nil
+		}
 		synced++
 		// Cache top book cover for the active lockscreen period.
 		if len(d.ReadLongest) > 0 && m == lockMode {
-			s.ensureCoverCached(ctx, client, d.ReadLongest[0])
+			s.ensureCoverCached(ctx, client, gen, d.ReadLongest[0])
 		}
 	}
 
 	// Incrementally sync personal highlights & thoughts from top updated notebooks.
 	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
 	quotesSynced := false
-	if needQuotes && ctx.Err() == nil {
-		if err := s.syncQuotesIncremental(ctx, client, apiKey); err != nil {
+	if needQuotes && ctx.Err() == nil && !s.isStaleSync(gen) {
+		if err := s.syncQuotesIncremental(ctx, client, apiKey, gen); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-		} else {
+		} else if !s.isStaleSync(gen) {
 			quotesSynced = true
 		}
 	}
 
+	if s.isStaleSync(gen) {
+		return "已取消同步", nil
+	}
+
 	if synced > 0 || quotesSynced {
 		_ = s.UpdateConfig(func(c *AppConfig) {
-			c.LastSyncAt = now.Unix()
+			if strings.TrimSpace(c.APIKey) != "" {
+				c.LastSyncAt = now.Unix()
+			}
 		})
 		return fmt.Sprintf("同步完成（%s）", now.Format("15:04")), nil
 	}
@@ -722,6 +767,7 @@ func (s *WeReadStore) SyncPeriod(ctx context.Context, mode string, baseTime int6
 	s.mu.RLock()
 	apiKey := strings.TrimSpace(s.cfg.APIKey)
 	client := s.client
+	gen := s.clearGen
 	s.mu.RUnlock()
 	if apiKey == "" {
 		return nil, fmt.Errorf("未配置微信读书 API Key")
@@ -730,7 +776,9 @@ func (s *WeReadStore) SyncPeriod(ctx context.Context, mode string, baseTime int6
 	if err != nil {
 		return nil, err
 	}
-	s.PutStat(mode, baseTime, d)
+	if !s.putStatIfGen(gen, mode, baseTime, d) {
+		return nil, fmt.Errorf("已清除缓存，取消写入")
+	}
 	return d, nil
 }
 
@@ -738,12 +786,12 @@ func isAuthError(err error, target **APIError) bool {
 	var ae *APIError
 	if errors.As(err, &ae) {
 		*target = ae
-		return ae.Code == -2010 || ae.Code == -2012 || ae.Code == 401
+		return ae.Code == -2010 || ae.Code == -2012 || ae.Code == 401 || ae.Code == 403
 	}
 	return false
 }
 
-func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *GatewayClient, apiKey string) error {
+func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *GatewayClient, apiKey string, gen uint64) error {
 	nb, err := client.FetchNotebooks(ctx, apiKey, maxNotebookSync, 0)
 	if err != nil {
 		return err
@@ -871,6 +919,10 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 	merged = deduplicateAndLimitQuotes(merged, maxCachedQuotes)
 
 	s.mu.Lock()
+	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" {
+		s.mu.Unlock()
+		return nil
+	}
 	s.qcache = QuoteCache{
 		TotalBookCount: nb.TotalBookCount,
 		TotalNoteCount: nb.TotalNoteCount,
@@ -1051,8 +1103,8 @@ func (s *WeReadStore) NextSleepSeq() int {
 	return next
 }
 
-func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClient, item ReadLongestItem) {
-	if s.dir == "" || item.BookID() == "" || item.CoverURL() == "" {
+func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClient, gen uint64, item ReadLongestItem) {
+	if s.dir == "" || item.BookID() == "" || item.CoverURL() == "" || s.isStaleSync(gen) {
 		return
 	}
 	dst := s.coverFilePath(item.BookID())
@@ -1060,7 +1112,7 @@ func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClie
 		return
 	}
 	img, err := client.DownloadCover(ctx, item.CoverURL())
-	if err != nil {
+	if err != nil || s.isStaleSync(gen) {
 		return
 	}
 	dir := filepath.Dir(dst)
@@ -1078,6 +1130,13 @@ func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClie
 		return
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	s.mu.RLock()
+	stale := s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == ""
+	s.mu.RUnlock()
+	if stale {
 		_ = os.Remove(tmp)
 		return
 	}
@@ -1218,13 +1277,12 @@ func ComputeStreaks(daily map[string]int64, today time.Time) (current int, longe
 	run := 1
 	longest = 1
 	for i := 1; i < len(days); i++ {
-		diff := int(days[i].Sub(days[i-1]).Hours() / 24)
-		if diff == 1 {
+		if days[i-1].AddDate(0, 0, 1).Equal(days[i]) {
 			run++
 			if run > longest {
 				longest = run
 			}
-		} else if diff > 1 {
+		} else if !days[i-1].Equal(days[i]) {
 			run = 1
 		}
 	}

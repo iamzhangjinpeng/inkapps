@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
+	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
 
 // handlerTransport executes an http.Handler in-process without opening any local TCP socket,
@@ -505,6 +512,8 @@ func TestSyncQuotesPreservesOldCacheOnMidwayCancel(t *testing.T) {
 		}
 	}))
 	store.mu.Lock()
+	store.cfg.APIKey = "wrk-key"
+	gen := store.clearGen
 	store.qcache = QuoteCache{
 		BookSortMap: map[string]int64{"b1": 9, "b2": 19},
 		Quotes: []QuoteEntry{
@@ -514,7 +523,7 @@ func TestSyncQuotesPreservesOldCacheOnMidwayCancel(t *testing.T) {
 	}
 	store.mu.Unlock()
 
-	if err := store.syncQuotesIncremental(ctx, store.client, "wrk-key"); err != nil {
+	if err := store.syncQuotesIncremental(ctx, store.client, "wrk-key", gen); err != nil {
 		t.Fatalf("syncQuotesIncremental: %v", err)
 	}
 	_, _, qs := store.QuoteSummary()
@@ -636,5 +645,155 @@ func TestWebPageShowsCacheAndSyncStatus(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "已有阅读数据") || !strings.Contains(body, "2026-12-24 14:32") {
 		t.Fatalf("web config page missing cache/sync status: %s", body)
+	}
+}
+
+func TestSyncAllDoesNotResurrectCacheAfterClear(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	if err := store.SetAPIKey("wrk-inflight-key"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+
+	reqStarted := make(chan struct{}, 1)
+	releaseReq := make(chan struct{})
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		<-releaseReq
+		_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":7200,"readDays":4}`))
+	}))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = store.SyncAll(context.Background(), true)
+	}()
+
+	<-reqStarted
+	if err := store.ClearCredentialsAndCache(); err != nil {
+		t.Fatalf("ClearCredentialsAndCache: %v", err)
+	}
+	close(releaseReq)
+	<-done
+
+	if store.HasAPIKey() {
+		t.Fatalf("expected API key to remain cleared")
+	}
+	if store.HasCachedData() {
+		t.Fatalf("in-flight SyncAll resurrected cached stats/quotes after clear")
+	}
+	if cfg := store.Config(); cfg.LastSyncAt != 0 {
+		t.Fatalf("in-flight SyncAll resurrected LastSyncAt=%d after clear", cfg.LastSyncAt)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "stat_*.json")); len(matches) != 0 {
+		t.Fatalf("in-flight SyncAll wrote stat files after clear: %v", matches)
+	}
+}
+
+func TestConfigSliceIsolationAndInMemoryClear(t *testing.T) {
+	store := NewWeReadStore("")
+	if err := store.ToggleFavoriteQuote("q1"); err != nil {
+		t.Fatalf("ToggleFavoriteQuote: %v", err)
+	}
+	snap := store.Config()
+	if len(snap.FavoriteQuoteIDs) != 1 || snap.FavoriteQuoteIDs[0] != "q1" {
+		t.Fatalf("unexpected favorites: %+v", snap.FavoriteQuoteIDs)
+	}
+	// Mutating the snapshot must not mutate store internals.
+	snap.FavoriteQuoteIDs[0] = "tampered"
+	if got := store.Config().FavoriteQuoteIDs[0]; got != "q1" {
+		t.Fatalf("Config() leaked internal slice backing array: %q", got)
+	}
+	// Toggling off must not mutate a previously taken snapshot.
+	snap2 := store.Config()
+	if err := store.ToggleFavoriteQuote("q1"); err != nil {
+		t.Fatalf("ToggleFavoriteQuote off: %v", err)
+	}
+	if snap2.FavoriteQuoteIDs[0] != "q1" {
+		t.Fatalf("ToggleFavoriteQuote mutated snapshot backing array: %+v", snap2.FavoriteQuoteIDs)
+	}
+	// Clearing an in-memory store must keep existing template settings and clear credentials.
+	_ = store.UpdateConfig(func(c *AppConfig) { c.Template = TplDataPoster; c.APIKey = "wrk-mem" })
+	if err := store.ClearCredentialsAndCache(); err != nil {
+		t.Fatalf("ClearCredentialsAndCache: %v", err)
+	}
+	if cfg := store.Config(); cfg.APIKey != "" || cfg.Template != TplDataPoster {
+		t.Fatalf("in-memory clear corrupted config: %+v", cfg)
+	}
+}
+
+func TestComputeStreaksAcrossDST(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("tzdata unavailable for America/New_York")
+	}
+	// 2026-03-08 is US Spring-Forward DST (23-hour day).
+	d1 := time.Date(2026, 3, 7, 12, 0, 0, 0, loc)
+	d2 := time.Date(2026, 3, 8, 12, 0, 0, 0, loc)
+	d3 := time.Date(2026, 3, 9, 12, 0, 0, 0, loc)
+	daily := map[string]int64{
+		formatTS(d1): 600,
+		formatTS(d2): 600,
+		formatTS(d3): 600,
+	}
+	cur, longest := ComputeStreaks(daily, d3)
+	if cur != 3 || longest != 3 {
+		t.Fatalf("expected 3-day streak across DST, got cur=%d longest=%d", cur, longest)
+	}
+}
+
+func TestAuthError403AndCoverFallback(t *testing.T) {
+	var target *APIError
+	err403 := &APIError{Code: http.StatusForbidden, Message: "鉴权失败"}
+	if !isAuthError(err403, &target) {
+		t.Fatalf("expected HTTP 403 to be treated as auth error")
+	}
+	if !strings.Contains(err403.Error(), "API Key 无效或已过期") {
+		t.Fatalf("unexpected 403 error message: %q", err403.Error())
+	}
+
+	var buf bytes.Buffer
+	img := image.NewGray(image.Rect(0, 0, 4, 4))
+	img.SetGray(0, 0, color.Gray{Y: 0x44})
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png encode: %v", err)
+	}
+	var seenPaths []string
+	client := newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		if strings.Contains(r.URL.Path, "/t6_") {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(buf.Bytes())
+	})
+	got, err := client.DownloadCover(context.Background(), "https://mock.weread.local/cover/s_123.png")
+	if err != nil {
+		t.Fatalf("DownloadCover fallback failed: %v", err)
+	}
+	if got.Bounds().Dx() != 4 || len(seenPaths) != 2 || !strings.Contains(seenPaths[0], "/t6_") || !strings.Contains(seenPaths[1], "/s_") {
+		t.Fatalf("unexpected fallback sequence: paths=%v bounds=%v", seenPaths, got.Bounds())
+	}
+}
+
+func TestExpandedSettingsFitsSmallKindleScreens(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	store := NewWeReadStore("")
+	st := UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, ShowAdvanced: true, Now: time.Now()}
+	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}, {600, 800}} {
+		layout := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, st)
+		for _, hit := range layout.Hits {
+			if hit.Rect.Min.X < 0 || hit.Rect.Min.Y < 0 || hit.Rect.Max.X > dim[0] || hit.Rect.Max.Y > dim[1] {
+				t.Fatalf("hit %q (%v) overflows %dx%d screen", hit.Action, hit.Rect, dim[0], dim[1])
+			}
+		}
 	}
 }

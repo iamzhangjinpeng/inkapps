@@ -236,7 +236,7 @@ func DrawAnnualHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, year
 	dec31 := time.Date(year, 12, 31, 0, 0, 0, 0, loc)
 	wd := (int(jan1.Weekday()) + 6) % 7 // Monday = 0 .. Sunday = 6
 	gridStart := jan1.AddDate(0, 0, -wd)
-	totalDays := int(dec31.Sub(gridStart).Hours()/24) + 1
+	totalDays := int(math.Round(dec31.Sub(gridStart).Hours()/24)) + 1
 	numCols := (totalDays + 6) / 7
 	if numCols < 52 {
 		numCols = 52

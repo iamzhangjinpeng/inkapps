@@ -174,8 +174,11 @@ func (ws *ConfigWebServer) handler() http.Handler {
 			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
+		if err := ws.store.ClearCredentialsAndCache(); err != nil {
+			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("清除失败："+err.Error()), http.StatusSeeOther)
+			return
+		}
 		ws.rotateCSRF()
-		_ = ws.store.ClearCredentialsAndCache()
 		ws.renderResultPage(w, "已清除", "已清除本机 API Key 与全部阅读缓存。现在可以关闭此页面。")
 		if ws.onUpdated != nil {
 			ws.onUpdated("已清除 API Key 与本地缓存")

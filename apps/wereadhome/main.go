@@ -129,6 +129,7 @@ func main() {
 	type syncMsg struct {
 		notice     string
 		full       bool
+		isFullSync bool
 		failed     bool
 		authFailed bool
 	}
@@ -147,6 +148,15 @@ func main() {
 		}
 	}
 
+	var syncCancel context.CancelFunc
+	cancelActiveSync := func() {
+		if syncCancel != nil {
+			syncCancel()
+			syncCancel = nil
+		}
+	}
+	defer cancelActiveSync()
+
 	pendingForce := false
 	pendingEnable := false
 	startAsyncSync := func(force bool) {
@@ -156,9 +166,11 @@ func main() {
 			}
 			return
 		}
+		cancelActiveSync()
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		syncCancel = cancel
 		st.Syncing = true
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			msg, err := store.SyncAll(ctx, force)
 			failed, authFailed := false, false
@@ -170,7 +182,7 @@ func main() {
 					msg = "API Key 已失效或过期，请在菜单中更新 Key"
 				}
 			}
-			sendSync(syncMsg{notice: msg, full: true, failed: failed, authFailed: authFailed})
+			sendSync(syncMsg{notice: msg, full: true, isFullSync: true, failed: failed, authFailed: authFailed})
 		}()
 	}
 
@@ -178,16 +190,18 @@ func main() {
 		if st.Syncing {
 			return
 		}
+		cancelActiveSync()
+		ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
+		syncCancel = cancel
 		st.Syncing = true
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
 			defer cancel()
 			_, err := store.SyncPeriod(ctx, mode, baseTime)
 			if err != nil {
-				sendSync(syncMsg{notice: "拉取历史周期失败：" + err.Error(), full: false})
+				sendSync(syncMsg{notice: "拉取历史周期失败：" + err.Error(), full: false, isFullSync: false, failed: true})
 				return
 			}
-			sendSync(syncMsg{notice: "", full: false})
+			sendSync(syncMsg{notice: "", full: false, isFullSync: false})
 		}()
 	}
 
@@ -287,6 +301,10 @@ func main() {
 				continue
 			}
 			if st.ShowMenu || st.ShowPreview {
+				st.ShowMenu = false
+				st.ShowAdvanced = false
+				st.ShowPreview = false
+				layout = redraw(true)
 				resetIdle()
 				continue
 			}
@@ -304,6 +322,8 @@ func main() {
 				requestSync(true)
 			} else {
 				pendingEnable = false
+				pendingForce = false
+				cancelActiveSync()
 				st.SyncErr = false
 				st.AuthFailed = false
 				layout = redraw(true)
@@ -319,15 +339,19 @@ func main() {
 				st.Notice = "正在联网同步微信读书数据..."
 				startAsyncSync(true)
 				layout = redraw(false)
-			}
-			if pendingEnable && !res.failed && store.HasCachedData() {
+			} else if res.isFullSync && pendingEnable {
 				pendingEnable = false
-				if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
-					st.Notice = err.Error()
-				} else {
-					st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+				if !res.failed && store.HasCachedData() {
+					if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
+						st.Notice = err.Error()
+					} else {
+						st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+					}
+					layout = redraw(true)
+				} else if res.failed {
+					st.Notice = "同步失败，未自动开启锁屏；请联网重试"
+					layout = redraw(false)
 				}
-				layout = redraw(true)
 			}
 		case ev, ok := <-touch.Events():
 			if !ok {
@@ -335,8 +359,8 @@ func main() {
 			}
 			resetIdle()
 
-			// Horizontal swipe switches between the 5 dashboard pages when no modal is open.
-			if !st.ShowMenu && !st.ShowQR {
+			// Horizontal swipe switches between the 5 dashboard pages when no modal or preview is open.
+			if !st.ShowMenu && !st.ShowQR && !st.ShowPreview {
 				if ev.Kind == input.EventSwipeLeft {
 					st.Tab = (st.Tab + 1) % 5
 					st.Notice = ""
@@ -400,6 +424,8 @@ func main() {
 					layout = redraw(false)
 				case hit.Action == "clear_all":
 					pendingEnable = false
+					pendingForce = false
+					cancelActiveSync()
 					_ = store.ClearCredentialsAndCache()
 					st.SyncErr = false
 					st.AuthFailed = false
@@ -468,7 +494,7 @@ func main() {
 				case hit.Action == "quote:pin":
 					quoteID := layout.ShownQuoteID
 					if quoteID == "" {
-						_, _, qs := store.QuoteSummary()
+						qs := store.VisibleQuotes()
 						if len(qs) > 0 {
 							quoteID = qs[st.QuoteIdx%len(qs)].ID
 						}

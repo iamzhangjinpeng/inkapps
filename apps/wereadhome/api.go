@@ -60,7 +60,7 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	switch e.Code {
-	case -2010, -2012, 401:
+	case -2010, -2012, 401, 403:
 		return "API Key 无效或已过期，请前往官方页重新获取"
 	}
 	if e.Message != "" {
@@ -389,10 +389,19 @@ func (c *GatewayClient) DownloadCover(ctx context.Context, rawURL string) (image
 	if rawURL == "" {
 		return nil, errors.New("empty cover url")
 	}
-	// Prefer larger WeRead cover resolution when s_ thumbnail is returned.
-	rawURL = strings.Replace(rawURL, "/s_", "/t6_", 1)
+	// Prefer larger WeRead cover resolution when s_ thumbnail is returned,
+	// falling back to the original URL if the upgraded variant is unavailable.
+	upgraded := strings.Replace(rawURL, "/s_", "/t6_", 1)
+	if upgraded != rawURL {
+		if img, err := c.downloadCoverURL(ctx, upgraded); err == nil {
+			return img, nil
+		}
+	}
+	return c.downloadCoverURL(ctx, rawURL)
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+func (c *GatewayClient) downloadCoverURL(ctx context.Context, targetURL string) (image.Image, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
