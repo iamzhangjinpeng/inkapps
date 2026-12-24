@@ -21,7 +21,7 @@
    - `/book/bookmarklist`（单书划线原文 `markText`，参数 `bookId`）
    - `/review/list/mine`（单书个人想法与点评 `content`/`abstract`，参数小写 `bookid`）
    - `/shelf/sync`（个人书架书籍列表，展示 `books + albums`，自动过滤 `secret == 1` 私密书籍/专辑；`mp` 文章收藏入口按官方口径属于固定私密项，不上锁屏）
-   - `/book/recommend`（个性化「为你推荐」书单，携带规范必填顶层 `context`，翻页使用上页最后一条 `searchIdx` 作为 `maxIdx`）
+   - `/book/recommend`（个性化「为你推荐」书单，携带规范必填顶层 `context`；单次 `count=64` 请求整份书单，响应不含 `searchIdx`，如需继续翻页以已取条数作为 `maxIdx` 偏移量，并按 `bookId` 去重）
 4. **协议与频率克制**：每次 POST 顶层平铺业务参数并携带 `skill_version`（`1.0.7`）；遇到 `upgrade_info` 非阻塞忽略；前端首帧优先读本地缓存，后台异步更新；锁屏守护进程默认距上次同步 ≥ 2 小时才发起静默更新，采用每段 6 秒、最多两段的后台预算——书架内容优先同步 `/shelf/sync` 与 `/book/recommend`，其余内容优先当前周期与年度统计，首段超时后第二段从剩余过期数据续传；笔记本划线仅对最近更新（`sort` 变化）的 Top 12 本书做增量拉取，并保留掉出 Top 12 的既有缓存；缓存截断优先保留置顶与收藏金句。
 
 ---
