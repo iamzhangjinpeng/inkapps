@@ -51,6 +51,9 @@ type WallpaperData struct {
 	// templates do not draw titles under the top-left exit/top-right menu controls.
 	// Daemon-rendered lockscreens leave this at zero.
 	PreviewTopInset int
+	// EmptySummary replaces the default "connect API key" fallback quote when a key
+	// is already configured but no cached reading data is available yet.
+	EmptySummary string
 }
 
 // RenderWallpaper renders the configured content in the selected presentation
@@ -257,6 +260,9 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 	} else {
 		stat, mode := effectivePeriodData(data)
 		quoteText := BuildFallbackSummary(stat, mode)
+		if stat == nil && data.EmptySummary != "" {
+			quoteText = data.EmptySummary
+		}
 		quoteAttr := ""
 		if data.Quote != nil && data.Quote.Text != "" {
 			quoteText = "“" + data.Quote.Text + "”"
@@ -277,7 +283,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 	if isCard {
 		blitRounded(c, content, contentRect, cardRect, cardRadius, true)
 		hdrFace := mustFace(fb, ui.FontSans, clampInt(roundInt(float64(w)*0.022), 14, 24))
-		hdrText := "WEREAD · 微信读书"
+		hdrText := "微信读书"
 		hw := ui.MeasureString(hdrFace, hdrText)
 		c.DrawText(hdrFace, hdrText, (w-hw)/2, headerY+(headerH-hdrFace.Metrics().Height.Ceil())/2, pal.text, 1)
 
@@ -871,6 +877,9 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 	// Quote or summary below divider
 	quoteStat, quoteMode := effectivePeriodData(data)
 	quoteText := BuildFallbackSummary(quoteStat, quoteMode)
+	if quoteStat == nil && data.EmptySummary != "" {
+		quoteText = data.EmptySummary
+	}
 	quoteAttr := ""
 	if data.Quote != nil && data.Quote.Text != "" {
 		quoteText = "“" + data.Quote.Text + "”"
@@ -882,7 +891,7 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 
 	// Top header + bottom footer
 	hdrFace := mustFace(fb, ui.FontSans, 20)
-	hdr := "WEREAD · 微信读书"
+	hdr := "微信读书"
 	c.DrawText(hdrFace, hdr, (w-ui.MeasureString(hdrFace, hdr))/2, roundInt(float64(h)*0.033), pal.text, 1)
 
 	footFace := mustFace(fb, ui.FontSans, 18)

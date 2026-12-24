@@ -740,7 +740,7 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 	titleFace := mustFace(fb, ui.FontSans, clampInt(w/34, 22, 30))
 	metaFace := mustFace(fb, ui.FontSans, clampInt(w/50, 15, 21))
 
-	hdr := "WEREAD · " + BookshelfSourceLabelCN(data.Config.BookshelfSource)
+	hdr := "微信读书 · " + BookshelfSourceLabelCN(data.Config.BookshelfSource)
 	hw := ui.MeasureString(titleFace, hdr)
 	c.DrawText(titleFace, hdr, (w-hw)/2, cy, pal.text, 1)
 

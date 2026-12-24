@@ -113,21 +113,24 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	pad := roundInt(float64(w) * 0.045)
 	cw := w - 2*pad
 
+	// Explain an empty preview while an existing API key has not produced any cache yet.
+	noCacheNotice := ""
+	if store.HasAPIKey() && !store.HasCachedData() {
+		if st.Syncing {
+			noCacheNotice = "正在同步微信读书数据，请稍候…"
+		} else {
+			noCacheNotice = "暂无本地数据，请打开菜单点「立即同步」"
+		}
+	}
+
 	// Default home view (matching sibling screensaver apps like onepage/danxiangli):
 	// full-screen live lockscreen preview with top-left close badge and top-right menu badge.
 	if !st.ShowDashboard {
 		pstore := store
 		userCfg := store.Config()
-		isSample := !store.HasCachedData()
+		isSample := !store.HasAPIKey() && !store.HasCachedData()
 		if isSample {
-			pstore = buildSampleStore(st.Now)
-			_ = pstore.UpdateConfig(func(c *AppConfig) {
-				sampleKey := c.APIKey
-				*c = userCfg
-				if c.APIKey == "" {
-					c.APIKey = sampleKey
-				}
-			})
+			pstore = buildSamplePreviewStore(st.Now, userCfg)
 		}
 		// Match onepage/danxiangli badge geometry: top-left exit, top-right menu.
 		scale := func(dp int) int {
@@ -145,6 +148,9 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		showBadges := !st.ShowMenu && !st.ShowQR
 
 		wpData := wallpaperDataFor(pstore, st.Now, pstore.Config().SleepSeq+1)
+		if noCacheNotice != "" {
+			wpData.EmptySummary = "尚未同步微信读书数据"
+		}
 		if showBadges {
 			wpData.PreviewTopInset = margin + badgeSz + scale(8)
 		}
@@ -162,7 +168,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		}
 
 		// First-run setup CTA pill at bottom when no API Key and no cache exist yet.
-		if !store.HasAPIKey() && isSample && !st.ShowMenu && !st.ShowQR {
+		if isSample && !st.ShowMenu && !st.ShowQR {
 			ctaW := minInt(w-80, 440)
 			ctaH := 64
 			ctaX := (w - ctaW) / 2
@@ -175,9 +181,13 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 			lbl := "扫码配置微信读书 API Key"
 			c.DrawText(cf, lbl, ctaX+(ctaW-ui.MeasureString(cf, lbl))/2, ctaY+(ctaH-cf.Metrics().Height.Ceil())/2, 0xFF, 1)
 			layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(ctaX, ctaY, ctaX+ctaW, ctaY+ctaH), Action: "open_qr"})
-		} else if st.Notice != "" && !st.ShowMenu && !st.ShowQR {
+		} else if (st.Notice != "" || noCacheNotice != "") && !st.ShowMenu && !st.ShowQR {
 			nf := mustFace(fb, ui.FontSans, 19)
-			msg := truncateToWidth(nf, st.Notice, w-120)
+			notice := st.Notice
+			if notice == "" {
+				notice = noCacheNotice
+			}
+			msg := truncateToWidth(nf, notice, w-120)
 			nw := clampInt(ui.MeasureString(nf, msg)+40, 200, w-80)
 			nh := 48
 			nx := (w - nw) / 2
@@ -199,6 +209,9 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	}
 
 	onboarding := !store.HasAPIKey() && !store.HasCachedData()
+	if st.Notice == "" && noCacheNotice != "" {
+		st.Notice = noCacheNotice
+	}
 
 	// 1. Top Header Bar
 	topH := 86
@@ -325,17 +338,11 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		case TabHeatmap:
 			renderTabHeatmap(c, fb, contentRect, annualStat, st.Now)
 		case TabRhythm:
-			stat := curStat
-			if st.BaseTime == 0 && (stat == nil || len(stat.PreferTime) < 24) {
-				stat = annualStat
-			}
-			renderTabRhythm(c, fb, contentRect, stat)
+			// Keep the selected period honest: do not silently render annual data under
+			// a weekly/monthly header when that period has no rhythm data.
+			renderTabRhythm(c, fb, contentRect, curStat)
 		case TabRanking:
-			stat := curStat
-			if st.BaseTime == 0 && stat == nil {
-				stat = annualStat
-			}
-			renderTabRanking(c, fb, contentRect, stat)
+			renderTabRanking(c, fb, contentRect, curStat)
 		case TabNotes:
 			renderTabNotes(c, fb, contentRect, store, st, layout)
 		default:
@@ -343,7 +350,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		}
 	}
 
-	// 4. Bottom Navigation Tabs + Action Buttons (菜单 / 刷新 / 退出)
+	// 4. Bottom Navigation Tabs + Action Buttons (菜单 / 锁屏 / 退出)
 	btnH := 62
 	btnY := botY + (botH-btnH)/2
 	exitW, menuW, syncW := 100, 100, 100
@@ -484,11 +491,20 @@ func renderTabOverview(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *R
 		{"自然日均", FormatDurationShort(avgSec), "阅读日均 " + FormatDurationShort(readDayAvg)},
 		{"累计笔记", fmt.Sprintf("%d条", totalNotes), fmt.Sprintf("历史总计 · %d本", noteBooks)},
 	}
+	// Narrow 4-column cards cannot fit the long subtitles at readable font sizes;
+	// shorten them instead of truncating the numbers away with an ellipsis.
+	if cardW < 150 {
+		kpis[2].sub = "阅读日均 " + strings.ReplaceAll(FormatDurationShort(readDayAvg), " ", "")
+		kpis[3].sub = fmt.Sprintf("历史 · %d本", noteBooks)
+	}
 	kLblSize := clampInt(cardW/8, 15, 18)
 	kLbl := mustFace(fb, ui.FontSans, kLblSize)
 	baseValFace := mustFace(fb, ui.FontSans, 30)
 	baseValH := baseValFace.Metrics().Height.Ceil()
 	kSubSize := clampInt(cardW/9, 13, 16)
+	if cardW < 150 {
+		kSubSize = 13
+	}
 	kSub := mustFace(fb, ui.FontSans, kSubSize)
 	kPad := 16
 	if cardW < 150 {
@@ -782,7 +798,7 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	c.StrokeRoundedRect(cardRect.Min.X, cardRect.Min.Y, cardRect.Dx(), cardRect.Dy(), 18, 2, 0x22, 0xFA)
 
 	if len(quotes) == 0 {
-		msg := "暂无已缓存的个人划线。请在配置 API Key 后点击「刷新」同步你的微信读书笔记。"
+		msg := "暂无已缓存的个人划线。请配置 API Key 后，在「菜单 → 立即同步」中同步你的微信读书笔记。"
 		if hiddenN > 0 {
 			msg = "当前所有句子都已隐藏。点击右上角「恢复」可重新显示。"
 		}

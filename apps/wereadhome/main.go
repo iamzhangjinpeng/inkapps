@@ -709,16 +709,21 @@ func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData 
 	if periodStat != nil && len(periodStat.ReadLongest) > 0 {
 		topCover = store.LoadBookCover(periodStat.ReadLongest[0].BookID())
 	}
+	emptySummary := ""
+	if store.HasAPIKey() && !store.HasCachedData() {
+		emptySummary = "已配置 API Key，正在等待首次阅读数据同步。"
+	}
 	return WallpaperData{
-		Now:         now,
-		Config:      cfg,
-		PeriodStat:  periodStat,
-		AnnualStat:  annualStat,
-		Quote:       store.SelectQuote(now, seq),
-		TopCover:    topCover,
-		ShelfBooks:  store.BookshelfBooks(cfg.BookshelfSource),
-		ShelfSynced: store.BookshelfSynced(cfg.BookshelfSource),
-		Seq:         seq,
+		Now:          now,
+		Config:       cfg,
+		PeriodStat:   periodStat,
+		AnnualStat:   annualStat,
+		Quote:        store.SelectQuote(now, seq),
+		TopCover:     topCover,
+		ShelfBooks:   store.BookshelfBooks(cfg.BookshelfSource),
+		ShelfSynced:  store.BookshelfSynced(cfg.BookshelfSource),
+		Seq:          seq,
+		EmptySummary: emptySummary,
 	}
 }
 
@@ -1076,6 +1081,23 @@ func buildSampleStore(now time.Time) *WeReadStore {
 		ShelfBooks:     shelfBooks,
 		RecommendBooks: shelfBooks,
 		UpdatedAt:      now.Unix(),
+	})
+	return store
+}
+
+// buildSamplePreviewStore applies the user's presentation preferences to the fixture
+// while keeping the fixture's own API key so UpdateConfig does not treat it as an
+// account switch and wipe the sample caches.
+func buildSamplePreviewStore(now time.Time, userCfg AppConfig) *WeReadStore {
+	store := buildSampleStore(now)
+	_ = store.UpdateConfig(func(c *AppConfig) {
+		sampleKey := c.APIKey
+		sampleSyncAt := c.LastSyncAt
+		*c = userCfg
+		c.APIKey = sampleKey
+		if c.LastSyncAt == 0 {
+			c.LastSyncAt = sampleSyncAt
+		}
 	})
 	return store
 }

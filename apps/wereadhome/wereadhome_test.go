@@ -700,6 +700,86 @@ func TestApplyPresetAndPreviewRender(t *testing.T) {
 	}
 }
 
+func TestHasCachedDataIncludesBookshelfCaches(t *testing.T) {
+	store := NewWeReadStore("")
+	if store.HasCachedData() {
+		t.Fatalf("empty store should not report cached data")
+	}
+	store.SetBookshelfCache(BookshelfCache{
+		ShelfBooks: []BookshelfBook{{BookID: "b1", Title: "三体"}},
+	})
+	if !store.HasCachedData() {
+		t.Fatalf("shelf-only cache should count as cached data")
+	}
+
+	recStore := NewWeReadStore("")
+	recStore.SetBookshelfCache(BookshelfCache{
+		RecommendBooks: []BookshelfBook{{BookID: "b2", Title: "活着"}},
+	})
+	if !recStore.HasCachedData() {
+		t.Fatalf("recommend-only cache should count as cached data")
+	}
+}
+
+func TestUpdateConfigPreservesEnvOnlyAPIKeyWithoutPersisting(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WEREAD_API_KEY", "wrk-env-only-key")
+
+	store := NewWeReadStore(dir)
+	if got := store.Config().APIKey; got != "wrk-env-only-key" {
+		t.Fatalf("env API key not loaded: %q", got)
+	}
+	if err := store.UpdateConfig(func(c *AppConfig) { c.Content = ContentBar }); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if got := store.Config().APIKey; got != "wrk-env-only-key" {
+		t.Fatalf("Updating a preference dropped env API key from memory: %q", got)
+	}
+	if got := store.Config().Content; got != ContentBar {
+		t.Fatalf("preference not applied in memory: %q", got)
+	}
+	data, err := os.ReadFile(store.configPath())
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	var disk AppConfig
+	if err := json.Unmarshal(data, &disk); err != nil {
+		t.Fatalf("unmarshal config.json: %v", err)
+	}
+	if disk.APIKey != "" {
+		t.Fatalf("env-only API key must not be persisted to config.json: %q", disk.APIKey)
+	}
+	if disk.Content != ContentBar {
+		t.Fatalf("preference not persisted: %q", disk.Content)
+	}
+
+	reloaded := NewWeReadStore(dir)
+	if got := reloaded.Config().APIKey; got != "wrk-env-only-key" {
+		t.Fatalf("reloaded store lost env API key: %q", got)
+	}
+}
+
+func TestSamplePreviewStoreKeepsSampleCaches(t *testing.T) {
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	userCfg := defaultConfig()
+	userCfg.Content = ContentBookshelf
+	userCfg.DisplayMode = DisplayOneCard
+
+	store := buildSamplePreviewStore(now, userCfg)
+	if !store.HasCachedData() {
+		t.Fatalf("sample preview store lost its cached data")
+	}
+	if store.GetStat(ModeMonthly, 0) == nil || store.GetStat(ModeAnnually, 0) == nil {
+		t.Fatalf("sample preview store lost its stats")
+	}
+	if got := store.Config(); got.Content != ContentBookshelf || got.DisplayMode != DisplayOneCard {
+		t.Fatalf("sample preview did not preserve user presentation prefs: %+v", got)
+	}
+	if got := store.Config().APIKey; got != "wrk-sample-preview-only" {
+		t.Fatalf("sample preview API key changed unexpectedly: %q", got)
+	}
+}
+
 func TestWebPageShowsCacheAndSyncStatus(t *testing.T) {
 	store := NewWeReadStore("")
 	_ = store.UpdateConfig(func(c *AppConfig) {

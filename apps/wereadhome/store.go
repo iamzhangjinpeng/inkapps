@@ -530,12 +530,16 @@ func (s *WeReadStore) readDiskConfig() AppConfig {
 	return cfg
 }
 
-func (s *WeReadStore) saveConfigLocked() error {
+func (s *WeReadStore) writeConfigLocked(cfg AppConfig) error {
 	if s.dir == "" {
 		return nil
 	}
 	// Strictly 0600 because config.json holds the user's personal API Key.
-	return writeJSONAtomic(s.configPath(), s.cfg, 0600)
+	return writeJSONAtomic(s.configPath(), cfg, 0600)
+}
+
+func (s *WeReadStore) saveConfigLocked() error {
+	return s.writeConfigLocked(s.cfg)
 }
 
 // resetAccountPreferencesLocked clears settings that reference the previous account's
@@ -586,11 +590,13 @@ func (s *WeReadStore) HasAPIKey() bool {
 	return strings.TrimSpace(s.cfg.APIKey) != ""
 }
 
-// HasCachedData reports whether any locally cached reading stats or quotes exist.
+// HasCachedData reports whether any locally cached reading stats, quotes, or
+// bookshelf data exist.
 func (s *WeReadStore) HasCachedData() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.stats) > 0 || len(s.qcache.Quotes) > 0
+	return len(s.stats) > 0 || len(s.qcache.Quotes) > 0 ||
+		len(s.shelf.ShelfBooks) > 0 || len(s.shelf.RecommendBooks) > 0
 }
 
 func (s *WeReadStore) MaskedAPIKey() string {
@@ -612,20 +618,33 @@ func (s *WeReadStore) UpdateConfig(fn func(*AppConfig)) error {
 		defer s.mu.Unlock()
 		// Merge onto the latest on-disk config instead of overwriting the whole file with
 		// a stale in-memory snapshot held by the long-running daemon process.
+		diskKey := ""
+		envKey := strings.TrimSpace(os.Getenv("WEREAD_API_KEY"))
 		cfg := s.cfg
 		if s.dir != "" {
 			cfg = s.readDiskConfig()
+			diskKey = strings.TrimSpace(cfg.APIKey)
+			// Preserve the env-only key in memory while editing unrelated settings.
+			if diskKey == "" && envKey != "" {
+				cfg.APIKey = envKey
+			}
 		}
 		prevKey := strings.TrimSpace(cfg.APIKey)
 		fn(&cfg)
 		cfg.normalize()
-		if strings.TrimSpace(cfg.APIKey) != prevKey {
+		newKey := strings.TrimSpace(cfg.APIKey)
+		if newKey != prevKey {
 			s.clearGen++
 			resetAccountPreferencesLocked(&cfg)
 			s.resetAccountCacheLocked()
 		}
 		s.cfg = cfg
-		return s.saveConfigLocked()
+		// Never persist an env-only key to config.json when saving unrelated settings.
+		diskCfg := cfg
+		if envKey != "" && diskKey == "" && newKey == envKey {
+			diskCfg.APIKey = ""
+		}
+		return s.writeConfigLocked(diskCfg)
 	})
 }
 
