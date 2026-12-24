@@ -1776,6 +1776,176 @@ func TestAllContentsSupportThreeDisplayModes(t *testing.T) {
 	}
 }
 
+func TestLockscreenToggleHighlightsActualOwner(t *testing.T) {
+	// A deployed binary leaves the old daemon running with BinaryUpdated=true;
+	// our app still owns the lockscreen, so 开启锁屏 must remain highlighted.
+	oursUpdated := screensaver.Status{Active: true, OwnerApp: appID, OwnerName: appName, BinaryUpdated: true}
+	if own, native := lockscreenToggleState(oursUpdated); !own || native {
+		t.Fatalf("owned lockscreen with stale binary should highlight enable only, got own=%v native=%v", own, native)
+	}
+	if got := lockscreenStatusText(oursUpdated); !strings.Contains(got, "已开启") {
+		t.Fatalf("owned lockscreen status should say enabled, got %q", got)
+	}
+
+	oursCurrent := screensaver.Status{Active: true, OwnerApp: appID, OwnerName: appName}
+	if own, native := lockscreenToggleState(oursCurrent); !own || native {
+		t.Fatalf("owned lockscreen should highlight enable only, got own=%v native=%v", own, native)
+	}
+
+	other := screensaver.Status{Active: true, OwnerApp: "onepage", OwnerName: "ONE"}
+	if own, native := lockscreenToggleState(other); own || native {
+		t.Fatalf("another inkapps owner should highlight neither toggle, got own=%v native=%v", own, native)
+	}
+	if got := lockscreenStatusText(other); !strings.Contains(got, "ONE") || !strings.Contains(got, "自动切换") {
+		t.Fatalf("other owner status copy mismatch: %q", got)
+	}
+
+	nativeStatus := screensaver.Status{}
+	if own, native := lockscreenToggleState(nativeStatus); own || !native {
+		t.Fatalf("native screensaver should highlight 恢复原生 only, got own=%v native=%v", own, native)
+	}
+
+	external := screensaver.Status{ExternalConflict: true}
+	if own, native := lockscreenToggleState(external); own || native {
+		t.Fatalf("external third-party screensaver should highlight neither toggle, got own=%v native=%v", own, native)
+	}
+	if got := lockscreenStatusText(external); !strings.Contains(got, "第三方") || !strings.Contains(got, "请先关闭") {
+		t.Fatalf("external conflict status copy mismatch: %q", got)
+	}
+
+	unknown := screensaver.Status{Active: true}
+	if got := lockscreenStatusText(unknown); !strings.Contains(got, "其他应用") {
+		t.Fatalf("unknown active owner should fall back to a readable label, got %q", got)
+	}
+}
+
+func TestSettingsBannerShowsNoticeAndSyncState(t *testing.T) {
+	status := screensaver.Status{}
+	if got := settingsBannerText(status, "同步中…", ""); !strings.Contains(got, "Kindle 原生屏保") || !strings.Contains(got, "同步中") {
+		t.Fatalf("settings banner should expose sync state, got %q", got)
+	}
+	const failure = "拉取数据失败：请求超时"
+	if got := settingsBannerText(status, "今日 21:30", failure); got != failure {
+		t.Fatalf("settings banner should show transient notice while menu is open, got %q", got)
+	}
+
+	store := NewWeReadStore("")
+	if lbl, _ := syncStatusLabel(store, store.Config(), UIState{Syncing: true}, time.Now()); lbl != "同步中…" {
+		t.Fatalf("syncStatusLabel should show syncing state, got %q", lbl)
+	}
+}
+
+func TestSettingsContentButtonsUseUniformWidths(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}, {600, 800}} {
+		store := NewWeReadStore("")
+		layout := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, UIState{
+			ShowMenu: true, Now: time.Now(),
+		})
+		var rects []image.Rectangle
+		for _, hit := range layout.Hits {
+			if strings.HasPrefix(hit.Action, "content:") {
+				rects = append(rects, hit.Rect)
+			}
+		}
+		if len(rects) != 8 {
+			t.Fatalf("%dx%d expected 8 content buttons, got %d", dim[0], dim[1], len(rects))
+		}
+		width := rects[0].Dx()
+		rowY := map[int]bool{}
+		for _, r := range rects {
+			if r.Dx() != width {
+				t.Fatalf("%dx%d content button width %d differs from %d (%v)", dim[0], dim[1], r.Dx(), width, rects)
+			}
+			rowY[r.Min.Y] = true
+		}
+		if len(rowY) != 2 {
+			t.Fatalf("%dx%d expected content buttons in 2 even rows, got rows %v", dim[0], dim[1], rowY)
+		}
+	}
+}
+
+func TestClockUsesSelectedPeriodWithLabeledOverallFallback(t *testing.T) {
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	pref := func(idx int) []int64 {
+		out := make([]int64, 24)
+		out[idx] = 3600
+		return out
+	}
+	monthly := &ReadDataDetail{PreferTime: pref(10), PreferTimeWord: "偏好上午阅读"}
+	overall := &ReadDataDetail{PreferTime: pref(16), PreferTimeWord: "偏好夜间阅读"}
+	zeroMonthly := &ReadDataDetail{PreferTime: make([]int64, 24)}
+
+	data := WallpaperData{
+		Now:         now,
+		Config:      AppConfig{Content: ContentClock, DisplayMode: DisplayFullscreen, LockMode: ModeMonthly},
+		PeriodStat:  monthly,
+		OverallStat: overall,
+	}
+	if stat, mode, fallback := clockPeriodData(data); stat != monthly || mode != ModeMonthly || fallback {
+		t.Fatalf("selected period with preferTime should win, got mode=%q fallback=%v", mode, fallback)
+	}
+
+	data.PeriodStat = zeroMonthly
+	stat, mode, fallback := clockPeriodData(data)
+	if stat != overall || mode != ModeOverall || !fallback {
+		t.Fatalf("missing monthly preferTime should fall back to overall, got mode=%q fallback=%v", mode, fallback)
+	}
+	if got := clockScopeLabel(ModeMonthly, mode, fallback); !strings.Contains(got, "本月暂无") || !strings.Contains(got, "总计") {
+		t.Fatalf("fallback label should disclose monthly unavailable + overall, got %q", got)
+	}
+
+	data.Config.LockMode = ModeOverall
+	data.PeriodStat = nil
+	if stat, mode, fallback := clockPeriodData(data); stat != overall || mode != ModeOverall || fallback {
+		t.Fatalf("overall mode should use overall cache without fallback, got mode=%q fallback=%v", mode, fallback)
+	}
+
+	store := NewWeReadStore("")
+	store.PutStat(ModeOverall, 0, overall)
+	if got := wallpaperDataFor(store, now, 0).OverallStat; got != overall {
+		t.Fatalf("wallpaperDataFor did not expose overall stat for clock fallback")
+	}
+}
+
+func TestSyncAllPrioritizesOverallForClock(t *testing.T) {
+	store := NewWeReadStore(t.TempDir())
+	if err := store.SetAPIKey("wrk-clock-priority"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var readModes []string
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		apiName, _ := body["api_name"].(string)
+		if apiName == "/readdata/detail" {
+			mode, _ := body["mode"].(string)
+			readModes = append(readModes, mode)
+			_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":3600,"readDays":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0}`))
+	}))
+	if err := store.UpdateConfig(func(c *AppConfig) {
+		c.Content = ContentClock
+		c.DisplayMode = DisplayFullscreen
+		c.LockMode = ModeMonthly
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if _, err := store.SyncAll(context.Background(), true); err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if len(readModes) < 2 || readModes[0] != ModeMonthly || readModes[1] != ModeOverall {
+		t.Fatalf("clock sync should fetch selected period then overall fallback, got %v", readModes)
+	}
+}
+
 func TestSettingsOverlayFiltersByContentAndMode(t *testing.T) {
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
@@ -1822,14 +1992,17 @@ func TestSettingsOverlayFiltersByContentAndMode(t *testing.T) {
 		t.Fatalf("ONE card heatmap settings mismatch: %v", hmActs)
 	}
 
-	// Fullscreen heatmap and clock are annual-only, so their period controls are hidden.
+	// Fullscreen heatmap is annual-only and hides the period control; fullscreen
+	// clock follows the selected period, so its period control must stay visible.
 	hmFullActs := actionsFor(ContentHeatmap, DisplayFullscreen, 1072, 1448)
 	if !hmFullActs["heatkpi:toggle"] || !hmFullActs["heatbar:toggle"] || hmFullActs["lockmode:"+ModeMonthly] ||
 		hmFullActs["qref:"+QuoteRefreshDaily] {
 		t.Fatalf("fullscreen heatmap settings mismatch: %v", hmFullActs)
 	}
 	clockFullActs := actionsFor(ContentClock, DisplayFullscreen, 1072, 1448)
-	if clockFullActs["lockmode:"+ModeMonthly] || clockFullActs["qref:"+QuoteRefreshDaily] {
+	if !clockFullActs["lockmode:"+ModeMonthly] || !clockFullActs["lockmode:"+ModeOverall] ||
+		!clockFullActs["lockmode:"+ModeWeekly] || !clockFullActs["lockmode:"+ModeAnnually] ||
+		clockFullActs["qref:"+QuoteRefreshDaily] {
 		t.Fatalf("fullscreen clock settings mismatch: %v", clockFullActs)
 	}
 

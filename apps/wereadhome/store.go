@@ -930,10 +930,25 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		return "请先在菜单中扫码配置微信读书 API Key", fmt.Errorf("missing api key")
 	}
 
+	now := time.Now()
+	activeContent := content
+	if activeContent == ContentAuto {
+		resolveSeq := 0
+		if quoteRefresh == QuoteRefreshRandom {
+			resolveSeq = sleepSeq
+		}
+		activeContent = ResolveActiveContent(activeContent, quoteRefresh, now, resolveSeq)
+	}
+
 	// Prioritize active lockMode and annually first so short-timeout daemon syncs
 	// always refresh the primary lockscreen charts even on slow Wi-Fi. Bookshelf
 	// templates instead refresh /shelf/sync and /book/recommend before stats/quotes.
+	// The 24h clock prefers the selected period, but official responses may only
+	// include preferTime for overall, so fetch overall right after it as fallback.
 	ordered := []string{lockMode, ModeAnnually, ModeMonthly, ModeWeekly, ModeOverall}
+	if activeContent == ContentClock && lockMode != ModeOverall {
+		ordered = []string{lockMode, ModeOverall, ModeAnnually, ModeMonthly, ModeWeekly}
+	}
 	seen := make(map[string]bool, len(ordered))
 	var modes []string
 	for _, m := range ordered {
@@ -944,7 +959,6 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		modes = append(modes, m)
 	}
 
-	now := time.Now()
 	needShelf := force || shelfUpdated == 0 || now.Sub(time.Unix(shelfUpdated, 0)) >= defaultSyncTTL
 	needRecommend := force || (shelfSource == ShelfSourceRecommend && (recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= defaultSyncTTL || !hasRec))
 	if !force {
@@ -966,14 +980,6 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	quotesSynced := false
 	shelfSynced := false
 	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
-	activeContent := content
-	if activeContent == ContentAuto {
-		resolveSeq := 0
-		if quoteRefresh == QuoteRefreshRandom {
-			resolveSeq = sleepSeq
-		}
-		activeContent = ResolveActiveContent(activeContent, quoteRefresh, now, resolveSeq)
-	}
 	bookshelfPriority := activeContent == ContentBookshelf
 
 	syncShelfIfNeeded := func() {

@@ -892,6 +892,45 @@ type settingsRow struct {
 	opts       []settingsOpt
 }
 
+// lockscreenToggleState highlights the lockscreen switch from actual ownership,
+// not from whether the running daemon uses the latest staged binary. Deploying a
+// new binary leaves an older daemon alive (BinaryUpdated=true); it still owns the
+// lockscreen, so "开启锁屏" must stay selected and "恢复原生" unselected.
+func lockscreenToggleState(status screensaver.Status) (ours, native bool) {
+	ours = status.IsOwnedBy(appID)
+	native = !status.Active && !status.ExternalConflict
+	return ours, native
+}
+
+func lockscreenStatusText(status screensaver.Status) string {
+	if status.IsOwnedBy(appID) {
+		return "当前锁屏：" + appName + "已开启"
+	}
+	if status.Active {
+		name := status.OwnerName
+		if name == "" {
+			name = status.OwnerApp
+		}
+		if name == "" {
+			name = "其他应用"
+		}
+		return "当前锁屏：" + name + "（开启将自动切换）"
+	}
+	if status.ExternalConflict {
+		return "当前锁屏：其他第三方屏保（请先关闭）"
+	}
+	return "当前锁屏：Kindle 原生屏保"
+}
+
+// settingsBannerText keeps transient sync notices visible inside the settings
+// overlay, where the normal home-screen notice pill is not rendered.
+func settingsBannerText(status screensaver.Status, syncLbl, notice string) string {
+	if notice != "" {
+		return notice
+	}
+	return lockscreenStatusText(status) + " · " + syncLbl
+}
+
 func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status, st UIState) []HitTarget {
 	var hits []HitTarget
 	cfg := store.Config()
@@ -904,35 +943,33 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	if st.ShowDashboard {
 		viewLbl, viewAct = "锁屏预览", "close_dashboard"
 	}
+	enableSel, nativeSel := lockscreenToggleState(status)
 	rows = append(rows, settingsRow{
 		label:      "锁屏开关",
 		splitAfter: 2,
 		opts: []settingsOpt{
-			{"开启锁屏", "ss:enable", status.IsCurrentOwner(appID)},
-			{"恢复原生", "ss:disable", !status.IsCurrentOwner(appID)},
+			{"开启锁屏", "ss:enable", enableSel},
+			{"恢复原生", "ss:disable", nativeSel},
 			{viewLbl, viewAct, false},
 		},
 	})
 
+	// Eight content options in a uniform 4x2 grid: a trailing 2-button row used to
+	// stretch buttons to half width, making them inconsistent with the 3-column rows.
 	rows = append(rows, settingsRow{
 		label: "展示内容",
 		opts: []settingsOpt{
 			{"自动轮换", "content:" + ContentAuto, cfg.Content == ContentAuto},
 			{"年度热力", "content:" + ContentHeatmap, cfg.Content == ContentHeatmap},
 			{"周期柱图", "content:" + ContentBar, cfg.Content == ContentBar},
+			{"24h 时钟", "content:" + ContentClock, cfg.Content == ContentClock},
 		},
 	})
 	rows = append(rows, settingsRow{
 		label: "",
 		opts: []settingsOpt{
-			{"24h 时钟", "content:" + ContentClock, cfg.Content == ContentClock},
 			{"作者词云", "content:" + ContentAuthor, cfg.Content == ContentAuthor},
 			{"我的书架", "content:" + ContentBookshelf, cfg.Content == ContentBookshelf},
-		},
-	})
-	rows = append(rows, settingsRow{
-		label: "",
-		opts: []settingsOpt{
 			{"数据总览", "content:" + ContentOverview, cfg.Content == ContentOverview},
 			{"阅读封面", "content:" + ContentCover, cfg.Content == ContentCover},
 		},
@@ -974,10 +1011,9 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		})
 	}
 
-	// Fullscreen heatmap/clock always render annual data, so the period control
-	// would have no visible effect for those two combinations.
-	showPeriodControls := !(cfg.DisplayMode == DisplayFullscreen &&
-		(cfg.Content == ContentHeatmap || cfg.Content == ContentClock))
+	// Fullscreen heatmap always renders annual data, so the period control would
+	// have no visible effect there. Fullscreen clock does follow the selected period.
+	showPeriodControls := !(cfg.DisplayMode == DisplayFullscreen && cfg.Content == ContentHeatmap)
 	if showPeriodControls {
 		rows = append(rows, settingsRow{
 			label: "统计周期",
@@ -1152,17 +1188,9 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	hits = append(hits, HitTarget{Rect: closeR, Action: "close_menu"})
 	cy += hdrStep
 
-	// Lockscreen status banner + last sync freshness
-	ssText := "当前锁屏：Kindle 原生屏保"
-	if status.Active {
-		if status.IsCurrentOwner(appID) {
-			ssText = "当前锁屏：" + appName + "已开启"
-		} else {
-			ssText = "当前锁屏：" + status.OwnerName + "（开启将自动切换）"
-		}
-	}
+	// Lockscreen status banner, sync state and transient notices.
 	syncLbl, _ := syncStatusLabel(store, cfg, st, st.Now)
-	ssLine := truncateToWidth(sFace, ssText+" · "+syncLbl, iw-28)
+	ssLine := truncateToWidth(sFace, settingsBannerText(status, syncLbl, st.Notice), iw-28)
 	c.FillRoundedRect(mx+pad, cy, iw, bannerH, 10, 0xF0)
 	c.DrawText(sFace, ssLine, mx+pad+14, cy+(bannerH-sFace.Metrics().Height.Ceil())/2, 0x22, 0)
 	cy += bannerStep
@@ -1345,6 +1373,9 @@ func renderQROverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, url, maskedKey str
 }
 
 func syncStatusLabel(store *WeReadStore, cfg AppConfig, st UIState, now time.Time) (string, uint8) {
+	if st.Syncing {
+		return "同步中…", 0x44
+	}
 	if st.AuthFailed {
 		return "Key 失效 · 显示缓存", 0x08
 	}

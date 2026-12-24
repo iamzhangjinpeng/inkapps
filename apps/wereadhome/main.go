@@ -146,6 +146,9 @@ func main() {
 		isFullSync bool
 		failed     bool
 		authFailed bool
+		// optional marks an automatic period prefetch: failures keep their notice
+		// but must not flip the global sync status to failed.
+		optional bool
 	}
 	syncCh := make(chan syncMsg, 8)
 	syncReqCh := make(chan bool, 4)
@@ -177,6 +180,7 @@ func main() {
 	pendingForce := false
 	pendingQueuedSync := false
 	pendingEnable := false
+	pendingPeriodMode := ""
 	startAsyncSync := func(force bool) {
 		if st.Syncing {
 			pendingQueuedSync = true
@@ -187,6 +191,8 @@ func main() {
 		}
 		pendingQueuedSync = false
 		pendingForce = false
+		// A full sync reads the latest config and fetches any missing period cache.
+		pendingPeriodMode = ""
 		cancelActiveSync()
 		syncSeq++
 		id := syncSeq
@@ -210,7 +216,7 @@ func main() {
 		}()
 	}
 
-	startAsyncPeriod := func(mode string, baseTime int64) {
+	startAsyncPeriod := func(mode string, baseTime int64, optional bool) {
 		if st.Syncing {
 			return
 		}
@@ -225,10 +231,17 @@ func main() {
 			defer cancel()
 			_, err := store.SyncPeriod(ctx, mode, baseTime)
 			if err != nil {
-				sendSync(syncMsg{id: id, notice: "拉取历史周期失败：" + err.Error(), full: false, isFullSync: false, failed: true})
+				notice := "拉取数据失败：" + err.Error()
+				authFailed := false
+				var ae *APIError
+				if isAuthError(err, &ae) {
+					authFailed = true
+					notice = "API Key 已失效或过期，请在菜单中更新 Key"
+				}
+				sendSync(syncMsg{id: id, notice: notice, full: false, isFullSync: false, failed: true, authFailed: authFailed, optional: optional})
 				return
 			}
-			sendSync(syncMsg{id: id, notice: "", full: false, isFullSync: false})
+			sendSync(syncMsg{id: id, notice: "", full: false, isFullSync: false, optional: optional})
 		}()
 	}
 
@@ -350,6 +363,7 @@ func main() {
 				pendingEnable = false
 				pendingForce = false
 				pendingQueuedSync = false
+				pendingPeriodMode = ""
 				cancelActiveSync()
 				st.SyncErr = false
 				st.AuthFailed = false
@@ -362,8 +376,14 @@ func main() {
 			activeSyncID = 0
 			st.Syncing = false
 			st.Notice = res.notice
-			st.SyncErr = res.failed && !res.authFailed
-			st.AuthFailed = res.authFailed
+			if !res.optional {
+				st.SyncErr = res.failed && !res.authFailed
+				st.AuthFailed = res.authFailed
+			} else if res.authFailed || !res.failed {
+				// Optional prefetch failure must not mark the whole sync failed,
+				// but an auth failure (or a later success) still updates that badge.
+				st.AuthFailed = res.authFailed
+			}
 			layout = redraw(res.full && !st.ShowMenu && !st.ShowQR)
 			if pendingForce {
 				pendingForce = false
@@ -391,6 +411,19 @@ func main() {
 					if !res.authFailed {
 						st.Notice = "正在刷新微信读书数据..."
 						startAsyncSync(false)
+						layout = redraw(false)
+					} else {
+						pendingPeriodMode = ""
+					}
+				}
+				if pendingPeriodMode != "" {
+					mode := pendingPeriodMode
+					pendingPeriodMode = ""
+					// The completed full sync already fetched every mode; only fetch
+					// when the selected period is still missing from cache.
+					if !res.authFailed && store.HasAPIKey() && store.GetStat(mode, 0) == nil {
+						st.Notice = "正在拉取" + ModeLabelCN(mode) + "数据..."
+						startAsyncPeriod(mode, 0, true)
 						layout = redraw(false)
 					}
 				}
@@ -464,6 +497,7 @@ func main() {
 					layout = redraw(false)
 				case hit.Action == "close_qr":
 					pendingEnable = false
+					pendingPeriodMode = ""
 					closeWeb()
 					layout = redraw(true)
 				case hit.Action == "open_dashboard":
@@ -489,6 +523,7 @@ func main() {
 					pendingEnable = false
 					pendingForce = false
 					pendingQueuedSync = false
+					pendingPeriodMode = ""
 					cancelActiveSync()
 					st.ConfirmClear = false
 					if err := store.ClearCredentialsAndCache(); err != nil {
@@ -551,7 +586,7 @@ func main() {
 							st.Notice = "正在同步数据，完成后再查看该历史周期"
 						} else {
 							st.Notice = "正在拉取历史周期..."
-							startAsyncPeriod(st.Mode, st.BaseTime)
+							startAsyncPeriod(st.Mode, st.BaseTime, false)
 						}
 					}
 					layout = redraw(false)
@@ -562,7 +597,7 @@ func main() {
 							st.Notice = "正在同步数据，完成后再查看该历史周期"
 						} else {
 							st.Notice = "正在拉取历史周期..."
-							startAsyncPeriod(st.Mode, st.BaseTime)
+							startAsyncPeriod(st.Mode, st.BaseTime, false)
 						}
 					}
 					layout = redraw(false)
@@ -677,6 +712,18 @@ func main() {
 				case strings.HasPrefix(hit.Action, "lockmode:"):
 					v := strings.TrimPrefix(hit.Action, "lockmode:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.LockMode = v })
+					// Replace any queued fetch from an earlier selection, even when
+					// the new mode is already cached.
+					pendingPeriodMode = ""
+					if store.HasAPIKey() && store.GetStat(v, 0) == nil {
+						if st.Syncing {
+							pendingPeriodMode = v
+							st.Notice = "正在同步，完成后拉取" + ModeLabelCN(v) + "数据..."
+						} else {
+							st.Notice = "正在拉取" + ModeLabelCN(v) + "数据..."
+							startAsyncPeriod(v, 0, true)
+						}
+					}
 					layout = redraw(false)
 				case strings.HasPrefix(hit.Action, "qref:"):
 					v := strings.TrimPrefix(hit.Action, "qref:")
@@ -705,6 +752,7 @@ func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData 
 	cfg := store.Config()
 	periodStat := store.GetStat(cfg.LockMode, 0)
 	annualStat := store.GetStat(ModeAnnually, 0)
+	overallStat := store.GetStat(ModeOverall, 0)
 	var topCover image.Image
 	if periodStat != nil && len(periodStat.ReadLongest) > 0 {
 		topCover = store.LoadBookCover(periodStat.ReadLongest[0].BookID())
@@ -718,6 +766,7 @@ func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData 
 		Config:       cfg,
 		PeriodStat:   periodStat,
 		AnnualStat:   annualStat,
+		OverallStat:  overallStat,
 		Quote:        store.SelectQuote(now, seq),
 		TopCover:     topCover,
 		ShelfBooks:   store.BookshelfBooks(cfg.BookshelfSource),
@@ -776,6 +825,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 
 	monthly := store.GetStat(ModeMonthly, 0)
 	annual := store.GetStat(ModeAnnually, 0)
+	overall := store.GetStat(ModeOverall, 0)
 	quote := store.SelectQuote(now, 0)
 
 	// Synthetic monochrome book cover for offline book_cover preview.
@@ -799,10 +849,26 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 			Config:      cfg,
 			PeriodStat:  monthly,
 			AnnualStat:  annual,
+			OverallStat: overall,
 			Quote:       quote,
 			TopCover:    sampleCover,
 			ShelfBooks:  store.BookshelfBooks(cfg.BookshelfSource),
 			ShelfSynced: true,
+			Seq:         0,
+		}, w, h)
+	}
+	mkClockFallbackWP := func(mode string) *image.Gray {
+		cfg := store.Config()
+		cfg.Content = ContentClock
+		cfg.DisplayMode = mode
+		cfg.LockMode = ModeMonthly
+		return RenderWallpaper(fb, WallpaperData{
+			Now:         now,
+			Config:      cfg,
+			PeriodStat:  &ReadDataDetail{TotalReadTime: 3600, ReadDays: 2},
+			OverallStat: overall,
+			AnnualStat:  annual,
+			Quote:       quote,
 			Seq:         0,
 		}, w, h)
 	}
@@ -813,13 +879,14 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		cfg.HeatmapHideKPI = hideKPI
 		cfg.HeatmapHideBar = hideBar
 		return RenderWallpaper(fb, WallpaperData{
-			Now:        now,
-			Config:     cfg,
-			PeriodStat: monthly,
-			AnnualStat: annual,
-			Quote:      quote,
-			TopCover:   sampleCover,
-			Seq:        0,
+			Now:         now,
+			Config:      cfg,
+			PeriodStat:  monthly,
+			AnnualStat:  annual,
+			OverallStat: overall,
+			Quote:       quote,
+			TopCover:    sampleCover,
+			Seq:         0,
 		}, w, h)
 	}
 
@@ -847,6 +914,8 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-lock-one-heatmap-only.png", mkHeatmapWP(true, true)},
 		{"wereadhome-lock-one-bar.png", mkWP(ContentBar, DisplayOneCard)},
 		{"wereadhome-lock-one-clock.png", mkWP(ContentClock, DisplayOneCard)},
+		{"wereadhome-lock-one-clock-fallback.png", mkClockFallbackWP(DisplayOneCard)},
+		{"wereadhome-lock-clock-fullscreen-fallback.png", mkClockFallbackWP(DisplayFullscreen)},
 		{"wereadhome-lock-one-author.png", mkWP(ContentAuthor, DisplayOneCard)},
 		{"wereadhome-lock-one-bookshelf.png", mkWP(ContentBookshelf, DisplayOneCard)},
 		{"wereadhome-lock-one-overview.png", mkWP(ContentOverview, DisplayOneCard)},
@@ -989,6 +1058,11 @@ func buildSampleStore(now time.Time) *WeReadStore {
 		ReadTimeGears:      defaultGear,
 	}
 	store.PutStat(ModeAnnually, 0, annual)
+
+	overall := *monthly
+	overall.TotalReadTime = 128*3600 + 40*60
+	overall.ReadDays = 182
+	store.PutStat(ModeOverall, 0, &overall)
 
 	store.qcache = QuoteCache{
 		TotalBookCount: 28,

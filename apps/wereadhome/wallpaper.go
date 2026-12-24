@@ -54,6 +54,9 @@ type WallpaperData struct {
 	// EmptySummary replaces the default "connect API key" fallback quote when a key
 	// is already configured but no cached reading data is available yet.
 	EmptySummary string
+	// OverallStat is the all-history cache used as a labelled fallback for 24h clock
+	// data when a weekly/monthly/annual response omits preferTime.
+	OverallStat *ReadDataDetail
 }
 
 // RenderWallpaper renders the configured content in the selected presentation
@@ -99,11 +102,8 @@ func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, conte
 		stat, mode := effectivePeriodData(data)
 		drawOneBarPanel(c, fb, rect, stat, mode, data.Now.Location())
 	case ContentClock:
-		stat := data.AnnualStat
-		if stat == nil || len(stat.PreferTime) < 24 {
-			stat = data.PeriodStat
-		}
-		drawOneClockPanel(c, fb, rect, stat)
+		stat, mode, fallback := clockPeriodData(data)
+		drawOneClockPanel(c, fb, rect, stat, clockScopeLabel(data.Config.LockMode, mode, fallback))
 	case ContentAuthor:
 		stat, mode := data.PeriodStat, data.Config.LockMode
 		if stat == nil || len(BuildAuthorWeights(stat)) == 0 {
@@ -191,14 +191,13 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
 		}
 	case ContentClock:
-		stat := data.AnnualStat
-		if stat == nil || len(stat.PreferTime) < 24 {
-			stat = data.PeriodStat
-		}
-		drawOneClockPanel(content, fb, chartRect, stat)
-		catLabel = "阅读节律 · 24小时时段分布"
-		if stat != nil && stat.PreferTimeWord != "" {
-			catLabel += " · " + stat.PreferTimeWord
+		stat, mode, fallback := clockPeriodData(data)
+		scope := clockScopeLabel(cfg.LockMode, mode, fallback)
+		drawOneClockPanel(content, fb, chartRect, stat, scope)
+		if stat == nil {
+			catLabel = "阅读节律 · " + scope + "暂无时段数据"
+		} else {
+			catLabel = "阅读节律 · " + scope + " · 24小时时段分布"
 		}
 	case ContentAuthor:
 		stat, mode := data.PeriodStat, cfg.LockMode
@@ -473,21 +472,90 @@ func drawOneBarPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, stat *
 	DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, "阅读时长分布")
 }
 
-func drawOneClockPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, stat *ReadDataDetail) {
+func drawOneClockPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, stat *ReadDataDetail, scopeLabel string) {
 	var hours [24]int64
 	sub := "24小时阅读时段分布"
-	if stat != nil {
-		hours = NormalizePreferTime24(stat.PreferTime)
-		sH, eH, peak := PeakReadingWindow(hours)
-		if stat.PreferTimeWord != "" && peak > 0 {
-			sub = fmt.Sprintf("%s · %02d:00–%02d:00 最活跃", stat.PreferTimeWord, sH, eH)
-		} else if peak > 0 {
-			sub = fmt.Sprintf("%02d:00–%02d:00 阅读最活跃", sH, eH)
-		} else if stat.PreferTimeWord != "" {
-			sub = stat.PreferTimeWord
+	if scopeLabel != "" {
+		sub = scopeLabel + " · " + sub
+	}
+	if stat == nil {
+		if scopeLabel != "" {
+			sub = scopeLabel + "暂无时段数据"
 		}
+		DrawPolarClock24(c, fb, rect, hours, sub)
+		return
+	}
+	hours = NormalizePreferTime24(stat.PreferTime)
+	sH, eH, peak := PeakReadingWindow(hours)
+	prefix := ""
+	if scopeLabel != "" {
+		prefix = scopeLabel + " · "
+	}
+	if stat.PreferTimeWord != "" && peak > 0 {
+		sub = fmt.Sprintf("%s%s · %02d:00–%02d:00 最活跃", prefix, stat.PreferTimeWord, sH, eH)
+	} else if peak > 0 {
+		sub = fmt.Sprintf("%s%02d:00–%02d:00 阅读最活跃", prefix, sH, eH)
+	} else if stat.PreferTimeWord != "" {
+		sub = prefix + stat.PreferTimeWord
+	} else if prefix != "" {
+		sub = prefix + "24小时时段分布"
 	}
 	DrawPolarClock24(c, fb, rect, hours, sub)
+}
+
+// hasPreferTimeData reports whether a stat carries a real 24-hour distribution.
+// Official /readdata/detail may return preferTime only for overall, or omit it
+// when the period has too little data; an all-zero 24-slot array is not useful.
+func hasPreferTimeData(d *ReadDataDetail) bool {
+	if d == nil || len(d.PreferTime) < 24 {
+		return false
+	}
+	for _, v := range d.PreferTime {
+		if v > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// clockPeriodData always prefers the selected lock period's own 24h distribution.
+// If weekly/monthly/annual lacks preferTime, fall back to total/all-history data
+// (or annual data) and report the fallback so the UI can label the scope honestly.
+func clockPeriodData(data WallpaperData) (stat *ReadDataDetail, mode string, fallback bool) {
+	requested := data.Config.LockMode
+	if requested == "" {
+		requested = ModeMonthly
+	}
+	candidates := []struct {
+		mode string
+		d    *ReadDataDetail
+	}{
+		{requested, data.PeriodStat},
+		{ModeOverall, data.OverallStat},
+		{ModeAnnually, data.AnnualStat},
+	}
+	for _, c := range candidates {
+		if c.mode == "" {
+			continue
+		}
+		if hasPreferTimeData(c.d) {
+			return c.d, c.mode, c.mode != requested
+		}
+	}
+	return nil, requested, false
+}
+
+func clockScopeLabel(requested, mode string, fallback bool) string {
+	if requested == "" {
+		requested = ModeMonthly
+	}
+	if mode == "" {
+		mode = requested
+	}
+	if fallback && mode != requested {
+		return ModeLabelCN(requested) + "暂无 · " + ModeLabelCN(mode)
+	}
+	return ModeLabelCN(mode)
 }
 
 func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, mode string) {
