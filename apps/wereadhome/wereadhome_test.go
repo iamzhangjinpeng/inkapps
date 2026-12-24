@@ -889,3 +889,51 @@ func TestSyncAllStopsWhenDiskKeyReplacedBeforeReload(t *testing.T) {
 		t.Fatalf("old-key sync wrote stat files after disk key changed: %v", matches)
 	}
 }
+
+func TestHeatmapPanelOptionsPersistAndRender(t *testing.T) {
+	dir := t.TempDir()
+	disk := NewWeReadStore(dir)
+	if err := disk.UpdateConfig(func(c *AppConfig) {
+		c.Template = TplOneHeatmap
+		c.HeatmapHideKPI = true
+		c.HeatmapHideBar = true
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	reloaded := NewWeReadStore(dir).Config()
+	if reloaded.Template != TplOneHeatmap || !reloaded.HeatmapHideKPI || !reloaded.HeatmapHideBar {
+		t.Fatalf("heatmap options not persisted: %+v", reloaded)
+	}
+
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	store := buildSampleStore(now)
+	monthly := store.GetStat(ModeMonthly, 0)
+	annual := store.GetStat(ModeAnnually, 0)
+	quote := store.SelectQuote(now, 0)
+	render := func(hideKPI, hideBar bool) *image.Gray {
+		cfg := store.Config()
+		cfg.Template = TplOneHeatmap
+		cfg.HeatmapHideKPI = hideKPI
+		cfg.HeatmapHideBar = hideBar
+		return RenderWallpaper(fb, WallpaperData{
+			Now: now, Config: cfg, PeriodStat: monthly, AnnualStat: annual, Quote: quote,
+		}, 800, 1080)
+	}
+	full := render(false, false)
+	noBars := render(false, true)
+	noKPI := render(true, false)
+	only := render(true, true)
+	for name, img := range map[string]*image.Gray{"full": full, "no_bars": noBars, "no_kpi": noKPI, "only": only} {
+		if img == nil || img.Bounds().Dx() != 800 || img.Bounds().Dy() != 1080 {
+			t.Fatalf("%s render unexpected bounds: %v", name, img)
+		}
+	}
+	if bytes.Equal(full.Pix, noBars.Pix) || bytes.Equal(full.Pix, noKPI.Pix) || bytes.Equal(full.Pix, only.Pix) {
+		t.Fatalf("heatmap toggle variants should render differently")
+	}
+}

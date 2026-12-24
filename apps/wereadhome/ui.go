@@ -745,14 +745,14 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 			mh = minInt(h-48, 1280)
 			pad = 24
 			if mh < 820 {
-				topPad = 14
-				hdrStep = 38
-				bannerH = 32
-				bannerStep = 38
-				labelGap = 20
-				bh = 32
-				rowGap = 8
-				subGap = 4
+				topPad = 12
+				hdrStep = 36
+				bannerH = 30
+				bannerStep = 34
+				labelGap = 18
+				bh = 30
+				rowGap = 4
+				subGap = 3
 				tPx, sPx, bPx = 22, 15, 15
 			} else {
 				topPad = 20
@@ -882,6 +882,23 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 			{"ONE·作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
 			{"纯数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
 			{"最久阅读封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
+		})
+
+		// Annual heatmap panel add-ons
+		kpiLbl := "指标卡：开"
+		if cfg.HeatmapHideKPI {
+			kpiLbl = "指标卡：关"
+		}
+		barLbl := "月度分布：开"
+		if cfg.HeatmapHideBar {
+			barLbl = "月度分布：关"
+		}
+		drawRow("年度热力附加内容", []struct {
+			lbl, act string
+			sel      bool
+		}{
+			{kpiLbl, "heatkpi:toggle", !cfg.HeatmapHideKPI},
+			{barLbl, "heatbar:toggle", !cfg.HeatmapHideBar},
 		})
 
 		// Frame & corner

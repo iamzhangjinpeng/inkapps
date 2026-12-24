@@ -567,6 +567,30 @@ func main() {
 						st.Notice = "锁屏金句已恢复全部句库轮换"
 					}
 					layout = redraw(false)
+				case hit.Action == "heatkpi:toggle":
+					hide := false
+					_ = store.UpdateConfig(func(c *AppConfig) {
+						c.HeatmapHideKPI = !c.HeatmapHideKPI
+						hide = c.HeatmapHideKPI
+					})
+					if hide {
+						st.Notice = "已隐藏年度热力图指标卡"
+					} else {
+						st.Notice = "已显示年度热力图指标卡"
+					}
+					layout = redraw(false)
+				case hit.Action == "heatbar:toggle":
+					hide := false
+					_ = store.UpdateConfig(func(c *AppConfig) {
+						c.HeatmapHideBar = !c.HeatmapHideBar
+						hide = c.HeatmapHideBar
+					})
+					if hide {
+						st.Notice = "已隐藏年度热力图月度分布"
+					} else {
+						st.Notice = "已显示年度热力图月度分布"
+					}
+					layout = redraw(false)
 				case strings.HasPrefix(hit.Action, "tpl:"):
 					v := strings.TrimPrefix(hit.Action, "tpl:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.Template = v })
@@ -700,6 +724,21 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 			Seq:        0,
 		}, w, h)
 	}
+	mkHeatmapWP := func(hideKPI, hideBar bool) *image.Gray {
+		cfg := store.Config()
+		cfg.Template = TplOneHeatmap
+		cfg.HeatmapHideKPI = hideKPI
+		cfg.HeatmapHideBar = hideBar
+		return RenderWallpaper(fb, WallpaperData{
+			Now:        now,
+			Config:     cfg,
+			PeriodStat: monthly,
+			AnnualStat: annual,
+			Quote:      quote,
+			TopCover:   sampleCover,
+			Seq:        0,
+		}, w, h)
+	}
 
 	stInactive := screensaver.Status{}
 	samples := []struct {
@@ -716,6 +755,9 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-lock-preview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowPreview: true, Now: now}).Canvas.Img},
 		{"wereadhome-onboarding.png", RenderDashboard(fb, w, h, NewWeReadStore(""), stInactive, UIState{Tab: TabOverview, Mode: ModeMonthly, Now: now}).Canvas.Img},
 		{"wereadhome-lock-one-heatmap.png", mkWP(TplOneHeatmap)},
+		{"wereadhome-lock-one-heatmap-no-bars.png", mkHeatmapWP(false, true)},
+		{"wereadhome-lock-one-heatmap-no-kpi.png", mkHeatmapWP(true, false)},
+		{"wereadhome-lock-one-heatmap-only.png", mkHeatmapWP(true, true)},
 		{"wereadhome-lock-one-bar.png", mkWP(TplOneBar)},
 		{"wereadhome-lock-one-clock.png", mkWP(TplOneClock)},
 		{"wereadhome-lock-one-author.png", mkWP(TplOneAuthor)},

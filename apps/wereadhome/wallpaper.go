@@ -170,7 +170,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		if stat == nil {
 			stat = data.PeriodStat
 		}
-		drawOneHeatmapPanel(content, fb, chartRect, stat, data.Now)
+		drawOneHeatmapPanel(content, fb, chartRect, stat, data.Now, cfg.HeatmapHideKPI, cfg.HeatmapHideBar)
 		catLabel = fmt.Sprintf("阅读统计 · %d 年度热力图", data.Now.Year())
 		if stat != nil {
 			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
@@ -225,7 +225,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 	return c.Img
 }
 
-func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, now time.Time) {
+func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, now time.Time, hideKPI, hideBar bool) {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 
 	// Top row: Year title on left, total hours & active days on right.
@@ -249,41 +249,75 @@ func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, an
 	c.DrawText(statFace, rightStat, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-statFace.Metrics().Height.Ceil())/2, 0x33, 0)
 
 	curY := y0 + titleFace.Metrics().Height.Ceil() + 20
+	bottom := y0 + h
+	availH := bottom - curY
+	showKPI := !hideKPI
+	showBars := !hideBar && annual != nil && len(annual.ReadTimes) > 0
 
-	// Upper half: 53x7 annual reading heatmap.
+	// Heatmap-only: wrap the long annual strip into two half-year rows inside the
+	// fixed top panel (bottom quote/date block stays untouched).
+	if !showKPI && !showBars {
+		DrawAnnualHeatmapWrapped(c, fb, image.Rect(x0, curY, x0+w, bottom), now.Year(), daily, gears, now.Location(), 2)
+		return
+	}
+
+	drawKPIs := func(y, kpiH int) {
+		curStreak, maxStreak := ComputeStreaks(daily, now)
+		gap := 14
+		cardW := (w - 2*gap) / 3
+		avgSec := int64(0)
+		if annual != nil {
+			avgSec = annual.DayAverageReadTime
+		}
+		kpis := [3]struct{ lbl, val string }{
+			{"自然日均", FormatDurationShort(avgSec)},
+			{"当前连续", fmt.Sprintf("%d 天", curStreak)},
+			{"最长连续", fmt.Sprintf("%d 天", maxStreak)},
+		}
+		kLblFace := mustFace(fb, ui.FontSans, clampInt(w/52, 13, 18))
+		kValFace := mustFace(fb, ui.FontSans, clampInt(w/32, 20, 28))
+		for i, k := range kpis {
+			kx := x0 + i*(cardW+gap)
+			c.StrokeRoundedRect(kx, y, cardW, kpiH, 10, 1, 0xCC, 0xFA)
+			c.DrawText(kLblFace, k.lbl, kx+14, y+12, 0x66, 0)
+			c.DrawText(kValFace, k.val, kx+14, y+14+kLblFace.Metrics().Height.Ceil()+6, 0x11, 1)
+		}
+	}
+
+	// Keep the PANEL height fixed. Each add-on keeps its original block size; when some
+	// blocks are hidden, the remaining group is vertically centered in the same area.
+	gap := 18
 	hmH := roundInt(float64(h) * 0.42)
-	DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), now.Year(), daily, gears, now.Location())
-	curY += hmH + 18
-
-	// Lower half: 3 clean KPI cards + monthly mini bar chart (fills vertical space gracefully).
-	curStreak, maxStreak := ComputeStreaks(daily, now)
 	kpiH := clampInt(roundInt(float64(h)*0.16), 72, 106)
-	gap := 14
-	cardW := (w - 2*gap) / 3
-	avgSec := int64(0)
-	if annual != nil {
-		avgSec = annual.DayAverageReadTime
+	barH := availH - hmH - kpiH - 2*gap
+	if showBars && barH < 110 {
+		showBars = false
 	}
-	kpis := [3]struct{ lbl, val string }{
-		{"自然日均", FormatDurationShort(avgSec)},
-		{"当前连续", fmt.Sprintf("%d 天", curStreak)},
-		{"最长连续", fmt.Sprintf("%d 天", maxStreak)},
-	}
-	kLblFace := mustFace(fb, ui.FontSans, clampInt(w/52, 13, 18))
-	kValFace := mustFace(fb, ui.FontSans, clampInt(w/32, 20, 28))
-	for i, k := range kpis {
-		kx := x0 + i*(cardW+gap)
-		c.StrokeRoundedRect(kx, curY, cardW, kpiH, 10, 1, 0xCC, 0xFA)
-		c.DrawText(kLblFace, k.lbl, kx+14, curY+12, 0x66, 0)
-		c.DrawText(kValFace, k.val, kx+14, curY+14+kLblFace.Metrics().Height.Ceil()+6, 0x11, 1)
-	}
-	curY += kpiH + 18
 
-	// Remaining space: monthly bar breakdown from annual.ReadTimes.
-	remH := (y0 + h) - curY
-	if remH >= 110 && annual != nil && len(annual.ReadTimes) > 0 {
+	groupH := hmH
+	if showKPI {
+		groupH += gap + kpiH
+	}
+	if showBars {
+		groupH += gap + barH
+	}
+	startY := curY
+	if availH > groupH {
+		startY += (availH - groupH) / 2
+	}
+
+	curY = startY
+	DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), now.Year(), daily, gears, now.Location())
+	curY += hmH
+	if showKPI {
+		curY += gap
+		drawKPIs(curY, kpiH)
+		curY += kpiH
+	}
+	if showBars {
+		curY += gap
 		pts := BuildBarPoints(annual, ModeAnnually, now.Location())
-		DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, "月度阅读分布")
+		DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, curY+barH), pts, "月度阅读分布")
 	}
 }
 

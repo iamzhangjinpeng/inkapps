@@ -342,6 +342,168 @@ func DrawAnnualHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, year
 	c.DrawText(lblFace, "多", lx+2, ly+(box-lblH)/2, 0x66, 0)
 }
 
+// DrawAnnualHeatmapWrapped renders the annual heatmap across multiple rows (for example
+// two half-year rows) so the sparse 53-week strip can use portrait lockscreen space.
+func DrawAnnualHeatmapWrapped(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, year int, daily map[string]int64, gears []int64, loc *time.Location, rows int) {
+	if rect.Dx() < 200 || rect.Dy() < 120 {
+		return
+	}
+	if rows < 2 {
+		rows = 2
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	if year <= 0 {
+		year = time.Now().In(loc).Year()
+	}
+
+	byDay := make(map[string]int64, len(daily))
+	for k, sec := range daily {
+		ts, err := strconv.ParseInt(k, 10, 64)
+		if err != nil {
+			continue
+		}
+		key := time.Unix(ts, 0).In(loc).Format("2006-01-02")
+		byDay[key] += sec
+	}
+
+	jan1 := time.Date(year, 1, 1, 0, 0, 0, 0, loc)
+	dec31 := time.Date(year, 12, 31, 0, 0, 0, 0, loc)
+	wd := (int(jan1.Weekday()) + 6) % 7
+	gridStart := jan1.AddDate(0, 0, -wd)
+	totalDays := int(math.Round(dec31.Sub(gridStart).Hours()/24)) + 1
+	numCols := (totalDays + 6) / 7
+	if numCols < 52 {
+		numCols = 52
+	}
+	colsPerRow := (numCols + rows - 1) / rows
+
+	lblFace := mustFace(fb, ui.FontSans, clampInt(rect.Dx()/66, 11, 16))
+	lblH := lblFace.Metrics().Height.Ceil()
+	leftPad := ui.MeasureString(lblFace, "Wed") + 10
+	rightPad := 4
+	rowLabelH := lblH + 8
+	rowGap := lblH + 18
+	legendH := lblH + 16
+
+	availW := rect.Dx() - leftPad - rightPad
+	if availW < 120 {
+		return
+	}
+	gap := 3
+	cellW := (availW - gap*(colsPerRow-1)) / colsPerRow
+	availH := rect.Dy() - rows*rowLabelH - (rows-1)*rowGap - legendH
+	if availH < 40 {
+		return
+	}
+	cellH := (availH - rows*gap*6) / (rows * 7)
+	cell := minInt(cellW, cellH)
+	if cell < 4 {
+		cell = 4
+	}
+	if cell > 30 {
+		cell = 30
+	}
+	gridH := 7*cell + 6*gap
+	gridWMax := colsPerRow*cell + (colsPerRow-1)*gap
+	ox := rect.Min.X + leftPad + (availW-gridWMax)/2
+
+	rowBlockH := rowLabelH + gridH
+	totalH := rows*rowBlockH + (rows-1)*rowGap + legendH
+	startY := rect.Min.Y
+	if rect.Dy() > totalH {
+		startY += (rect.Dy() - totalH) / 2
+	}
+
+	levels := [5]uint8{0xF0, 0xCC, 0x96, 0x55, 0x11}
+	cellRad := minInt(2, cell/4)
+
+	lastGridBottom := startY
+	lastRowCols := 1
+	for r := 0; r < rows; r++ {
+		rowStartCol := r * colsPerRow
+		rowCols := minInt(colsPerRow, numCols-rowStartCol)
+		if rowCols <= 0 {
+			break
+		}
+		lastRowCols = rowCols
+		rowTop := startY + r*(rowBlockH+rowGap)
+		gridY := rowTop + rowLabelH
+
+		// Month labels at the first column where each month appears in this row.
+		lastMonth := 0
+		for local := 0; local < rowCols; local++ {
+			col := rowStartCol + local
+			colDate := gridStart.AddDate(0, 0, col*7)
+			firstMonth := 0
+			for day := 0; day < 7; day++ {
+				d := colDate.AddDate(0, 0, day)
+				if d.Year() == year {
+					firstMonth = int(d.Month())
+					break
+				}
+			}
+			if firstMonth != 0 && firstMonth != lastMonth {
+				lastMonth = firstMonth
+				cx := ox + local*(cell+gap)
+				c.DrawText(lblFace, monthAbbr[firstMonth], cx, rowTop, 0x55, 0)
+			}
+		}
+
+		// Weekday labels on the left (Mon / Wed / Fri).
+		for _, wl := range []struct {
+			row int
+			lbl string
+		}{{0, "Mon"}, {2, "Wed"}, {4, "Fri"}} {
+			py := gridY + wl.row*(cell+gap) + (cell-lblH)/2
+			lw := ui.MeasureString(lblFace, wl.lbl)
+			c.DrawText(lblFace, wl.lbl, ox-lw-8, py, 0x66, 0)
+		}
+
+		for local := 0; local < rowCols; local++ {
+			col := rowStartCol + local
+			colDate := gridStart.AddDate(0, 0, col*7)
+			for day := 0; day < 7; day++ {
+				d := colDate.AddDate(0, 0, day)
+				if d.Year() != year {
+					continue
+				}
+				sec := byDay[d.Format("2006-01-02")]
+				lv := HeatmapLevel(sec, gears)
+				px := ox + local*(cell+gap)
+				py := gridY + day*(cell+gap)
+				if lv == 0 {
+					c.StrokeRoundedRect(px, py, cell, cell, cellRad, 1, 0xD8, levels[0])
+				} else {
+					c.FillRoundedRect(px, py, cell, cell, cellRad, levels[lv])
+				}
+			}
+		}
+		lastGridBottom = gridY + gridH
+	}
+
+	// Bottom-right grayscale legend under the last row.
+	lastGridW := lastRowCols*cell + (lastRowCols-1)*gap
+	ly := lastGridBottom + 10
+	lessW := ui.MeasureString(lblFace, "少")
+	moreW := ui.MeasureString(lblFace, "多")
+	box := maxInt(10, minInt(cell, 14))
+	legW := lessW + 6 + 5*box + 4*4 + 6 + moreW
+	lx := ox + lastGridW - legW
+	c.DrawText(lblFace, "少", lx, ly+(box-lblH)/2, 0x66, 0)
+	lx += lessW + 6
+	for i := 0; i < 5; i++ {
+		if i == 0 {
+			c.StrokeRoundedRect(lx, ly, box, box, 2, 1, 0xD8, levels[0])
+		} else {
+			c.FillRoundedRect(lx, ly, box, box, 2, levels[i])
+		}
+		lx += box + 4
+	}
+	c.DrawText(lblFace, "多", lx+2, ly+(box-lblH)/2, 0x66, 0)
+}
+
 // DrawPolarClock24 renders a 24-hour monochrome polar rose reading rhythm chart.
 // `hours` is standard 00..23 indexed seconds (use NormalizePreferTime24 first).
 func DrawPolarClock24(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, hours [24]int64, subtitle string) {

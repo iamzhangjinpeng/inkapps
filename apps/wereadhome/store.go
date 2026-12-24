@@ -77,6 +77,8 @@ type AppConfig struct {
 	FavoriteQuoteIDs []string `json:"favorite_quote_ids,omitempty"`
 	HiddenQuoteIDs   []string `json:"hidden_quote_ids,omitempty"`
 	FavoritesOnly    bool     `json:"favorites_only,omitempty"`
+	HeatmapHideKPI   bool     `json:"heatmap_hide_kpi,omitempty"`
+	HeatmapHideBar   bool     `json:"heatmap_hide_bar,omitempty"`
 	SleepSeq         int      `json:"sleep_seq"`
 	LastSyncAt       int64    `json:"last_sync_at"`
 }
