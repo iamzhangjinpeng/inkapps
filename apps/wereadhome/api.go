@@ -609,8 +609,10 @@ func (c *GatewayClient) FetchRecommend(ctx context.Context, apiKey string, count
 	return &out, nil
 }
 
-// validateCoverURL restricts cover downloads to public HTTPS hosts, rejecting
+// validateCoverURL restricts cover downloads to public HTTP(S) hosts, rejecting
 // credentials, local hostnames, and private/loopback/link-local IP literals.
+// HTTP is allowed because the official read API may return legacy cover URLs;
+// cover requests carry no API Key or cookies.
 func validateCoverURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -620,8 +622,9 @@ func validateCoverURL(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid cover url: %w", err)
 	}
-	if !strings.EqualFold(u.Scheme, "https") {
-		return nil, errors.New("cover url must use https")
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, errors.New("cover url must use http or https")
 	}
 	if u.User != nil {
 		return nil, errors.New("cover url must not contain credentials")

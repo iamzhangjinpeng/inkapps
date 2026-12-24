@@ -823,7 +823,8 @@ func TestAuthError403AndCoverFallback(t *testing.T) {
 
 func TestCoverURLSafetyValidation(t *testing.T) {
 	bad := []string{
-		"http://cdn.example.com/cover.jpg",
+		"ftp://cdn.example.com/cover.jpg",
+		"file:///tmp/cover.jpg",
 		"https://localhost/cover.jpg",
 		"https://printer.local/cover.jpg",
 		"https://127.0.0.1/cover.jpg",
@@ -838,7 +839,11 @@ func TestCoverURLSafetyValidation(t *testing.T) {
 			t.Fatalf("expected cover URL rejection for %q", raw)
 		}
 	}
-	for _, raw := range []string{"https://cdn.example.com/cover.jpg", "https://8.8.8.8/cover.jpg"} {
+	for _, raw := range []string{
+		"https://cdn.example.com/cover.jpg",
+		"https://8.8.8.8/cover.jpg",
+		"http://cdn.example.com/cover.jpg",
+	} {
 		if _, err := validateCoverURL(raw); err != nil {
 			t.Fatalf("valid cover URL rejected %q: %v", raw, err)
 		}
