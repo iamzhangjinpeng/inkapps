@@ -245,6 +245,7 @@ func (s *WeReadStore) Reload() {
 	if s.dir == "" {
 		return
 	}
+	oldKey := strings.TrimSpace(s.cfg.APIKey)
 	// Reset every in-memory copy before reading disk so deleting config/cache files
 	// (for example via "清除Key与缓存") can never leave stale credentials or personal
 	// reading data visible in the long-running lockscreen daemon.
@@ -252,6 +253,11 @@ func (s *WeReadStore) Reload() {
 	s.stats = make(map[string]*ReadDataDetail)
 	s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
 	s.loadAll()
+	// The daemon may still have a background SyncAll using the previous API key while
+	// another process clears or replaces credentials. Invalidate that in-flight sync.
+	if strings.TrimSpace(s.cfg.APIKey) != oldKey {
+		s.clearGen++
+	}
 }
 
 func (s *WeReadStore) configPath() string {
@@ -477,6 +483,33 @@ func (s *WeReadStore) SetAPIKey(key string) error {
 	})
 }
 
+// SetAPIKeyWithStat saves a validated API key and its initial monthly stat under the
+// same config lock, so a concurrent clear cannot interleave between the two writes.
+func (s *WeReadStore) SetAPIKeyWithStat(key string, d *ReadDataDetail) error {
+	key = strings.TrimSpace(key)
+	return s.withConfigLock(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cfg := s.cfg
+		if s.dir != "" {
+			cfg = s.readDiskConfig()
+		}
+		cfg.APIKey = key
+		cfg.normalize()
+		s.cfg = cfg
+		if err := s.saveConfigLocked(); err != nil {
+			return err
+		}
+		if d != nil && key != "" {
+			s.stats[statKey(ModeMonthly, 0)] = d
+			if s.dir != "" {
+				_ = writeJSONAtomic(s.statCachePath(ModeMonthly, 0), d, 0600)
+			}
+		}
+		return nil
+	})
+}
+
 // ClearCredentialsAndCache wipes the API Key and all cached personal data from disk.
 func (s *WeReadStore) ClearCredentialsAndCache() error {
 	return s.withConfigLock(func() error {
@@ -540,14 +573,14 @@ func (s *WeReadStore) PutStat(mode string, baseTime int64, d *ReadDataDetail) {
 }
 
 // putStatIfGen writes a stat only if no ClearCredentialsAndCache occurred since gen
-// and an API key is still present.
-func (s *WeReadStore) putStatIfGen(gen uint64, mode string, baseTime int64, d *ReadDataDetail) bool {
+// and the API key used by this sync is still the active credential on disk.
+func (s *WeReadStore) putStatIfGen(gen uint64, apiKey, mode string, baseTime int64, d *ReadDataDetail) bool {
 	if d == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" {
+	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" || !s.credentialMatchesDisk(apiKey) {
 		return false
 	}
 	s.stats[statKey(mode, baseTime)] = d
@@ -561,6 +594,27 @@ func (s *WeReadStore) isStaleSync(gen uint64) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == ""
+}
+
+// credentialMatchesDisk guards cross-process credential changes (UI clear/save while the
+// daemon has an older API key in memory). In-memory stores rely on clearGen instead.
+func (s *WeReadStore) credentialMatchesDisk(apiKey string) bool {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return false
+	}
+	if s.dir == "" {
+		return true
+	}
+	diskKey := strings.TrimSpace(s.readDiskConfig().APIKey)
+	if diskKey == "" {
+		diskKey = strings.TrimSpace(os.Getenv("WEREAD_API_KEY"))
+	}
+	return diskKey == apiKey
+}
+
+func (s *WeReadStore) isStaleSyncFor(gen uint64, apiKey string) bool {
+	return s.isStaleSync(gen) || !s.credentialMatchesDisk(apiKey)
 }
 
 func (s *WeReadStore) QuoteSummary() (books int, notes int, quotes []QuoteEntry) {
@@ -696,7 +750,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	var firstErr error
 	synced := 0
 	for _, m := range modes {
-		if ctx.Err() != nil || s.isStaleSync(gen) {
+		if ctx.Err() != nil || s.isStaleSyncFor(gen, apiKey) {
 			break
 		}
 		if !force && statFresh(s.GetStat(m, 0), now) {
@@ -714,36 +768,36 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 			}
 			continue
 		}
-		if !s.putStatIfGen(gen, m, 0, d) {
+		if !s.putStatIfGen(gen, apiKey, m, 0, d) {
 			return "已取消同步", nil
 		}
 		synced++
 		// Cache top book cover for the active lockscreen period.
 		if len(d.ReadLongest) > 0 && m == lockMode {
-			s.ensureCoverCached(ctx, client, gen, d.ReadLongest[0])
+			s.ensureCoverCached(ctx, client, gen, apiKey, d.ReadLongest[0])
 		}
 	}
 
 	// Incrementally sync personal highlights & thoughts from top updated notebooks.
 	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
 	quotesSynced := false
-	if needQuotes && ctx.Err() == nil && !s.isStaleSync(gen) {
+	if needQuotes && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
 		if err := s.syncQuotesIncremental(ctx, client, apiKey, gen); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-		} else if !s.isStaleSync(gen) {
+		} else if !s.isStaleSyncFor(gen, apiKey) {
 			quotesSynced = true
 		}
 	}
 
-	if s.isStaleSync(gen) {
+	if s.isStaleSyncFor(gen, apiKey) {
 		return "已取消同步", nil
 	}
 
 	if synced > 0 || quotesSynced {
 		_ = s.UpdateConfig(func(c *AppConfig) {
-			if strings.TrimSpace(c.APIKey) != "" {
+			if strings.TrimSpace(c.APIKey) == apiKey {
 				c.LastSyncAt = now.Unix()
 			}
 		})
@@ -776,7 +830,7 @@ func (s *WeReadStore) SyncPeriod(ctx context.Context, mode string, baseTime int6
 	if err != nil {
 		return nil, err
 	}
-	if !s.putStatIfGen(gen, mode, baseTime, d) {
+	if !s.putStatIfGen(gen, apiKey, mode, baseTime, d) {
 		return nil, fmt.Errorf("已清除缓存，取消写入")
 	}
 	return d, nil
@@ -919,7 +973,7 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 	merged = deduplicateAndLimitQuotes(merged, maxCachedQuotes)
 
 	s.mu.Lock()
-	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" {
+	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" || !s.credentialMatchesDisk(apiKey) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -1103,8 +1157,8 @@ func (s *WeReadStore) NextSleepSeq() int {
 	return next
 }
 
-func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClient, gen uint64, item ReadLongestItem) {
-	if s.dir == "" || item.BookID() == "" || item.CoverURL() == "" || s.isStaleSync(gen) {
+func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClient, gen uint64, apiKey string, item ReadLongestItem) {
+	if s.dir == "" || item.BookID() == "" || item.CoverURL() == "" || s.isStaleSyncFor(gen, apiKey) {
 		return
 	}
 	dst := s.coverFilePath(item.BookID())
@@ -1112,7 +1166,7 @@ func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClie
 		return
 	}
 	img, err := client.DownloadCover(ctx, item.CoverURL())
-	if err != nil || s.isStaleSync(gen) {
+	if err != nil || s.isStaleSyncFor(gen, apiKey) {
 		return
 	}
 	dir := filepath.Dir(dst)
@@ -1133,10 +1187,7 @@ func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClie
 		_ = os.Remove(tmp)
 		return
 	}
-	s.mu.RLock()
-	stale := s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == ""
-	s.mu.RUnlock()
-	if stale {
+	if s.isStaleSyncFor(gen, apiKey) {
 		_ = os.Remove(tmp)
 		return
 	}

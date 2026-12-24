@@ -511,8 +511,10 @@ func TestSyncQuotesPreservesOldCacheOnMidwayCancel(t *testing.T) {
 			_, _ = w.Write([]byte(`{"errcode":0}`))
 		}
 	}))
+	if err := store.SetAPIKey("wrk-key"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
 	store.mu.Lock()
-	store.cfg.APIKey = "wrk-key"
 	gen := store.clearGen
 	store.qcache = QuoteCache{
 		BookSortMap: map[string]int64{"b1": 9, "b2": 19},
@@ -795,5 +797,95 @@ func TestExpandedSettingsFitsSmallKindleScreens(t *testing.T) {
 				t.Fatalf("hit %q (%v) overflows %dx%d screen", hit.Action, hit.Rect, dim[0], dim[1])
 			}
 		}
+	}
+}
+
+func TestReloadInvalidatesInFlightSyncOnCredentialChange(t *testing.T) {
+	dir := t.TempDir()
+	daemonStore := NewWeReadStore(dir)
+	if err := daemonStore.SetAPIKey("wrk-old-key"); err != nil {
+		t.Fatalf("SetAPIKey old: %v", err)
+	}
+	daemonStore.mu.RLock()
+	oldGen := daemonStore.clearGen
+	daemonStore.mu.RUnlock()
+
+	// Simulate the interactive process replacing credentials on disk.
+	uiStore := NewWeReadStore(dir)
+	if err := uiStore.SetAPIKey("wrk-new-key"); err != nil {
+		t.Fatalf("SetAPIKey new: %v", err)
+	}
+	daemonStore.Reload()
+	if !daemonStore.isStaleSync(oldGen) {
+		t.Fatalf("Reload with changed API key did not invalidate previous sync generation")
+	}
+
+	// Reloading with unchanged credentials must not cancel a valid in-flight sync.
+	daemonStore.mu.RLock()
+	gen := daemonStore.clearGen
+	daemonStore.mu.RUnlock()
+	daemonStore.Reload()
+	if daemonStore.isStaleSync(gen) {
+		t.Fatalf("Reload with unchanged API key unexpectedly invalidated sync generation")
+	}
+}
+
+func TestSetAPIKeyWithStatIsAtomicAndCleared(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	d := &ReadDataDetail{TotalReadTime: 3600, ReadDays: 2, FetchedAt: 123}
+	if err := store.SetAPIKeyWithStat(" wrk-new-key ", d); err != nil {
+		t.Fatalf("SetAPIKeyWithStat: %v", err)
+	}
+	if got := store.Config().APIKey; got != "wrk-new-key" {
+		t.Fatalf("unexpected saved key %q", got)
+	}
+	if got := store.GetStat(ModeMonthly, 0); got == nil || got.TotalReadTime != 3600 {
+		t.Fatalf("monthly stat not saved: %+v", got)
+	}
+	if err := store.ClearCredentialsAndCache(); err != nil {
+		t.Fatalf("ClearCredentialsAndCache: %v", err)
+	}
+	if store.HasAPIKey() || store.GetStat(ModeMonthly, 0) != nil {
+		t.Fatalf("clear did not remove key and stat")
+	}
+}
+
+func TestSyncAllStopsWhenDiskKeyReplacedBeforeReload(t *testing.T) {
+	dir := t.TempDir()
+	daemonStore := NewWeReadStore(dir)
+	if err := daemonStore.SetAPIKey("wrk-old-key"); err != nil {
+		t.Fatalf("SetAPIKey old: %v", err)
+	}
+	reqStarted := make(chan struct{}, 1)
+	releaseReq := make(chan struct{})
+	daemonStore.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		<-releaseReq
+		_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":7200,"readDays":4}`))
+	}))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = daemonStore.SyncAll(context.Background(), true)
+	}()
+	<-reqStarted
+
+	// UI process replaces the key while daemon sync is in flight; daemon has not Reloaded yet.
+	uiStore := NewWeReadStore(dir)
+	if err := uiStore.SetAPIKey("wrk-new-key"); err != nil {
+		t.Fatalf("SetAPIKey new: %v", err)
+	}
+	close(releaseReq)
+	<-done
+
+	if got := daemonStore.GetStat(ModeMonthly, 0); got != nil {
+		t.Fatalf("old-key sync wrote stat after disk key changed: %+v", got)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "stat_*.json")); len(matches) != 0 {
+		t.Fatalf("old-key sync wrote stat files after disk key changed: %v", matches)
 	}
 }

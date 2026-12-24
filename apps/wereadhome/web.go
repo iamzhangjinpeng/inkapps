@@ -145,12 +145,9 @@ func (ws *ConfigWebServer) handler() http.Handler {
 			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("API Key 校验失败："+err.Error()), http.StatusSeeOther)
 			return
 		}
-		if err := ws.store.SetAPIKey(key); err != nil {
+		if err := ws.store.SetAPIKeyWithStat(key, detail); err != nil {
 			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("保存失败："+err.Error()), http.StatusSeeOther)
 			return
-		}
-		if detail != nil {
-			ws.store.PutStat(ModeMonthly, 0, detail)
 		}
 		ws.rotateCSRF()
 		// Return a standalone success page instead of a redirect: the Kindle side closes this

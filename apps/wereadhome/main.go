@@ -127,6 +127,7 @@ func main() {
 	}
 
 	type syncMsg struct {
+		id         uint64
 		notice     string
 		full       bool
 		isFullSync bool
@@ -149,11 +150,14 @@ func main() {
 	}
 
 	var syncCancel context.CancelFunc
+	var syncSeq, activeSyncID uint64
 	cancelActiveSync := func() {
 		if syncCancel != nil {
 			syncCancel()
 			syncCancel = nil
 		}
+		activeSyncID = 0
+		st.Syncing = false
 	}
 	defer cancelActiveSync()
 
@@ -167,6 +171,9 @@ func main() {
 			return
 		}
 		cancelActiveSync()
+		syncSeq++
+		id := syncSeq
+		activeSyncID = id
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		syncCancel = cancel
 		st.Syncing = true
@@ -182,7 +189,7 @@ func main() {
 					msg = "API Key 已失效或过期，请在菜单中更新 Key"
 				}
 			}
-			sendSync(syncMsg{notice: msg, full: true, isFullSync: true, failed: failed, authFailed: authFailed})
+			sendSync(syncMsg{id: id, notice: msg, full: true, isFullSync: true, failed: failed, authFailed: authFailed})
 		}()
 	}
 
@@ -191,6 +198,9 @@ func main() {
 			return
 		}
 		cancelActiveSync()
+		syncSeq++
+		id := syncSeq
+		activeSyncID = id
 		ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
 		syncCancel = cancel
 		st.Syncing = true
@@ -198,10 +208,10 @@ func main() {
 			defer cancel()
 			_, err := store.SyncPeriod(ctx, mode, baseTime)
 			if err != nil {
-				sendSync(syncMsg{notice: "拉取历史周期失败：" + err.Error(), full: false, isFullSync: false, failed: true})
+				sendSync(syncMsg{id: id, notice: "拉取历史周期失败：" + err.Error(), full: false, isFullSync: false, failed: true})
 				return
 			}
-			sendSync(syncMsg{notice: "", full: false, isFullSync: false})
+			sendSync(syncMsg{id: id, notice: "", full: false, isFullSync: false})
 		}()
 	}
 
@@ -329,6 +339,10 @@ func main() {
 				layout = redraw(true)
 			}
 		case res := <-syncCh:
+			if res.id == 0 || res.id != activeSyncID {
+				continue
+			}
+			activeSyncID = 0
 			st.Syncing = false
 			st.Notice = res.notice
 			st.SyncErr = res.failed && !res.authFailed
@@ -426,7 +440,11 @@ func main() {
 					pendingEnable = false
 					pendingForce = false
 					cancelActiveSync()
-					_ = store.ClearCredentialsAndCache()
+					if err := store.ClearCredentialsAndCache(); err != nil {
+						st.Notice = "清除失败：" + err.Error()
+						layout = redraw(false)
+						break
+					}
 					st.SyncErr = false
 					st.AuthFailed = false
 					st.Notice = "已清除 API Key 与全部本地缓存"
