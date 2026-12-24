@@ -233,3 +233,32 @@ func TestConfigWebServerCSRFAndSave(t *testing.T) {
 		t.Fatalf("expected /clear to redirect and wipe key, code=%d hasKey=%v", rec.Code, store.HasAPIKey())
 	}
 }
+
+func TestParseDurationCNAndAuthorWeights(t *testing.T) {
+	if got := ParseDurationCN("5小时30分钟"); got != 5*3600+30*60 {
+		t.Fatalf("ParseDurationCN(5小时30分钟) = %d", got)
+	}
+	if got := ParseDurationCN("45分钟"); got != 45*60 {
+		t.Fatalf("ParseDurationCN(45分钟) = %d", got)
+	}
+	if got := ParseDurationCN("12小时"); got != 12*3600 {
+		t.Fatalf("ParseDurationCN(12小时) = %d", got)
+	}
+
+	d := &ReadDataDetail{
+		PreferAuthor: []PreferAuthorItem{
+			{Name: "[法]阿尔贝·加缪", Count: 2, ReadTime: "10小时15分钟"},
+			{Name: "马伯庸", Count: 3, ReadTime: "20小时"},
+		},
+		ReadLongest: []ReadLongestItem{
+			{Book: &BookBrief{Title: "活着", Author: "余华"}, ReadTime: 15 * 3600},
+		},
+	}
+	weights := BuildAuthorWeights(d)
+	if len(weights) != 3 {
+		t.Fatalf("expected 3 authors, got %d: %+v", len(weights), weights)
+	}
+	if weights[0].Name != "马伯庸" || weights[1].Name != "余华" || weights[2].Name != "阿尔贝·加缪" {
+		t.Fatalf("unexpected author ranking/cleanup: %+v", weights)
+	}
+}

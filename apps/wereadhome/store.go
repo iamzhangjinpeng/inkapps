@@ -24,6 +24,7 @@ const (
 	TplOneHeatmap = "one_heatmap"
 	TplOneBar     = "one_bar"
 	TplOneClock   = "one_clock"
+	TplOneAuthor  = "one_author"
 	TplDataPoster = "data_poster"
 	TplBookCover  = "book_cover"
 )
@@ -89,7 +90,7 @@ func defaultConfig() AppConfig {
 
 func (c *AppConfig) normalize() {
 	switch c.Template {
-	case TplOneAuto, TplOneHeatmap, TplOneBar, TplOneClock, TplDataPoster, TplBookCover:
+	case TplOneAuto, TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplDataPoster, TplBookCover:
 	default:
 		c.Template = TplOneAuto
 	}
@@ -605,13 +606,13 @@ func (s *WeReadStore) SelectQuote(now time.Time, seq int) *QuoteEntry {
 	return &cp
 }
 
-// ResolveOneChartVariant resolves TplOneAuto into one of the three chart variants.
+// ResolveOneChartVariant resolves TplOneAuto into one of the four ONE-style chart variants.
 func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) string {
 	switch tpl {
-	case TplOneHeatmap, TplOneBar, TplOneClock:
+	case TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor:
 		return tpl
 	case TplOneAuto:
-		variants := []string{TplOneHeatmap, TplOneBar, TplOneClock}
+		variants := []string{TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor}
 		if quoteRefresh == QuoteRefreshRandom {
 			if seq < 0 {
 				seq = 0

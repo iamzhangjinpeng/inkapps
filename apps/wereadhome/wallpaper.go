@@ -154,6 +154,17 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		if stat != nil && stat.PreferTimeWord != "" {
 			catLabel += " · " + stat.PreferTimeWord
 		}
+	case TplOneAuthor:
+		stat := data.PeriodStat
+		if stat == nil || len(BuildAuthorWeights(stat)) == 0 {
+			stat = data.AnnualStat
+		}
+		authors := BuildAuthorWeights(stat)
+		drawOneAuthorPanel(content, fb, chartRect, authors, cfg.LockMode)
+		catLabel = fmt.Sprintf("偏好作者 · %s阅读词云", ModeLabelCN(cfg.LockMode))
+		if len(authors) > 0 {
+			catLabel += " · 最常读 " + authors[0].Name
+		}
 	default: // TplOneHeatmap
 		stat := data.AnnualStat
 		if stat == nil {
@@ -346,6 +357,23 @@ func drawOneClockPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, stat
 		}
 	}
 	DrawPolarClock24(c, fb, rect, hours, sub)
+}
+
+func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, mode string) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
+	statFace := mustFace(fb, ui.FontSans, clampInt(w/40, 16, 23))
+	title := ModeLabelCN(mode) + "偏好作者"
+	c.DrawText(titleFace, title, x0, y0, 0x11, 1)
+
+	if len(authors) > 0 {
+		right := fmt.Sprintf("共 %d 位作者", len(authors))
+		rw := ui.MeasureString(statFace, right)
+		c.DrawText(statFace, right, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-statFace.Metrics().Height.Ceil())/2, 0x55, 0)
+	}
+
+	curY := y0 + titleFace.Metrics().Height.Ceil() + 12
+	DrawAuthorWordCloud(c, fb, image.Rect(x0, curY, x0+w, y0+h), authors, "")
 }
 
 // renderDataPosterWallpaper renders a full-screen high-density reading dashboard poster.

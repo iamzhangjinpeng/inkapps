@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/image/font"
@@ -510,6 +511,337 @@ func DrawHorizontalBars(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, ite
 		}
 		cy += rowH
 	}
+}
+
+// AuthorWeight holds a normalized author entry for the monochrome author word cloud.
+type AuthorWeight struct {
+	Name     string
+	Weight   float64 // positive score (seconds or weighted count)
+	Count    int
+	ReadTime string
+}
+
+// ParseDurationCN parses WeRead formatted Chinese durations like "5小时30分钟", "12小时", "45分钟" into seconds.
+func ParseDurationCN(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	var total int64
+	var num int64
+	inNum := false
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if r >= '0' && r <= '9' {
+			num = num*10 + int64(r-'0')
+			inNum = true
+			continue
+		}
+		if !inNum {
+			continue
+		}
+		switch r {
+		case '天', '日':
+			total += num * 86400
+		case '小', '时':
+			total += num * 3600
+			if r == '小' && i+1 < len(runes) && runes[i+1] == '时' {
+				i++
+			}
+		case '分':
+			total += num * 60
+			if i+1 < len(runes) && runes[i+1] == '钟' {
+				i++
+			}
+		case '秒':
+			total += num
+		}
+		num = 0
+		inNum = false
+	}
+	return total
+}
+
+// BuildAuthorWeights extracts sorted author weights from /readdata/detail.
+// Uses PreferAuthor first, and supplements/falls back to ReadLongest authors when a short period has few PreferAuthor items.
+func BuildAuthorWeights(d *ReadDataDetail) []AuthorWeight {
+	if d == nil {
+		return nil
+	}
+	byName := make(map[string]*AuthorWeight)
+	add := func(name string, weight float64, count int, rt string) {
+		name = cleanAuthorName(name)
+		if name == "" {
+			return
+		}
+		if weight <= 0 {
+			weight = 1800
+		}
+		if cur, ok := byName[name]; ok {
+			if weight > cur.Weight {
+				cur.Weight = weight
+			}
+			if count > cur.Count {
+				cur.Count = count
+			}
+			if cur.ReadTime == "" {
+				cur.ReadTime = rt
+			}
+			return
+		}
+		byName[name] = &AuthorWeight{Name: name, Weight: weight, Count: count, ReadTime: rt}
+	}
+
+	for idx, a := range d.PreferAuthor {
+		sec := ParseDurationCN(a.ReadTime)
+		w := float64(sec)
+		if w <= 0 {
+			if a.Count > 0 {
+				w = float64(a.Count) * 7200
+			} else {
+				w = float64(maxInt(1, 20-idx)) * 3600
+			}
+		} else if a.Count > 1 {
+			w += float64(a.Count-1) * 900
+		}
+		add(a.Name, w, a.Count, a.ReadTime)
+	}
+
+	// Supplement from ReadLongest so short periods (weekly/monthly) always have rich author clouds.
+	for _, item := range d.ReadLongest {
+		author := cleanAuthorName(item.DisplayAuthor())
+		if author == "" {
+			continue
+		}
+		if existing, ok := byName[author]; ok {
+			if float64(item.ReadTime) > existing.Weight {
+				existing.Weight = float64(item.ReadTime)
+			}
+			continue
+		}
+		add(author, float64(item.ReadTime), 1, FormatDurationCN(item.ReadTime))
+	}
+
+	out := make([]AuthorWeight, 0, len(byName))
+	for _, aw := range byName {
+		out = append(out, *aw)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Weight != out[j].Weight {
+			return out[i].Weight > out[j].Weight
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func cleanAuthorName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// Strip common bracketed nationality prefixes like "[法]阿尔贝·加缪" or "（美）雷蒙德·卡佛".
+	for _, br := range [][2]rune{{'[', ']'}, {'【', '】'}, {'(', ')'}, {'（', '）'}} {
+		runes := []rune(s)
+		if len(runes) > 3 && runes[0] == br[0] {
+			for i := 1; i < len(runes) && i <= 6; i++ {
+				if runes[i] == br[1] {
+					s = strings.TrimSpace(string(runes[i+1:]))
+					break
+				}
+			}
+		}
+	}
+	// Take primary author when multiple co-authors are separated by punctuation.
+	for _, sep := range []string{"/", "、", ",", "，"} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+	}
+	return s
+}
+
+// DrawAuthorWordCloud renders a WeRead-inspired monochrome serif author word cloud inside rect.
+// Uses deterministic Archimedean spiral collision packing with weight-mapped font sizes,
+// 16-level e-ink ink depth, and a soft outer-rim echo halo so the cloud forms an organic oval.
+func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, title string) {
+	if rect.Dx() < 160 || rect.Dy() < 120 {
+		return
+	}
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	cloudTop := y0
+	if title != "" {
+		tFace := mustFace(fb, ui.FontSans, clampInt(w/36, 18, 26))
+		c.DrawText(tFace, title, x0, y0, 0x11, 1)
+		cloudTop += tFace.Metrics().Height.Ceil() + 12
+	}
+
+	cloudRect := image.Rect(x0, cloudTop, x0+w, y0+h)
+	if len(authors) == 0 {
+		emptyFace := mustFace(fb, ui.FontSans, clampInt(w/40, 16, 22))
+		msg := "暂无该周期的偏好作者数据"
+		mw := ui.MeasureString(emptyFace, msg)
+		c.DrawText(emptyFace, msg, cloudRect.Min.X+(cloudRect.Dx()-mw)/2, cloudRect.Min.Y+cloudRect.Dy()/2-12, 0x77, 0)
+		return
+	}
+
+	primary := authors
+	if len(primary) > 18 {
+		primary = primary[:18]
+	}
+	maxW := primary[0].Weight
+	minW := primary[len(primary)-1].Weight
+	if maxW <= 0 {
+		maxW = 1
+	}
+
+	baseDim := minInt(cloudRect.Dx(), int(float64(cloudRect.Dy())*1.25))
+	maxPx := clampInt(baseDim/10, 42, 74)
+	minPx := clampInt(baseDim/28, 18, 28)
+
+	type cloudWord struct {
+		text  string
+		px    int
+		gray  uint8
+		bold  int
+		echo  bool
+		phase float64
+	}
+
+	words := make([]cloudWord, 0, len(primary)+24)
+	for i, a := range primary {
+		var norm float64
+		if maxW > minW {
+			norm = (a.Weight - minW) / (maxW - minW)
+		} else {
+			norm = 1.0 - float64(i)/float64(maxInt(1, len(primary)))*0.75
+		}
+		scaled := math.Pow(clampFloatVal(norm, 0, 1), 0.72)
+		px := minPx + roundInt(float64(maxPx-minPx)*scaled)
+		runeLen := len([]rune(a.Name))
+		if runeLen >= 7 {
+			px = roundInt(float64(px) * 0.78)
+		} else if runeLen >= 5 {
+			px = roundInt(float64(px) * 0.88)
+		}
+		px = clampInt(px, minPx, maxPx)
+
+		gray := uint8(0x68)
+		bold := 0
+		switch {
+		case i < 2:
+			gray = 0x08
+			bold = 2
+		case i < 5:
+			gray = 0x22
+			bold = 1
+		case i < 10:
+			gray = 0x48
+			bold = 0
+		default:
+			gray = 0x70
+			bold = 0
+		}
+		words = append(words, cloudWord{
+			text:  a.Name,
+			px:    px,
+			gray:  gray,
+			bold:  bold,
+			phase: float64(i) * 1.15,
+		})
+	}
+
+	// Soft outer-rim echo halo (smaller, lighter repeats) matching WeRead's organic oval silhouette.
+	echoLimit := minInt(len(primary), 12)
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < echoLimit; i++ {
+			a := primary[i]
+			px := clampInt(minPx-2-pass*4, 13, 20)
+			gray := uint8(0xA4)
+			if pass == 1 {
+				gray = 0xC2
+			}
+			words = append(words, cloudWord{
+				text:  a.Name,
+				px:    px,
+				gray:  gray,
+				bold:  0,
+				echo:  true,
+				phase: float64(i*3+pass*7) * 0.85,
+			})
+		}
+	}
+
+	cx := float64(cloudRect.Min.X) + float64(cloudRect.Dx())/2.0
+	cy := float64(cloudRect.Min.Y) + float64(cloudRect.Dy())/2.0
+	aspectX := float64(cloudRect.Dx()) / float64(maxInt(1, cloudRect.Dy()))
+	if aspectX < 1.15 {
+		aspectX = 1.15
+	}
+	if aspectX > 1.75 {
+		aspectX = 1.75
+	}
+
+	var placed []image.Rectangle
+	padX, padY := 10, 6
+	innerBounds := image.Rect(cloudRect.Min.X+8, cloudRect.Min.Y+6, cloudRect.Max.X-8, cloudRect.Max.Y-6)
+
+	overlaps := func(r image.Rectangle) bool {
+		for _, p := range placed {
+			if r.Overlaps(p) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for idx, wd := range words {
+		face := mustFace(fb, ui.FontSerif, wd.px)
+		tw := ui.MeasureString(face, wd.text)
+		th := face.Metrics().Height.Ceil()
+		if tw <= 0 || th <= 0 || tw > innerBounds.Dx()-12 || th > innerBounds.Dy()-8 {
+			continue
+		}
+
+		startStep := 0
+		if wd.echo {
+			startStep = 90
+		} else if idx > 0 {
+			startStep = 12
+		}
+
+		const maxSteps = 560
+		for step := startStep; step < maxSteps; step++ {
+			t := float64(step) * 0.22
+			r := 2.4 * t
+			angle := t + wd.phase
+			px := int(math.Round(cx+r*math.Cos(angle)*aspectX)) - tw/2
+			py := int(math.Round(cy+r*math.Sin(angle))) - th/2
+
+			box := image.Rect(px, py, px+tw, py+th)
+			if !box.In(innerBounds) {
+				continue
+			}
+			padded := image.Rect(px-padX, py-padY, px+tw+padX, py+th+padY)
+			if overlaps(padded) {
+				continue
+			}
+			c.DrawText(face, wd.text, px, py, wd.gray, wd.bold)
+			placed = append(placed, padded)
+			break
+		}
+	}
+}
+
+func clampFloatVal(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // --- Low-level crisp e-ink vector helpers ---

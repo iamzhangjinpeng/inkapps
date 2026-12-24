@@ -458,7 +458,25 @@ func renderTabRanking(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *Re
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 	cy := y0
 
-	// Category preferences
+	// Top 48%: WeRead-style Serif Author Word Cloud for the currently selected period.
+	authors := BuildAuthorWeights(d)
+	cloudH := roundInt(float64(h) * 0.48)
+	cloudTitle := "偏好作者词云"
+	if len(authors) > 0 {
+		cloudTitle = fmt.Sprintf("偏好作者词云 · 最常读 %s", authors[0].Name)
+	}
+	c.StrokeRoundedRect(x0, cy, w, cloudH, 16, 1, 0xCC, 0xFC)
+	DrawAuthorWordCloud(c, fb, image.Rect(x0+18, cy+14, x0+w-18, cy+cloudH-12), authors, cloudTitle)
+	cy += cloudH + 22
+
+	// Bottom half: two-column breakdown (Left: 偏好分类, Right: 阅读最久排行).
+	botH := (y0 + h) - cy - 40
+	if botH < 200 {
+		botH = (y0 + h) - cy
+	}
+	colGap := 26
+	colW := (w - colGap) / 2
+
 	var catItems []HBarItem
 	if d != nil {
 		for i, cat := range d.PreferCategory {
@@ -482,13 +500,10 @@ func renderTabRanking(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *Re
 	}
 	catTitle := "偏好分类"
 	if d != nil && d.PreferCategoryWord != "" {
-		catTitle += " · " + d.PreferCategoryWord
+		catTitle = d.PreferCategoryWord
 	}
-	catH := roundInt(float64(h) * 0.40)
-	DrawHorizontalBars(c, fb, image.Rect(x0, cy, x0+w, cy+catH), catItems, catTitle)
-	cy += catH + 22
+	DrawHorizontalBars(c, fb, image.Rect(x0, cy, x0+colW, cy+botH), catItems, catTitle)
 
-	// Longest read books
 	var bookItems []HBarItem
 	if d != nil && len(d.ReadLongest) > 0 {
 		maxT := d.ReadLongest[0].ReadTime
@@ -506,36 +521,21 @@ func renderTabRanking(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *Re
 			})
 		}
 	}
-	bookH := roundInt(float64(h) * 0.40)
-	DrawHorizontalBars(c, fb, image.Rect(x0, cy, x0+w, cy+bookH), bookItems, "阅读最久排行")
-	cy += bookH + 18
+	DrawHorizontalBars(c, fb, image.Rect(x0+colW+colGap, cy, x0+w, cy+botH), bookItems, "阅读最久排行")
+	cy += botH + 8
 
-	// Authors & Publishers compact footer
-	if d != nil && (len(d.PreferAuthor) > 0 || len(d.PreferPublisher) > 0) && cy+50 < y0+h {
-		mFace := mustFace(fb, ui.FontSans, 18)
-		var parts []string
-		if len(d.PreferAuthor) > 0 {
-			var names []string
-			for i, a := range d.PreferAuthor {
-				if i >= 3 {
-					break
-				}
-				names = append(names, fmt.Sprintf("%s(%d本)", a.Name, a.Count))
+	// Publishers compact footer.
+	if d != nil && len(d.PreferPublisher) > 0 && cy+24 <= y0+h {
+		mFace := mustFace(fb, ui.FontSans, 17)
+		var pubs []string
+		for i, p := range d.PreferPublisher {
+			if i >= 4 {
+				break
 			}
-			parts = append(parts, "偏好作者："+strings.Join(names, "、"))
+			pubs = append(pubs, fmt.Sprintf("%s(%d本)", p.Name, p.Count))
 		}
-		if len(d.PreferPublisher) > 0 {
-			var pubs []string
-			for i, p := range d.PreferPublisher {
-				if i >= 2 {
-					break
-				}
-				pubs = append(pubs, p.Name)
-			}
-			parts = append(parts, "常读出版："+strings.Join(pubs, "、"))
-		}
-		line := truncateToWidth(mFace, strings.Join(parts, "   |   "), w)
-		c.DrawText(mFace, line, x0, cy+8, 0x44, 0)
+		line := truncateToWidth(mFace, "常读出版社："+strings.Join(pubs, "  ·  "), w)
+		c.DrawText(mFace, line, x0, cy+4, 0x55, 0)
 	}
 }
 
@@ -692,7 +692,7 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		{"关闭并恢复原生", "ss:disable", !status.IsCurrentOwner(appID)},
 	})
 
-	// 6 Templates (2 rows of 3)
+	// 7 Templates (4 ONE-style + 3 poster/cover)
 	drawRow("锁屏模板（ONE 日历 / 海报）", []struct {
 		lbl, act string
 		sel      bool
@@ -700,12 +700,13 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		{"ONE·自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
 		{"ONE·年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
 		{"ONE·周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
+		{"ONE·24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
 	})
 	drawRow("", []struct {
 		lbl, act string
 		sel      bool
 	}{
-		{"ONE·24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
+		{"ONE·作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
 		{"纯数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
 		{"在读书籍封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
 	})
