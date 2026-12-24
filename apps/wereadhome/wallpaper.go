@@ -1,0 +1,715 @@
+package main
+
+import (
+	"fmt"
+	"image"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
+	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
+)
+
+type wpPalette struct {
+	canvas  uint8
+	card    uint8
+	cat     uint8
+	catText uint8
+	info    uint8
+	date    uint8
+	text    uint8
+	muted   uint8
+	rule    uint8
+}
+
+func wpPaletteFor(contrast string) wpPalette {
+	if contrast == ContrastClassic {
+		return wpPalette{
+			canvas: 0xEE, card: 0xFF, cat: 0x46, catText: 0xFF,
+			info: 0xE6, date: 0xFA, text: 0x1A, muted: 0x55, rule: 0xBC,
+		}
+	}
+	return wpPalette{
+		canvas: 0xE8, card: 0xFF, cat: 0x20, catText: 0xFF,
+		info: 0xFF, date: 0xFF, text: 0x08, muted: 0x55, rule: 0x9E,
+	}
+}
+
+// WallpaperData bundles all pre-fetched inputs needed to render any WeRead Home lockscreen.
+type WallpaperData struct {
+	Now        time.Time
+	Config     AppConfig
+	PeriodStat *ReadDataDetail // For cfg.LockMode (weekly/monthly/annually/overall)
+	AnnualStat *ReadDataDetail // For annual heatmap
+	Quote      *QuoteEntry
+	TopCover   image.Image
+	Seq        int
+}
+
+// RenderWallpaper renders the configured WeRead Home lockscreen template at (w, h).
+func RenderWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray {
+	if data.Now.IsZero() {
+		data.Now = time.Now()
+	}
+	cfg := data.Config
+	cfg.normalize()
+
+	switch cfg.Template {
+	case TplDataPoster:
+		return renderDataPosterWallpaper(fb, data, w, h)
+	case TplBookCover:
+		return renderBookCoverWallpaper(fb, data, w, h)
+	default:
+		variant := ResolveOneChartVariant(cfg.Template, cfg.QuoteRefresh, data.Now, data.Seq)
+		return renderOneCalendarWallpaper(fb, data, variant, w, h)
+	}
+}
+
+// renderOneCalendarWallpaper builds the ONE-inspired calendar lockscreen:
+// top 68% WeRead Skill chart + 4.5% dark band + bottom-left quote/summary + bottom-right calendar.
+func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant string, w, h int) *image.Gray {
+	cfg := data.Config
+	pal := wpPaletteFor(cfg.Contrast)
+	isCard := cfg.Frame == FrameCard || cfg.Frame == FramePoster
+
+	c := ui.NewCanvas(w, h, pal.canvas)
+
+	var cardRect, contentRect image.Rectangle
+	var cardRadius int
+	var headerY, headerH, footerY, footerH int
+
+	if !isCard {
+		contentRect = image.Rect(0, 0, w, h)
+	} else {
+		marginX := roundInt(float64(w) * 0.065)
+		cardY := roundInt(float64(h) * 0.105)
+		cardH := roundInt(float64(h) * 0.765)
+		if cfg.Corner == CornerSquare {
+			cardRadius = 0
+		} else {
+			cardRadius = roundInt(float64(minInt(w, h)) * 0.042)
+		}
+		cardRect = image.Rect(marginX, cardY, w-marginX, cardY+cardH)
+
+		// Soft shadow + white rounded frame
+		c.FillRoundedRect(cardRect.Min.X, cardRect.Min.Y+roundInt(float64(h)*0.006), cardRect.Dx(), cardRect.Dy(), cardRadius, 0xC4)
+		c.StrokeRoundedRect(cardRect.Min.X, cardRect.Min.Y, cardRect.Dx(), cardRect.Dy(), cardRadius, 2, pal.rule, pal.card)
+
+		if cfg.Frame == FramePoster {
+			contentRect = cardRect
+		} else {
+			pad := roundInt(float64(w) * 0.030)
+			contentRect = image.Rect(cardRect.Min.X+pad, cardRect.Min.Y+pad, cardRect.Max.X-pad, cardRect.Max.Y-pad)
+		}
+		headerY = roundInt(float64(cardY) * 0.40)
+		headerH = roundInt(float64(cardY) * 0.40)
+		below := h - cardRect.Max.Y
+		footerY = cardRect.Max.Y + roundInt(float64(below)*0.28)
+		footerH = roundInt(float64(below) * 0.44)
+	}
+
+	cw, ch := contentRect.Dx(), contentRect.Dy()
+	content := c
+	if isCard {
+		content = ui.NewCanvas(cw, ch, pal.card)
+	} else {
+		content.Fill(pal.card)
+	}
+
+	chartFrac := 0.675
+	catFrac := 0.047
+	if !isCard {
+		chartFrac = 0.695
+		catFrac = 0.046
+	}
+	chartH := roundInt(float64(ch) * chartFrac)
+	catH := roundInt(float64(ch) * catFrac)
+	infoH := ch - chartH - catH
+	dateW := roundInt(float64(cw) * 0.205)
+	infoW := cw - dateW
+	pad := roundInt(float64(cw) * 0.042)
+
+	// 1. Top 68% WeRead Skill visual chart area.
+	var catLabel string
+	chartRect := image.Rect(pad, pad, cw-pad, chartH-pad/2)
+	switch variant {
+	case TplOneBar:
+		stat := data.PeriodStat
+		if stat == nil {
+			stat = data.AnnualStat
+		}
+		drawOneBarPanel(content, fb, chartRect, stat, cfg.LockMode, data.Now.Location())
+		catLabel = fmt.Sprintf("阅读趋势 · %s统计", ModeLabelCN(cfg.LockMode))
+		if stat != nil {
+			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
+		}
+	case TplOneClock:
+		stat := data.AnnualStat
+		if stat == nil || len(stat.PreferTime) < 24 {
+			stat = data.PeriodStat
+		}
+		drawOneClockPanel(content, fb, chartRect, stat)
+		catLabel = "阅读节律 · 24小时时段分布"
+		if stat != nil && stat.PreferTimeWord != "" {
+			catLabel += " · " + stat.PreferTimeWord
+		}
+	default: // TplOneHeatmap
+		stat := data.AnnualStat
+		if stat == nil {
+			stat = data.PeriodStat
+		}
+		drawOneHeatmapPanel(content, fb, chartRect, stat, data.Now)
+		catLabel = fmt.Sprintf("阅读统计 · %d 年度热力图", data.Now.Year())
+		if stat != nil {
+			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
+		}
+	}
+
+	// 2. Dark category band (matching ONE).
+	content.FillRect(0, chartH, cw, catH, pal.cat)
+	catPx := clampInt(roundInt(float64(cw)*0.024), 13, int(float64(catH)*0.64))
+	catFace := mustFace(fb, ui.FontSans, catPx)
+	catLabel = truncateToWidth(catFace, catLabel, cw-2*pad)
+	catW := ui.MeasureString(catFace, catLabel)
+	content.DrawText(catFace, catLabel, (cw-catW)/2, chartH+(catH-catFace.Metrics().Height.Ceil())/2, pal.catText, 1)
+
+	// 3. Bottom-left Quote / Summary + Vertical Rule + Bottom-right ONE Calendar.
+	infoTop := chartH + catH
+	content.FillRect(0, infoTop, infoW, infoH, pal.info)
+	content.FillRect(infoW, infoTop, dateW, infoH, pal.date)
+	content.FillRect(infoW, infoTop+pad/2, 2, maxInt(1, infoH-pad), pal.rule)
+
+	quoteText := BuildFallbackSummary(data.PeriodStat, cfg.LockMode)
+	quoteAttr := ""
+	if data.Quote != nil && data.Quote.Text != "" {
+		quoteText = "“" + data.Quote.Text + "”"
+		if data.Quote.BookTitle != "" {
+			quoteAttr = "—— 《" + data.Quote.BookTitle + "》"
+			if data.Quote.Author != "" {
+				quoteAttr += " · " + data.Quote.Author
+			}
+		}
+	}
+	drawAutoFitQuote(content, fb, image.Rect(pad, infoTop+pad/2, infoW-pad, infoTop+infoH-pad/2), quoteText, quoteAttr, pal.text, pal.muted)
+
+	// 4. Right-hand ONE Calendar column (DAY xxx / Big Day Numeral / Mon.YYYY).
+	drawOneDateColumn(content, fb, image.Rect(infoW+4, infoTop+pad/2, cw-4, infoTop+infoH-pad/2), data.Now, pal)
+
+	// Blit content onto main canvas with rounded-corner clipping.
+	if isCard {
+		blitRounded(c, content, contentRect, cardRect, cardRadius, cfg.Frame == FramePoster)
+		hdrFace := mustFace(fb, ui.FontSans, clampInt(roundInt(float64(w)*0.022), 14, 24))
+		hdrText := "WEREAD · 微信读书"
+		hw := ui.MeasureString(hdrFace, hdrText)
+		c.DrawText(hdrFace, hdrText, (w-hw)/2, headerY+(headerH-hdrFace.Metrics().Height.Ceil())/2, pal.text, 1)
+
+		footFace := mustFace(fb, ui.FontSans, clampInt(roundInt(float64(w)*0.018), 12, 20))
+		footText := buildWallpaperFooter(data)
+		footText = truncateToWidth(footFace, footText, cardRect.Dx())
+		fw := ui.MeasureString(footFace, footText)
+		c.DrawText(footFace, footText, (w-fw)/2, footerY+(footerH-footFace.Metrics().Height.Ceil())/2, pal.muted, 0)
+	}
+
+	return c.Img
+}
+
+func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, now time.Time) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+
+	// Top row: Year title on left, total hours & active days on right.
+	titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
+	statFace := mustFace(fb, ui.FontSans, clampInt(w/38, 17, 25))
+	title := fmt.Sprintf("%d 年度阅读", now.Year())
+	c.DrawText(titleFace, title, x0, y0, 0x11, 1)
+
+	var totalSec int64
+	var readDays int
+	var daily map[string]int64
+	var gears []int64
+	if annual != nil {
+		totalSec = annual.TotalReadTime
+		readDays = annual.ReadDays
+		daily = annual.DailyReadTimes
+		gears = annual.ReadTimeGears
+	}
+	rightStat := fmt.Sprintf("%s · %d天", FormatDurationCN(totalSec), readDays)
+	rw := ui.MeasureString(statFace, rightStat)
+	c.DrawText(statFace, rightStat, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-statFace.Metrics().Height.Ceil())/2, 0x33, 0)
+
+	curY := y0 + titleFace.Metrics().Height.Ceil() + 20
+
+	// Upper half: 53x7 annual reading heatmap.
+	hmH := roundInt(float64(h) * 0.42)
+	DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), now.Year(), daily, gears, now.Location())
+	curY += hmH + 18
+
+	// Lower half: 3 clean KPI cards + monthly mini bar chart (fills vertical space gracefully).
+	curStreak, maxStreak := ComputeStreaks(daily, now)
+	kpiH := clampInt(roundInt(float64(h)*0.16), 72, 106)
+	gap := 14
+	cardW := (w - 2*gap) / 3
+	avgSec := int64(0)
+	if annual != nil {
+		avgSec = annual.DayAverageReadTime
+	}
+	kpis := [3]struct{ lbl, val string }{
+		{"自然日均", FormatDurationShort(avgSec)},
+		{"当前连续", fmt.Sprintf("%d 天", curStreak)},
+		{"最长连续", fmt.Sprintf("%d 天", maxStreak)},
+	}
+	kLblFace := mustFace(fb, ui.FontSans, clampInt(w/52, 13, 18))
+	kValFace := mustFace(fb, ui.FontSans, clampInt(w/32, 20, 28))
+	for i, k := range kpis {
+		kx := x0 + i*(cardW+gap)
+		c.StrokeRoundedRect(kx, curY, cardW, kpiH, 10, 1, 0xCC, 0xFA)
+		c.DrawText(kLblFace, k.lbl, kx+14, curY+12, 0x66, 0)
+		c.DrawText(kValFace, k.val, kx+14, curY+14+kLblFace.Metrics().Height.Ceil()+6, 0x11, 1)
+	}
+	curY += kpiH + 18
+
+	// Remaining space: monthly bar breakdown from annual.ReadTimes.
+	remH := (y0 + h) - curY
+	if remH >= 110 && annual != nil && len(annual.ReadTimes) > 0 {
+		pts := BuildBarPoints(annual, ModeAnnually, now.Location())
+		DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, "月度阅读分布")
+	}
+}
+
+func drawOneBarPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, stat *ReadDataDetail, mode string, loc *time.Location) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+
+	titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
+	subFace := mustFace(fb, ui.FontSans, clampInt(w/42, 15, 22))
+	title := ModeLabelCN(mode) + "阅读统计"
+	c.DrawText(titleFace, title, x0, y0, 0x11, 1)
+
+	totalSec, avgSec := int64(0), int64(0)
+	readDays := 0
+	compareStr := ""
+	if stat != nil {
+		totalSec = stat.TotalReadTime
+		avgSec = stat.DayAverageReadTime
+		readDays = stat.ReadDays
+		if stat.Compare != nil {
+			pct := int(math.Round(*stat.Compare * 100))
+			if pct > 0 {
+				compareStr = fmt.Sprintf("较上期 +%d%%", pct)
+			} else if pct < 0 {
+				compareStr = fmt.Sprintf("较上期 %d%%", pct)
+			}
+		}
+	}
+	if compareStr != "" {
+		cw := ui.MeasureString(subFace, compareStr)
+		c.DrawText(subFace, compareStr, x0+w-cw, y0+6, 0x33, 1)
+	}
+
+	curY := y0 + titleFace.Metrics().Height.Ceil() + 18
+
+	// 3 KPI summary tiles.
+	kpiH := clampInt(roundInt(float64(h)*0.17), 78, 112)
+	gap := 14
+	cardW := (w - 2*gap) / 3
+	kpis := [3]struct{ lbl, val string }{
+		{"总时长", FormatDurationShort(totalSec)},
+		{"有效天数", fmt.Sprintf("%d 天", readDays)},
+		{"自然日均", FormatDurationShort(avgSec)},
+	}
+	kLblFace := mustFace(fb, ui.FontSans, clampInt(w/52, 13, 18))
+	kValFace := mustFace(fb, ui.FontSans, clampInt(w/30, 20, 30))
+	for i, k := range kpis {
+		kx := x0 + i*(cardW+gap)
+		c.StrokeRoundedRect(kx, curY, cardW, kpiH, 10, 1, 0xCC, 0xFA)
+		c.DrawText(kLblFace, k.lbl, kx+14, curY+12, 0x66, 0)
+		c.DrawText(kValFace, k.val, kx+14, curY+16+kLblFace.Metrics().Height.Ceil()+4, 0x11, 1)
+	}
+	curY += kpiH + 22
+
+	// Main bar chart.
+	pts := BuildBarPoints(stat, mode, loc)
+	DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, "阅读时长分布")
+}
+
+func drawOneClockPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, stat *ReadDataDetail) {
+	var hours [24]int64
+	sub := "24小时阅读时段分布"
+	if stat != nil {
+		hours = NormalizePreferTime24(stat.PreferTime)
+		sH, eH, peak := PeakReadingWindow(hours)
+		if stat.PreferTimeWord != "" && peak > 0 {
+			sub = fmt.Sprintf("%s · %02d:00–%02d:00 最活跃", stat.PreferTimeWord, sH, eH)
+		} else if peak > 0 {
+			sub = fmt.Sprintf("%02d:00–%02d:00 阅读最活跃", sH, eH)
+		} else if stat.PreferTimeWord != "" {
+			sub = stat.PreferTimeWord
+		}
+	}
+	DrawPolarClock24(c, fb, rect, hours, sub)
+}
+
+// renderDataPosterWallpaper renders a full-screen high-density reading dashboard poster.
+func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray {
+	c := ui.NewCanvas(w, h, 0xFF)
+	pad := roundInt(float64(w) * 0.055)
+	cw := w - 2*pad
+	cy := pad
+
+	// Header
+	brandFace := mustFace(fb, ui.FontSans, clampInt(w/26, 28, 42))
+	dateFace := mustFace(fb, ui.FontSans, clampInt(w/46, 16, 24))
+	c.DrawText(brandFace, "WeRead Home", pad, cy, 0x08, 1)
+	dateStr := fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
+	dw := ui.MeasureString(dateFace, dateStr)
+	c.DrawText(dateFace, dateStr, w-pad-dw, cy+10, 0x55, 0)
+	cy += brandFace.Metrics().Height.Ceil() + 14
+	c.DrawHLine(pad, cy, cw, 2, 0x11)
+	cy += 24
+
+	stat := data.PeriodStat
+	if stat == nil {
+		stat = data.AnnualStat
+	}
+
+	// 4 KPI row
+	kpiH := 112
+	gap := 14
+	cardW := (cw - 3*gap) / 4
+	totalSec, avgSec := int64(0), int64(0)
+	days := 0
+	if stat != nil {
+		totalSec = stat.TotalReadTime
+		avgSec = stat.DayAverageReadTime
+		days = stat.ReadDays
+	}
+	curStreak, _ := ComputeStreaks(func() map[string]int64 {
+		if data.AnnualStat != nil {
+			return data.AnnualStat.DailyReadTimes
+		}
+		return nil
+	}(), data.Now)
+
+	kpis := [4]struct{ lbl, val string }{
+		{ModeLabelCN(data.Config.LockMode) + "总时长", FormatDurationShort(totalSec)},
+		{"有效天数", fmt.Sprintf("%d天", days)},
+		{"自然日均", FormatDurationShort(avgSec)},
+		{"连续阅读", fmt.Sprintf("%d天", curStreak)},
+	}
+	kLbl := mustFace(fb, ui.FontSans, 16)
+	kVal := mustFace(fb, ui.FontSans, 28)
+	for i, k := range kpis {
+		kx := pad + i*(cardW+gap)
+		c.StrokeRoundedRect(kx, cy, cardW, kpiH, 12, 2, 0x22, 0xFF)
+		c.DrawText(kLbl, k.lbl, kx+14, cy+16, 0x55, 0)
+		c.DrawText(kVal, k.val, kx+14, cy+50, 0x08, 1)
+	}
+	cy += kpiH + 30
+
+	// Annual heatmap block
+	hmTitle := mustFace(fb, ui.FontSans, 22)
+	c.DrawText(hmTitle, fmt.Sprintf("%d 年度阅读热力图", data.Now.Year()), pad, cy, 0x11, 1)
+	cy += hmTitle.Metrics().Height.Ceil() + 10
+	hmH := 230
+	var daily map[string]int64
+	var gears []int64
+	if data.AnnualStat != nil {
+		daily = data.AnnualStat.DailyReadTimes
+		gears = data.AnnualStat.ReadTimeGears
+	}
+	DrawAnnualHeatmap(c, fb, image.Rect(pad, cy, pad+cw, cy+hmH), data.Now.Year(), daily, gears, data.Now.Location())
+	cy += hmH + 26
+
+	// Period trend bar chart
+	barH := 320
+	pts := BuildBarPoints(stat, data.Config.LockMode, data.Now.Location())
+	DrawBarChart(c, fb, image.Rect(pad, cy, pad+cw, cy+barH), pts, ModeLabelCN(data.Config.LockMode)+"阅读趋势")
+	cy += barH + 28
+
+	// Top 3 longest books
+	var topBars []HBarItem
+	if stat != nil && len(stat.ReadLongest) > 0 {
+		maxT := stat.ReadLongest[0].ReadTime
+		if maxT <= 0 {
+			maxT = 1
+		}
+		for i, b := range stat.ReadLongest {
+			if i >= 3 {
+				break
+			}
+			topBars = append(topBars, HBarItem{
+				Label: fmt.Sprintf("《%s》", b.DisplayTitle()),
+				Value: FormatDurationCN(b.ReadTime),
+				Ratio: float64(b.ReadTime) / float64(maxT),
+			})
+		}
+	}
+	DrawHorizontalBars(c, fb, image.Rect(pad, cy, pad+cw, h-pad-36), topBars, ModeLabelCN(data.Config.LockMode)+"阅读最久")
+
+	// Footer
+	footFace := mustFace(fb, ui.FontSans, 16)
+	foot := "WEREAD HOME · 微信读书官方 Skill 驱动"
+	fw := ui.MeasureString(footFace, foot)
+	c.DrawText(footFace, foot, (w-fw)/2, h-pad-18, 0x77, 0)
+	return c.Img
+}
+
+// renderBookCoverWallpaper renders the current top-read book cover with e-ink dithering + quote + date.
+func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray {
+	pal := wpPaletteFor(data.Config.Contrast)
+	c := ui.NewCanvas(w, h, pal.canvas)
+	pad := roundInt(float64(w) * 0.065)
+
+	cardRect := image.Rect(pad, roundInt(float64(h)*0.08), w-pad, h-roundInt(float64(h)*0.09))
+	rad := 0
+	if data.Config.Corner != CornerSquare {
+		rad = 36
+	}
+	c.FillRoundedRect(cardRect.Min.X, cardRect.Min.Y+8, cardRect.Dx(), cardRect.Dy(), rad, 0xC4)
+	c.StrokeRoundedRect(cardRect.Min.X, cardRect.Min.Y, cardRect.Dx(), cardRect.Dy(), rad, 2, pal.rule, pal.card)
+
+	cw := cardRect.Dx()
+	cx := cardRect.Min.X + cw/2
+	curY := cardRect.Min.Y + 48
+
+	// Book cover frame centered
+	coverW := roundInt(float64(cw) * 0.50)
+	coverH := roundInt(float64(coverW) * 1.38)
+	coverX := cx - coverW/2
+	c.FillRect(coverX+8, curY+8, coverW, coverH, 0xC8)
+	if data.TopCover != nil {
+		grayCover := screensaver.RenderImageToGray(data.TopCover, coverW, coverH, screensaver.FitFill, true)
+		copyGrayAt(c.Img, grayCover, coverX, curY)
+		c.StrokeRoundedRect(coverX, curY, coverW, coverH, 0, 2, 0x22, 0xFF)
+		copyGrayAt(c.Img, grayCover, coverX+2, curY+2)
+	} else {
+		c.StrokeRoundedRect(coverX, curY, coverW, coverH, 8, 2, 0x22, 0xF4)
+		f := mustFace(fb, ui.FontSerif, 28)
+		lbl := "微信读书"
+		if data.PeriodStat != nil && len(data.PeriodStat.ReadLongest) > 0 {
+			lbl = data.PeriodStat.ReadLongest[0].DisplayTitle()
+		}
+		lns := ui.WrapText(f, lbl, coverW-36)
+		th := ui.MeasureWrappedHeight(f, lns, 1.35)
+		c.DrawWrappedText(f, lns, coverX+18, curY+(coverH-th)/2, 1.35, 0x22, 1)
+	}
+	curY += coverH + 34
+
+	// Book title + reading time
+	titleFace := mustFace(fb, ui.FontSerif, 30)
+	metaFace := mustFace(fb, ui.FontSans, 19)
+	bookTitle := "最近在读"
+	bookSub := fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
+	if data.PeriodStat != nil && len(data.PeriodStat.ReadLongest) > 0 {
+		top := data.PeriodStat.ReadLongest[0]
+		bookTitle = "《" + top.DisplayTitle() + "》"
+		var parts []string
+		if top.DisplayAuthor() != "" {
+			parts = append(parts, top.DisplayAuthor())
+		}
+		parts = append(parts, ModeLabelCN(data.Config.LockMode)+"已读 "+FormatDurationCN(top.ReadTime))
+		bookSub = strings.Join(parts, "  ·  ")
+	}
+	bookTitle = truncateToWidth(titleFace, bookTitle, cw-80)
+	tw := ui.MeasureString(titleFace, bookTitle)
+	c.DrawText(titleFace, bookTitle, cx-tw/2, curY, pal.text, 1)
+	curY += titleFace.Metrics().Height.Ceil() + 12
+
+	bookSub = truncateToWidth(metaFace, bookSub, cw-80)
+	sw := ui.MeasureString(metaFace, bookSub)
+	c.DrawText(metaFace, bookSub, cx-sw/2, curY, pal.muted, 0)
+	curY += metaFace.Metrics().Height.Ceil() + 26
+
+	c.DrawHLine(cardRect.Min.X+48, curY, cw-96, 1, pal.rule)
+	curY += 20
+
+	// Quote or summary below divider
+	quoteText := BuildFallbackSummary(data.PeriodStat, data.Config.LockMode)
+	quoteAttr := ""
+	if data.Quote != nil && data.Quote.Text != "" {
+		quoteText = "“" + data.Quote.Text + "”"
+		if data.Quote.BookTitle != "" {
+			quoteAttr = "—— 《" + data.Quote.BookTitle + "》"
+		}
+	}
+	drawAutoFitQuote(c, fb, image.Rect(cardRect.Min.X+48, curY, cardRect.Max.X-48, cardRect.Max.Y-30), quoteText, quoteAttr, pal.text, pal.muted)
+
+	// Top header + bottom footer
+	hdrFace := mustFace(fb, ui.FontSans, 20)
+	hdr := "WEREAD · 微信读书"
+	c.DrawText(hdrFace, hdr, (w-ui.MeasureString(hdrFace, hdr))/2, roundInt(float64(h)*0.033), pal.text, 1)
+
+	footFace := mustFace(fb, ui.FontSans, 18)
+	foot := buildWallpaperFooter(data)
+	c.DrawText(footFace, foot, (w-ui.MeasureString(footFace, foot))/2, cardRect.Max.Y+roundInt(float64(h)*0.032), pal.muted, 0)
+	return c.Img
+}
+
+func drawAutoFitQuote(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, quote, attr string, textGray, attrGray uint8) {
+	w, h := rect.Dx(), rect.Dy()
+	if w < 60 || h < 40 || quote == "" {
+		return
+	}
+	attrH := 0
+	attrFace := mustFace(fb, ui.FontSans, clampInt(w/36, 15, 20))
+	if attr != "" {
+		attrH = attrFace.Metrics().Height.Ceil() + 12
+	}
+	maxTextH := maxInt(30, h-attrH)
+
+	maxPx := clampInt(w/22, 18, 30)
+	minPx := clampInt(w/36, 14, maxPx)
+	chosenPx := maxPx
+	var lines []string
+	for px := maxPx; px >= minPx; px -= 2 {
+		f := mustFace(fb, ui.FontSerif, px)
+		lns := ui.WrapText(f, quote, w)
+		if ui.MeasureWrappedHeight(f, lns, 1.42) <= maxTextH {
+			chosenPx = px
+			lines = lns
+			break
+		}
+		chosenPx = px
+		lines = lns
+	}
+	qFace := mustFace(fb, ui.FontSerif, chosenPx)
+	for len(lines) > 1 && ui.MeasureWrappedHeight(qFace, lines, 1.42) > maxTextH {
+		lines = lines[:len(lines)-1]
+		r := []rune(lines[len(lines)-1])
+		if len(r) > 2 {
+			lines[len(lines)-1] = string(r[:len(r)-2]) + "…”"
+		}
+	}
+	totalH := ui.MeasureWrappedHeight(qFace, lines, 1.42) + attrH
+	startY := rect.Min.Y + (h-totalH)/2
+	if startY < rect.Min.Y {
+		startY = rect.Min.Y
+	}
+	drawnH := c.DrawWrappedText(qFace, lines, rect.Min.X, startY, 1.42, textGray, 0)
+	if attr != "" {
+		attr = truncateToWidth(attrFace, attr, w)
+		aw := ui.MeasureString(attrFace, attr)
+		c.DrawText(attrFace, attr, rect.Max.X-aw, startY+drawnH+10, attrGray, 0)
+	}
+}
+
+func drawOneDateColumn(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, now time.Time, pal wpPalette) {
+	cx := rect.Min.X + rect.Dx()/2
+	dayOfYear := fmt.Sprintf("DAY %d", now.YearDay())
+	dayStr := fmt.Sprintf("%02d", now.Day())
+	monYear := fmt.Sprintf("%s.%d", monthAbbr[int(now.Month())], now.Year())
+
+	topFace := mustFace(fb, ui.FontSans, clampInt(rect.Dx()/10, 12, 18))
+	dayFace := mustFace(fb, ui.FontSans, clampInt(minInt(rect.Dx()/2, rect.Dy()/3), 36, 76))
+	monFace := mustFace(fb, ui.FontSans, clampInt(rect.Dx()/9, 13, 20))
+
+	topH := topFace.Metrics().Height.Ceil()
+	dayH := dayFace.Metrics().Height.Ceil()
+	monH := monFace.Metrics().Height.Ceil()
+	gap := maxInt(6, rect.Dy()/22)
+	totalH := topH + gap + dayH + gap + monH
+	y := rect.Min.Y + (rect.Dy()-totalH)/2
+
+	c.DrawText(topFace, dayOfYear, cx-ui.MeasureString(topFace, dayOfYear)/2, y, pal.muted, 0)
+	y += topH + gap
+	c.DrawText(dayFace, dayStr, cx-ui.MeasureString(dayFace, dayStr)/2, y, pal.text, 2)
+	y += dayH + gap
+	c.DrawText(monFace, monYear, cx-ui.MeasureString(monFace, monYear)/2, y, pal.text, 1)
+}
+
+func buildWallpaperFooter(data WallpaperData) string {
+	parts := []string{data.Now.Format("2006.01.02")}
+	if data.PeriodStat != nil {
+		parts = append(parts, ModeLabelCN(data.Config.LockMode)+" "+FormatDurationShort(data.PeriodStat.TotalReadTime))
+		parts = append(parts, fmt.Sprintf("有效 %d天", data.PeriodStat.ReadDays))
+	}
+	return strings.Join(parts, "  ·  ")
+}
+
+func blitRounded(dst, src *ui.Canvas, contentRect, cardRect image.Rectangle, cardRadius int, isPoster bool) {
+	cw, ch := contentRect.Dx(), contentRect.Dy()
+	clipRad := cardRadius
+	margin := 2
+	if !isPoster {
+		padLip := contentRect.Min.X - cardRect.Min.X
+		clipRad = maxInt(0, cardRadius-padLip)
+		margin = 0
+	}
+	for row := margin; row < ch-margin; row++ {
+		inset := rowInset(row, ch, clipRad)
+		left := inset + margin
+		right := cw - inset - margin
+		if right > left {
+			dOff := dst.Img.PixOffset(contentRect.Min.X+left, contentRect.Min.Y+row)
+			sOff := src.Img.PixOffset(left, row)
+			copy(dst.Img.Pix[dOff:dOff+(right-left)], src.Img.Pix[sOff:sOff+(right-left)])
+		}
+	}
+}
+
+func rowInset(yInCard, cardH, radius int) int {
+	if radius <= 0 {
+		return 0
+	}
+	edge := math.Min(float64(yInCard)+0.5, float64(cardH)-float64(yInCard)-0.5)
+	if edge >= float64(radius) {
+		return 0
+	}
+	arc := math.Max(0, 1.0-edge/float64(radius))
+	return roundInt(float64(radius) * (1.0 - math.Sqrt(math.Max(0, 1.0-arc*arc))))
+}
+
+func copyGrayAt(dst, src *image.Gray, dstX, dstY int) {
+	sb := src.Bounds()
+	for y := 0; y < sb.Dy(); y++ {
+		dy := dstY + y
+		if dy < 0 || dy >= dst.Bounds().Dy() {
+			continue
+		}
+		w := sb.Dx()
+		if dstX+w > dst.Bounds().Dx() {
+			w = dst.Bounds().Dx() - dstX
+		}
+		if w <= 0 {
+			continue
+		}
+		dOff := dst.PixOffset(dstX, dy)
+		sOff := src.PixOffset(sb.Min.X, sb.Min.Y+y)
+		copy(dst.Pix[dOff:dOff+w], src.Pix[sOff:sOff+w])
+	}
+}
+
+// RenderCoverIcon draws the 600x900 Kindle bookshelf cover icon for WeRead Home.
+func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
+	c := ui.NewCanvas(w, h, 0xFF)
+	c.StrokeRoundedRect(24, 24, w-48, h-48, 28, 3, 0x18, 0xFF)
+
+	// Mini stylized heatmap graphic in upper center
+	cols, rows := 12, 5
+	cell, gap := 26, 8
+	gw := cols*cell + (cols-1)*gap
+	gx := (w - gw) / 2
+	gy := 140
+	shades := []uint8{0xE8, 0xC4, 0x88, 0x44, 0x11}
+	for col := 0; col < cols; col++ {
+		for row := 0; row < rows; row++ {
+			lv := (col*3 + row*2 + col*row) % 5
+			c.FillRoundedRect(gx+col*(cell+gap), gy+row*(cell+gap), cell, cell, 5, shades[lv])
+		}
+	}
+
+	// Dark accent bar
+	barY := gy + rows*(cell+gap) + 46
+	c.FillRect(72, barY, w-144, 4, 0x18)
+
+	// Title
+	titleFace := mustFace(fb, ui.FontSans, 54)
+	subFace := mustFace(fb, ui.FontSerif, 30)
+	t1 := "WeRead"
+	t2 := "Home"
+	c.DrawText(titleFace, t1, (w-ui.MeasureString(titleFace, t1))/2, barY+54, 0x08, 2)
+	c.DrawText(titleFace, t2, (w-ui.MeasureString(titleFace, t2))/2, barY+122, 0x08, 2)
+
+	sub := "微信读书统计 · 锁屏"
+	c.DrawText(subFace, sub, (w-ui.MeasureString(subFace, sub))/2, h-156, 0x44, 0)
+	return c
+}

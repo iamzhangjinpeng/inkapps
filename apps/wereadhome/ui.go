@@ -1,0 +1,852 @@
+package main
+
+import (
+	"fmt"
+	"image"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
+	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
+)
+
+// Interactive dashboard tabs.
+const (
+	TabOverview = 0
+	TabHeatmap  = 1
+	TabRhythm   = 2
+	TabRanking  = 3
+	TabNotes    = 4
+)
+
+var tabLabels = [5]string{"总览", "热力图", "节律", "排行", "笔记"}
+
+// HitTarget maps a touchable rectangle to an action string.
+type HitTarget struct {
+	Rect   image.Rectangle
+	Action string
+}
+
+// ScreenLayout holds the rendered dashboard frame and all touch hitboxes.
+type ScreenLayout struct {
+	Canvas *ui.Canvas
+	Hits   []HitTarget
+}
+
+// UIState holds transient UI navigation and overlay states.
+type UIState struct {
+	Tab      int
+	Mode     string
+	BaseTime int64 // 0 = current period
+	QuoteIdx int
+	ShowMenu bool
+	ShowQR   bool
+	QRURL    string
+	Notice   string
+	Syncing  bool
+	Now      time.Time
+}
+
+// RenderDashboard renders the full interactive WeRead Home screen including optional overlays.
+func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status, st UIState) *ScreenLayout {
+	if st.Now.IsZero() {
+		st.Now = time.Now()
+	}
+	if st.Mode == "" {
+		st.Mode = ModeMonthly
+	}
+	c := ui.NewCanvas(w, h, 0xFF)
+	layout := &ScreenLayout{Canvas: c}
+
+	pad := roundInt(float64(w) * 0.045)
+	cw := w - 2*pad
+
+	// 1. Top Header Bar
+	topH := 86
+	brandFace := mustFace(fb, ui.FontSans, clampInt(w/28, 28, 38))
+	c.DrawText(brandFace, "WeRead Home", pad, (topH-brandFace.Metrics().Height.Ceil())/2, 0x08, 2)
+
+	// Period segmented pill tabs on right
+	modes := []string{ModeWeekly, ModeMonthly, ModeAnnually, ModeOverall}
+	segW := 320
+	segH := 48
+	segX := w - pad - segW
+	segY := (topH - segH) / 2
+	c.StrokeRoundedRect(segX, segY, segW, segH, 24, 2, 0x22, 0xFF)
+	tabW := segW / 4
+	segFace := mustFace(fb, ui.FontSans, 19)
+	for i, m := range modes {
+		tx := segX + i*tabW
+		if m == st.Mode {
+			c.FillRoundedRect(tx+3, segY+3, tabW-6, segH-6, 21, 0x11)
+			lbl := ModeLabelCN(m)
+			lw := ui.MeasureString(segFace, lbl)
+			c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+		} else {
+			lbl := ModeLabelCN(m)
+			lw := ui.MeasureString(segFace, lbl)
+			c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0x22, 0)
+		}
+		layout.Hits = append(layout.Hits, HitTarget{
+			Rect:   image.Rect(tx, segY-6, tx+tabW, segY+segH+6),
+			Action: "mode:" + m,
+		})
+	}
+	c.DrawHLine(pad, topH, cw, 2, 0x22)
+
+	// 2. Period Stepper Sub-bar (< 2026年12月 >) + Notice pill
+	subY := topH + 14
+	subH := 48
+	if st.Mode != ModeOverall {
+		pLabel := formatPeriodLabel(st.Mode, st.BaseTime, st.Now)
+		pFace := mustFace(fb, ui.FontSans, 22)
+		pw := ui.MeasureString(pFace, pLabel)
+		cx := w / 2
+		c.DrawText(pFace, pLabel, cx-pw/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x11, 1)
+
+		prevRect := image.Rect(cx-pw/2-68, subY, cx-pw/2-12, subY+subH)
+		nextRect := image.Rect(cx+pw/2+12, subY, cx+pw/2+68, subY+subH)
+		c.DrawText(pFace, "<", prevRect.Min.X+20, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0x22, 1)
+		layout.Hits = append(layout.Hits, HitTarget{Rect: prevRect, Action: "period:prev"})
+		if st.BaseTime > 0 {
+			c.DrawText(pFace, ">", nextRect.Min.X+20, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0x22, 1)
+			layout.Hits = append(layout.Hits, HitTarget{Rect: nextRect, Action: "period:next"})
+		} else {
+			c.DrawText(pFace, ">", nextRect.Min.X+20, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0xCC, 0)
+		}
+	} else {
+		pFace := mustFace(fb, ui.FontSans, 22)
+		lbl := "全部历史阅读总览"
+		c.DrawText(pFace, lbl, (w-ui.MeasureString(pFace, lbl))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x11, 1)
+	}
+
+	// Bottom navigation bar geometry
+	botH := 92
+	botY := h - botH
+	c.DrawHLine(0, botY, w, 2, 0x22)
+
+	// Main content area
+	contentTop := subY + subH + 12
+	contentBot := botY - 14
+	if st.Notice != "" {
+		noticeH := 42
+		contentBot -= noticeH + 8
+		nRect := image.Rect(pad, contentBot+8, w-pad, contentBot+8+noticeH)
+		c.FillRoundedRect(nRect.Min.X, nRect.Min.Y, nRect.Dx(), nRect.Dy(), 10, 0xF0)
+		nFace := mustFace(fb, ui.FontSans, 18)
+		msg := truncateToWidth(nFace, st.Notice, nRect.Dx()-28)
+		c.DrawText(nFace, msg, nRect.Min.X+14, nRect.Min.Y+(noticeH-nFace.Metrics().Height.Ceil())/2, 0x22, 0)
+	}
+	contentRect := image.Rect(pad, contentTop, w-pad, contentBot)
+
+	// 3. Render Main Page Content
+	curStat := store.GetStat(st.Mode, st.BaseTime)
+	annualStat := store.GetStat(ModeAnnually, 0)
+	if !store.HasAPIKey() && curStat == nil && annualStat == nil {
+		renderOnboardingEmpty(c, fb, contentRect, layout)
+	} else {
+		switch st.Tab {
+		case TabHeatmap:
+			renderTabHeatmap(c, fb, contentRect, annualStat, st.Now)
+		case TabRhythm:
+			stat := curStat
+			if stat == nil || len(stat.PreferTime) < 24 {
+				stat = annualStat
+			}
+			renderTabRhythm(c, fb, contentRect, stat)
+		case TabRanking:
+			stat := curStat
+			if stat == nil {
+				stat = annualStat
+			}
+			renderTabRanking(c, fb, contentRect, stat)
+		case TabNotes:
+			renderTabNotes(c, fb, contentRect, store, st, layout)
+		default:
+			renderTabOverview(c, fb, contentRect, curStat, store, st.Mode, st.Now.Location())
+		}
+	}
+
+	// 4. Bottom Navigation Tabs + Action Buttons (菜单 / 刷新 / 退出)
+	btnH := 52
+	btnY := botY + (botH-btnH)/2
+	exitW, menuW, syncW := 86, 86, 86
+	gapBtn := 10
+	rightStart := w - pad - exitW - menuW - syncW - 2*gapBtn
+
+	tabsAreaW := rightStart - pad - 16
+	oneTabW := tabsAreaW / 5
+	navFace := mustFace(fb, ui.FontSans, 22)
+	for i, lbl := range tabLabels {
+		tx := pad + i*oneTabW
+		lw := ui.MeasureString(navFace, lbl)
+		bold := 0
+		gray := uint8(0x55)
+		if i == st.Tab {
+			bold = 2
+			gray = 0x08
+			c.FillRect(tx+(oneTabW-lw)/2, botY+botH-16, lw, 4, 0x08)
+		}
+		c.DrawText(navFace, lbl, tx+(oneTabW-lw)/2, botY+(botH-navFace.Metrics().Height.Ceil())/2-4, gray, bold)
+		layout.Hits = append(layout.Hits, HitTarget{
+			Rect:   image.Rect(tx, botY, tx+oneTabW, h),
+			Action: fmt.Sprintf("tab:%d", i),
+		})
+	}
+
+	btnFace := mustFace(fb, ui.FontSans, 20)
+	drawNavBtn := func(x, bw int, label, action string, active bool) {
+		if active {
+			c.FillRoundedRect(x, btnY, bw, btnH, 10, 0x18)
+			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, btnY+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+		} else {
+			c.StrokeRoundedRect(x, btnY, bw, btnH, 10, 2, 0x33, 0xFF)
+			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, btnY+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x18, 0)
+		}
+		layout.Hits = append(layout.Hits, HitTarget{
+			Rect:   image.Rect(x, btnY-8, x+bw, btnY+btnH+8),
+			Action: action,
+		})
+	}
+	drawNavBtn(rightStart, syncW, "刷新", "sync", st.Syncing)
+	drawNavBtn(rightStart+syncW+gapBtn, menuW, "菜单", "open_menu", st.ShowMenu)
+	drawNavBtn(rightStart+syncW+menuW+2*gapBtn, exitW, "退出", "exit", false)
+
+	// 5. Optional Overlays (Settings Modal or QR Config Modal)
+	if st.ShowQR {
+		layout.Hits = renderQROverlay(c, fb, w, h, st.QRURL, store.MaskedAPIKey())
+	} else if st.ShowMenu {
+		layout.Hits = renderSettingsOverlay(c, fb, w, h, store, status)
+	}
+
+	return layout
+}
+
+func renderOnboardingEmpty(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, layout *ScreenLayout) {
+	cx := rect.Min.X + rect.Dx()/2
+	cy := rect.Min.Y + rect.Dy()/2 - 140
+
+	titleFace := mustFace(fb, ui.FontSans, 34)
+	bodyFace := mustFace(fb, ui.FontSans, 22)
+	btnFace := mustFace(fb, ui.FontSans, 24)
+
+	t := "欢迎使用 WeRead Home"
+	c.DrawText(titleFace, t, cx-ui.MeasureString(titleFace, t)/2, cy, 0x08, 2)
+	cy += 60
+
+	desc := "通过微信读书官方 Skill API Key，即可在 Kindle 上查看阅读统计图表、年度热力图、24h 节律与个人划线，并设为 ONE 日历风格锁屏。"
+	lines := ui.WrapText(bodyFace, desc, rect.Dx()-100)
+	h := c.DrawWrappedText(bodyFace, lines, rect.Min.X+50, cy, 1.48, 0x33, 0)
+	cy += h + 46
+
+	btnW, btnH := 340, 68
+	bx := cx - btnW/2
+	c.FillRoundedRect(bx, cy, btnW, btnH, 14, 0x11)
+	bLabel := "手机扫码配置 API Key"
+	c.DrawText(btnFace, bLabel, cx-ui.MeasureString(btnFace, bLabel)/2, cy+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+	layout.Hits = append(layout.Hits, HitTarget{
+		Rect:   image.Rect(bx, cy, bx+btnW, cy+btnH),
+		Action: "open_qr",
+	})
+}
+
+func renderTabOverview(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *ReadDataDetail, store *WeReadStore, mode string, loc *time.Location) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	cy := y0
+
+	// 4 KPI Cards
+	kpiH := 132
+	gap := 14
+	cardW := (w - 3*gap) / 4
+	totalSec, avgSec := int64(0), int64(0)
+	readDays := 0
+	cmpText := ModeLabelCN(mode) + "累计"
+	if d != nil {
+		totalSec = d.TotalReadTime
+		avgSec = d.DayAverageReadTime
+		readDays = d.ReadDays
+		if d.Compare != nil {
+			pct := int(math.Round(*d.Compare * 100))
+			if pct > 0 {
+				cmpText = fmt.Sprintf("↑ 较上期 +%d%%", pct)
+			} else if pct < 0 {
+				cmpText = fmt.Sprintf("↓ 较上期 %d%%", pct)
+			}
+		}
+	}
+	readDayAvg := int64(0)
+	if readDays > 0 {
+		readDayAvg = totalSec / int64(readDays)
+	}
+	noteBooks, totalNotes, _ := store.QuoteSummary()
+
+	kpis := [4]struct{ lbl, val, sub string }{
+		{"总时长", FormatDurationShort(totalSec), cmpText},
+		{"有效天数", fmt.Sprintf("%d天", readDays), "单日满1分钟"},
+		{"自然日均", FormatDurationShort(avgSec), "阅读日均 " + FormatDurationShort(readDayAvg)},
+		{"累计笔记", fmt.Sprintf("%d条", totalNotes), fmt.Sprintf("共 %d 本书", noteBooks)},
+	}
+	kLbl := mustFace(fb, ui.FontSans, 18)
+	kVal := mustFace(fb, ui.FontSans, 30)
+	kSub := mustFace(fb, ui.FontSans, 16)
+	for i, k := range kpis {
+		kx := x0 + i*(cardW+gap)
+		c.StrokeRoundedRect(kx, cy, cardW, kpiH, 14, 2, 0x33, 0xFF)
+		c.DrawText(kLbl, k.lbl, kx+16, cy+16, 0x55, 0)
+		c.DrawText(kVal, k.val, kx+16, cy+48, 0x08, 2)
+		sub := truncateToWidth(kSub, k.sub, cardW-28)
+		c.DrawText(kSub, sub, kx+16, cy+96, 0x66, 0)
+	}
+	cy += kpiH + 28
+
+	// Bar chart (middle ~46%)
+	barH := roundInt(float64(h-kpiH-28) * 0.52)
+	if barH < 240 {
+		barH = 240
+	}
+	pts := BuildBarPoints(d, mode, loc)
+	DrawBarChart(c, fb, image.Rect(x0, cy, x0+w, cy+barH), pts, ModeLabelCN(mode)+"阅读时长分布")
+	cy += barH + 26
+
+	// Reading vs Listening split bar if available
+	if d != nil && d.ReadRate != nil && (d.WRReadTime > 0 || d.WRListenTime > 0) {
+		rlFace := mustFace(fb, ui.FontSans, 18)
+		ratio := clampFloat(*d.ReadRate/100.0, 0, 1)
+		lbl := fmt.Sprintf("文字阅读 %s (%.0f%%)  ·  听书 %s", FormatDurationCN(d.WRReadTime), *d.ReadRate, FormatDurationCN(d.WRListenTime))
+		c.DrawText(rlFace, lbl, x0, cy, 0x33, 0)
+		cy += 28
+		c.FillRoundedRect(x0, cy, w, 12, 6, 0xDF)
+		fw := int(math.Round(float64(w) * ratio))
+		if fw > 0 {
+			c.FillRoundedRect(x0, cy, fw, 12, 6, 0x18)
+		}
+		cy += 26
+	}
+
+	// Longest read books (top 3 in remaining height)
+	remH := (y0 + h) - cy
+	if remH >= 140 {
+		var items []HBarItem
+		if d != nil && len(d.ReadLongest) > 0 {
+			maxT := d.ReadLongest[0].ReadTime
+			if maxT <= 0 {
+				maxT = 1
+			}
+			for i, b := range d.ReadLongest {
+				if i >= 3 {
+					break
+				}
+				lbl := fmt.Sprintf("《%s》", b.DisplayTitle())
+				if b.DisplayAuthor() != "" {
+					lbl += " · " + b.DisplayAuthor()
+				}
+				items = append(items, HBarItem{
+					Label: lbl,
+					Value: FormatDurationCN(b.ReadTime),
+					Ratio: float64(b.ReadTime) / float64(maxT),
+				})
+			}
+		}
+		DrawHorizontalBars(c, fb, image.Rect(x0, cy, x0+w, y0+h), items, ModeLabelCN(mode)+"阅读最久")
+	}
+}
+
+func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, now time.Time) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	cy := y0
+
+	var daily map[string]int64
+	var gears []int64
+	totalSec, avgSec := int64(0), int64(0)
+	readDays := 0
+	if annual != nil {
+		daily = annual.DailyReadTimes
+		gears = annual.ReadTimeGears
+		totalSec = annual.TotalReadTime
+		avgSec = annual.DayAverageReadTime
+		readDays = annual.ReadDays
+	}
+	curStreak, maxStreak := ComputeStreaks(daily, now)
+
+	// Top summary row
+	tFace := mustFace(fb, ui.FontSans, 26)
+	sFace := mustFace(fb, ui.FontSans, 20)
+	c.DrawText(tFace, fmt.Sprintf("%d 年度阅读热力图", now.Year()), x0, cy, 0x08, 1)
+	right := fmt.Sprintf("%s · %d天", FormatDurationCN(totalSec), readDays)
+	c.DrawText(sFace, right, x0+w-ui.MeasureString(sFace, right), cy+4, 0x44, 0)
+	cy += 48
+
+	// Annual 53x7 heatmap
+	hmH := 260
+	DrawAnnualHeatmap(c, fb, image.Rect(x0, cy, x0+w, cy+hmH), now.Year(), daily, gears, now.Location())
+	cy += hmH + 26
+
+	// 3 Streak & Average cards
+	kpiH := 112
+	gap := 14
+	cardW := (w - 2*gap) / 3
+	kpis := [3]struct{ lbl, val string }{
+		{"当前连续阅读", fmt.Sprintf("%d 天", curStreak)},
+		{"年内最长连续", fmt.Sprintf("%d 天", maxStreak)},
+		{"年度自然日均", FormatDurationShort(avgSec)},
+	}
+	kLbl := mustFace(fb, ui.FontSans, 18)
+	kVal := mustFace(fb, ui.FontSans, 30)
+	for i, k := range kpis {
+		kx := x0 + i*(cardW+gap)
+		c.StrokeRoundedRect(kx, cy, cardW, kpiH, 12, 2, 0x33, 0xFA)
+		c.DrawText(kLbl, k.lbl, kx+18, cy+16, 0x55, 0)
+		c.DrawText(kVal, k.val, kx+18, cy+52, 0x08, 2)
+	}
+	cy += kpiH + 30
+
+	// Monthly distribution bar chart
+	if (y0+h)-cy >= 180 {
+		pts := BuildBarPoints(annual, ModeAnnually, now.Location())
+		DrawBarChart(c, fb, image.Rect(x0, cy, x0+w, y0+h), pts, "月度阅读总时长")
+	}
+}
+
+func renderTabRhythm(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *ReadDataDetail) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	var hours [24]int64
+	sub := "暂无 24 小时阅读时段数据"
+	if d != nil {
+		hours = NormalizePreferTime24(d.PreferTime)
+		sH, eH, peak := PeakReadingWindow(hours)
+		if d.PreferTimeWord != "" && peak > 0 {
+			sub = fmt.Sprintf("%s · %02d:00–%02d:00 最活跃", d.PreferTimeWord, sH, eH)
+		} else if peak > 0 {
+			sub = fmt.Sprintf("高峰阅读时段：%02d:00–%02d:00", sH, eH)
+		} else if d.PreferTimeWord != "" {
+			sub = d.PreferTimeWord
+		}
+	}
+
+	dialH := roundInt(float64(h) * 0.68)
+	DrawPolarClock24(c, fb, image.Rect(x0, y0, x0+w, y0+dialH), hours, sub)
+
+	// 4 Time-of-day buckets below the clock: 清晨(06-11), 午后(12-17), 晚间(18-23), 深夜(00-05)
+	buckets := [4]struct {
+		name string
+		desc string
+		sec  int64
+	}{
+		{"清晨", "06:00–11:59", sumHours(hours, 6, 12)},
+		{"午后", "12:00–17:59", sumHours(hours, 12, 18)},
+		{"晚间", "18:00–23:59", sumHours(hours, 18, 24)},
+		{"深夜", "00:00–05:59", sumHours(hours, 0, 6)},
+	}
+	cy := y0 + dialH + 28
+	boxH := 124
+	gap := 14
+	boxW := (w - 3*gap) / 4
+	nFace := mustFace(fb, ui.FontSans, 20)
+	dFace := mustFace(fb, ui.FontSans, 15)
+	vFace := mustFace(fb, ui.FontSans, 24)
+	for i, b := range buckets {
+		bx := x0 + i*(boxW+gap)
+		c.StrokeRoundedRect(bx, cy, boxW, boxH, 12, 2, 0x33, 0xFA)
+		c.DrawText(nFace, b.name, bx+16, cy+16, 0x11, 1)
+		c.DrawText(dFace, b.desc, bx+16, cy+46, 0x66, 0)
+		c.DrawText(vFace, FormatDurationShort(b.sec), bx+16, cy+76, 0x08, 1)
+	}
+}
+
+func renderTabRanking(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *ReadDataDetail) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	cy := y0
+
+	// Category preferences
+	var catItems []HBarItem
+	if d != nil {
+		for i, cat := range d.PreferCategory {
+			if i >= 5 || cat.CategoryTitle == "" {
+				continue
+			}
+			valStr := FormatDurationCN(cat.ReadingTime)
+			if cat.ReadingCount > 0 {
+				valStr = fmt.Sprintf("%d本 · %s", cat.ReadingCount, valStr)
+			}
+			ratio := cat.Val
+			if ratio > 1 {
+				ratio = ratio / 100.0
+			}
+			catItems = append(catItems, HBarItem{
+				Label: cat.CategoryTitle,
+				Value: valStr,
+				Ratio: ratio,
+			})
+		}
+	}
+	catTitle := "偏好分类"
+	if d != nil && d.PreferCategoryWord != "" {
+		catTitle += " · " + d.PreferCategoryWord
+	}
+	catH := roundInt(float64(h) * 0.40)
+	DrawHorizontalBars(c, fb, image.Rect(x0, cy, x0+w, cy+catH), catItems, catTitle)
+	cy += catH + 22
+
+	// Longest read books
+	var bookItems []HBarItem
+	if d != nil && len(d.ReadLongest) > 0 {
+		maxT := d.ReadLongest[0].ReadTime
+		if maxT <= 0 {
+			maxT = 1
+		}
+		for i, b := range d.ReadLongest {
+			if i >= 5 {
+				break
+			}
+			bookItems = append(bookItems, HBarItem{
+				Label: fmt.Sprintf("%d. 《%s》", i+1, b.DisplayTitle()),
+				Value: FormatDurationCN(b.ReadTime),
+				Ratio: float64(b.ReadTime) / float64(maxT),
+			})
+		}
+	}
+	bookH := roundInt(float64(h) * 0.40)
+	DrawHorizontalBars(c, fb, image.Rect(x0, cy, x0+w, cy+bookH), bookItems, "阅读最久排行")
+	cy += bookH + 18
+
+	// Authors & Publishers compact footer
+	if d != nil && (len(d.PreferAuthor) > 0 || len(d.PreferPublisher) > 0) && cy+50 < y0+h {
+		mFace := mustFace(fb, ui.FontSans, 18)
+		var parts []string
+		if len(d.PreferAuthor) > 0 {
+			var names []string
+			for i, a := range d.PreferAuthor {
+				if i >= 3 {
+					break
+				}
+				names = append(names, fmt.Sprintf("%s(%d本)", a.Name, a.Count))
+			}
+			parts = append(parts, "偏好作者："+strings.Join(names, "、"))
+		}
+		if len(d.PreferPublisher) > 0 {
+			var pubs []string
+			for i, p := range d.PreferPublisher {
+				if i >= 2 {
+					break
+				}
+				pubs = append(pubs, p.Name)
+			}
+			parts = append(parts, "常读出版："+strings.Join(pubs, "、"))
+		}
+		line := truncateToWidth(mFace, strings.Join(parts, "   |   "), w)
+		c.DrawText(mFace, line, x0, cy+8, 0x44, 0)
+	}
+}
+
+func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *WeReadStore, st UIState, layout *ScreenLayout) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	books, totalNotes, quotes := store.QuoteSummary()
+	cfg := store.Config()
+
+	// Top summary row
+	hdrFace := mustFace(fb, ui.FontSans, 24)
+	subFace := mustFace(fb, ui.FontSans, 19)
+	c.DrawText(hdrFace, "我的笔记与锁屏金句", x0, y0, 0x08, 1)
+	sumStr := fmt.Sprintf("共 %d 本书 · %d 条笔记 · 已精选 %d 句", books, totalNotes, len(quotes))
+	c.DrawText(subFace, sumStr, x0, y0+38, 0x55, 0)
+
+	cardTop := y0 + 84
+	btnH := 64
+	cardBot := y0 + h - btnH - 26
+	cardRect := image.Rect(x0, cardTop, x0+w, cardBot)
+	c.StrokeRoundedRect(cardRect.Min.X, cardRect.Min.Y, cardRect.Dx(), cardRect.Dy(), 18, 2, 0x22, 0xFA)
+
+	if len(quotes) == 0 {
+		msg := "暂无已缓存的个人划线。请在配置 API Key 后点击「刷新」同步你的微信读书笔记。"
+		lns := ui.WrapText(subFace, msg, cardRect.Dx()-80)
+		th := ui.MeasureWrappedHeight(subFace, lns, 1.5)
+		c.DrawWrappedText(subFace, lns, cardRect.Min.X+40, cardRect.Min.Y+(cardRect.Dy()-th)/2, 1.5, 0x55, 0)
+		return
+	}
+
+	idx := st.QuoteIdx
+	if idx < 0 {
+		idx = 0
+	}
+	idx = idx % len(quotes)
+	q := quotes[idx]
+
+	badge := "个人划线"
+	if q.Kind == "thought" {
+		badge = "个人想法"
+	}
+	if cfg.PinnedQuoteID != "" && cfg.PinnedQuoteID == q.ID {
+		badge += " · 已设为锁屏金句"
+	}
+	bFace := mustFace(fb, ui.FontSans, 18)
+	bw := ui.MeasureString(bFace, badge) + 24
+	c.FillRoundedRect(cardRect.Min.X+32, cardRect.Min.Y+28, bw, 34, 17, 0x22)
+	c.DrawText(bFace, badge, cardRect.Min.X+44, cardRect.Min.Y+33, 0xFF, 0)
+
+	attr := "—— 《" + q.BookTitle + "》"
+	if q.Author != "" {
+		attr += " · " + q.Author
+	}
+	drawAutoFitQuote(c, fb, image.Rect(cardRect.Min.X+44, cardRect.Min.Y+88, cardRect.Max.X-44, cardRect.Max.Y-40),
+		"“"+q.Text+"”", attr, 0x11, 0x55)
+
+	// Bottom action buttons: 换一条 / 设为锁屏金句 (or 取消锁定)
+	by := cardBot + 20
+	gap := 18
+	halfW := (w - gap) / 2
+	btnFace := mustFace(fb, ui.FontSans, 22)
+
+	c.StrokeRoundedRect(x0, by, halfW, btnH, 12, 2, 0x22, 0xFF)
+	nextLbl := fmt.Sprintf("换一条 (%d/%d)", idx+1, len(quotes))
+	c.DrawText(btnFace, nextLbl, x0+(halfW-ui.MeasureString(btnFace, nextLbl))/2, by+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x11, 1)
+	layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(x0, by, x0+halfW, by+btnH), Action: "quote:next"})
+
+	pinLbl := "设为锁屏金句"
+	pinAction := "quote:pin"
+	if cfg.PinnedQuoteID != "" && cfg.PinnedQuoteID == q.ID {
+		pinLbl = "取消锁屏固定"
+		pinAction = "quote:unpin"
+	}
+	c.FillRoundedRect(x0+halfW+gap, by, halfW, btnH, 12, 0x18)
+	c.DrawText(btnFace, pinLbl, x0+halfW+gap+(halfW-ui.MeasureString(btnFace, pinLbl))/2, by+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+	layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(x0+halfW+gap, by, x0+w, by+btnH), Action: pinAction})
+}
+
+func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status) []HitTarget {
+	var hits []HitTarget
+	cfg := store.Config()
+
+	mw := minInt(w-84, 860)
+	mh := minInt(h-160, 880)
+	mx := (w - mw) / 2
+	my := (h - mh) / 2
+
+	// Dimmed border + crisp white sheet
+	c.FillRoundedRect(mx+10, my+10, mw, mh, 24, 0x99)
+	c.StrokeRoundedRect(mx, my, mw, mh, 24, 3, 0x11, 0xFF)
+
+	pad := 36
+	iw := mw - 2*pad
+	cy := my + 30
+
+	tFace := mustFace(fb, ui.FontSans, 28)
+	sFace := mustFace(fb, ui.FontSans, 19)
+	bFace := mustFace(fb, ui.FontSans, 19)
+
+	c.DrawText(tFace, "WeRead Home 设置", mx+pad, cy, 0x08, 2)
+	closeR := image.Rect(mx+mw-pad-84, cy-4, mx+mw-pad, cy+42)
+	c.StrokeRoundedRect(closeR.Min.X, closeR.Min.Y, closeR.Dx(), closeR.Dy(), 10, 2, 0x33, 0xFF)
+	c.DrawText(bFace, "关闭", closeR.Min.X+22, closeR.Min.Y+10, 0x11, 0)
+	hits = append(hits, HitTarget{Rect: closeR, Action: "close_menu"})
+	cy += 52
+
+	// Lockscreen status banner
+	ssText := "当前锁屏：Kindle 原生屏保"
+	if status.Active {
+		if status.IsCurrentOwner(appID) {
+			ssText = "当前锁屏：WeRead Home 已开启"
+		} else {
+			ssText = "当前锁屏：" + status.OwnerName + "（开启将自动切换）"
+		}
+	}
+	c.FillRoundedRect(mx+pad, cy, iw, 44, 10, 0xF0)
+	c.DrawText(sFace, ssText, mx+pad+14, cy+10, 0x22, 0)
+	cy += 58
+
+	drawRow := func(label string, opts []struct {
+		lbl, act string
+		sel      bool
+	}) {
+		if label != "" {
+			c.DrawText(sFace, label, mx+pad, cy, 0x44, 1)
+			cy += 32
+		} else {
+			cy -= 10
+		}
+		gap := 10
+		bw := (iw - gap*(len(opts)-1)) / len(opts)
+		bh := 50
+		for i, o := range opts {
+			bx := mx + pad + i*(bw+gap)
+			if o.sel {
+				c.FillRoundedRect(bx, cy, bw, bh, 10, 0x11)
+				lbl := truncateToWidth(bFace, o.lbl, bw-12)
+				c.DrawText(bFace, lbl, bx+(bw-ui.MeasureString(bFace, lbl))/2, cy+(bh-bFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+			} else {
+				c.StrokeRoundedRect(bx, cy, bw, bh, 10, 2, 0x44, 0xFF)
+				lbl := truncateToWidth(bFace, o.lbl, bw-12)
+				c.DrawText(bFace, lbl, bx+(bw-ui.MeasureString(bFace, lbl))/2, cy+(bh-bFace.Metrics().Height.Ceil())/2, 0x18, 0)
+			}
+			hits = append(hits, HitTarget{Rect: image.Rect(bx, cy, bx+bw, cy+bh), Action: o.act})
+		}
+		cy += bh + 20
+	}
+
+	// Lockscreen enable / disable
+	drawRow("锁屏开关", []struct {
+		lbl, act string
+		sel      bool
+	}{
+		{"开启 WeRead 锁屏", "ss:enable", status.IsCurrentOwner(appID)},
+		{"关闭并恢复原生", "ss:disable", !status.IsCurrentOwner(appID)},
+	})
+
+	// 6 Templates (2 rows of 3)
+	drawRow("锁屏模板（ONE 日历 / 海报）", []struct {
+		lbl, act string
+		sel      bool
+	}{
+		{"ONE·自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
+		{"ONE·年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
+		{"ONE·周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
+	})
+	drawRow("", []struct {
+		lbl, act string
+		sel      bool
+	}{
+		{"ONE·24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
+		{"纯数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
+		{"在读书籍封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
+	})
+
+	// Frame & corner
+	drawRow("外框与圆角", []struct {
+		lbl, act string
+		sel      bool
+	}{
+		{"海报框", "frame:" + FramePoster, cfg.Frame == FramePoster},
+		{"留白卡", "frame:" + FrameCard, cfg.Frame == FrameCard},
+		{"全屏", "frame:" + FrameFullscreen, cfg.Frame == FrameFullscreen},
+		{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
+		{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
+	})
+
+	// Lockscreen stat period
+	drawRow("锁屏统计周期", []struct {
+		lbl, act string
+		sel      bool
+	}{
+		{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
+		{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
+		{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
+		{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
+	})
+
+	// Quote refresh & source
+	drawRow("锁屏划线刷新 & 来源", []struct {
+		lbl, act string
+		sel      bool
+	}{
+		{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
+		{"每次锁屏随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
+		{"划线+想法", "qsrc:" + QuoteSourceAll, cfg.QuoteSource == QuoteSourceAll},
+		{"仅阅读摘要", "qsrc:" + QuoteSourceSummary, cfg.QuoteSource == QuoteSourceSummary},
+	})
+
+	// Account & Sync
+	keyLabel := "扫码配置 API Key"
+	if store.HasAPIKey() {
+		keyLabel = "更新 Key (" + store.MaskedAPIKey() + ")"
+	}
+	drawRow("账号与数据", []struct {
+		lbl, act string
+		sel      bool
+	}{
+		{keyLabel, "open_qr", false},
+		{"立即全量同步", "sync", false},
+		{"清除Key与缓存", "clear_all", false},
+	})
+
+	return hits
+}
+
+func renderQROverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, url, maskedKey string) []HitTarget {
+	mw := minInt(w-100, 780)
+	mh := minInt(h-200, 920)
+	mx := (w - mw) / 2
+	my := (h - mh) / 2
+
+	c.FillRoundedRect(mx+10, my+10, mw, mh, 24, 0x99)
+	c.StrokeRoundedRect(mx, my, mw, mh, 24, 3, 0x11, 0xFF)
+
+	cx := mx + mw/2
+	cy := my + 40
+	tFace := mustFace(fb, ui.FontSans, 30)
+	sFace := mustFace(fb, ui.FontSans, 20)
+	uFace := mustFace(fb, ui.FontSans, 19)
+
+	t := "手机扫码配置微信读书 API Key"
+	c.DrawText(tFace, t, cx-ui.MeasureString(tFace, t)/2, cy, 0x08, 2)
+	cy += 54
+
+	desc := "请确保手机与 Kindle 在同一 Wi-Fi 下，扫码打开本地配置页，再按指引从官方页复制 wrk-... 粘贴提交。"
+	lns := ui.WrapText(sFace, desc, mw-80)
+	cy += c.DrawWrappedText(sFace, lns, mx+40, cy, 1.45, 0x33, 0) + 28
+
+	qrSize := 360
+	qrX := cx - qrSize/2
+	if url != "" {
+		c.DrawQRCode(url, qrX, cy, qrSize)
+	} else {
+		c.StrokeRoundedRect(qrX, cy, qrSize, qrSize, 12, 2, 0x44, 0xF4)
+		errMsg := "局域网服务未启动，请先连接 Wi-Fi"
+		c.DrawText(sFace, errMsg, cx-ui.MeasureString(sFace, errMsg)/2, cy+qrSize/2-12, 0x55, 0)
+	}
+	cy += qrSize + 24
+
+	if url != "" {
+		c.DrawText(uFace, url, cx-ui.MeasureString(uFace, url)/2, cy, 0x11, 1)
+		cy += 34
+	}
+	if maskedKey != "" {
+		ks := "当前已保存 Key：" + maskedKey
+		c.DrawText(sFace, ks, cx-ui.MeasureString(sFace, ks)/2, cy, 0x55, 0)
+		cy += 32
+	}
+
+	btnW, btnH := 220, 58
+	bx := cx - btnW/2
+	by := my + mh - btnH - 36
+	c.FillRoundedRect(bx, by, btnW, btnH, 12, 0x18)
+	c.DrawText(sFace, "完成并关闭", cx-ui.MeasureString(sFace, "完成并关闭")/2, by+(btnH-sFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+	return []HitTarget{{Rect: image.Rect(bx, by, bx+btnW, by+btnH), Action: "close_qr"}}
+}
+
+func formatPeriodLabel(mode string, baseTime int64, now time.Time) string {
+	t := now
+	if baseTime > 0 {
+		t = time.Unix(baseTime, 0).In(now.Location())
+	}
+	switch mode {
+	case ModeWeekly:
+		wd := (int(t.Weekday()) + 6) % 7
+		mon := t.AddDate(0, 0, -wd)
+		sun := mon.AddDate(0, 0, 6)
+		return fmt.Sprintf("%d.%02d.%02d – %02d.%02d", mon.Year(), int(mon.Month()), mon.Day(), int(sun.Month()), sun.Day())
+	case ModeMonthly:
+		return fmt.Sprintf("%d年%d月", t.Year(), int(t.Month()))
+	case ModeAnnually:
+		return fmt.Sprintf("%d年", t.Year())
+	default:
+		return "全部历史"
+	}
+}
+
+func sumHours(hours [24]int64, start, end int) int64 {
+	var total int64
+	for h := start; h < end && h < 24; h++ {
+		total += hours[h]
+	}
+	return total
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

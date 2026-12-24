@@ -1,5 +1,5 @@
 APP := bookofanswers
-APPS := bookofanswers localss danxiangli onepage artistwallpaper wifitransfer inkclock inkweb xiaoliuren
+APPS := bookofanswers localss danxiangli onepage artistwallpaper wifitransfer inkclock inkweb xiaoliuren wereadhome
 DIST := dist
 PREVIEW := preview
 KINDLE ?= /Volumes/Kindle
@@ -7,11 +7,11 @@ KINDLE ?= /Volumes/Kindle
 # Avoid GOROOT mismatch when Homebrew go coexists with an older /usr/local/go
 unexport GOROOT
 
-.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb build-xiaoliuren release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb deploy-xiaoliuren clean
+.PHONY: all build-all build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb build-xiaoliuren build-wereadhome release-zips preview test deploy-all deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb deploy-xiaoliuren deploy-wereadhome clean
 
 all: build-all
 
-build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb build-xiaoliuren
+build-all: build-kindle build-localss build-danxiangli build-onepage build-artistwallpaper build-wifitransfer build-inkclock build-inkweb build-xiaoliuren build-wereadhome
 
 build-kindle:
 	@mkdir -p $(DIST)
@@ -67,6 +67,12 @@ build-xiaoliuren:
 		go build -trimpath -ldflags="-s -w" -o $(DIST)/xiaoliuren ./apps/xiaoliuren
 	@ls -lh $(DIST)/xiaoliuren
 
+build-wereadhome:
+	@mkdir -p $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
+		go build -trimpath -ldflags="-s -w" -o $(DIST)/wereadhome ./apps/wereadhome
+	@ls -lh $(DIST)/wereadhome
+
 preview:
 	@mkdir -p $(PREVIEW)
 	go run ./apps/bookofanswers -preview-dir $(PREVIEW)
@@ -78,11 +84,12 @@ preview:
 	go run ./apps/inkclock -preview-dir $(PREVIEW)
 	go run ./apps/inkweb -preview-dir $(PREVIEW)
 	go run ./apps/xiaoliuren -preview-dir $(PREVIEW)
+	go run ./apps/wereadhome -preview-dir $(PREVIEW)
 
 test:
 	go test ./...
 
-deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb deploy-xiaoliuren
+deploy-all: deploy-usb deploy-localss deploy-danxiangli deploy-onepage deploy-artistwallpaper deploy-wifitransfer deploy-inkclock deploy-inkweb deploy-xiaoliuren deploy-wereadhome
 	@sync
 
 deploy-usb: build-kindle
@@ -185,6 +192,17 @@ deploy-xiaoliuren: build-xiaoliuren
 	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
 	@echo "Deployed xiaoliuren (小六壬) to $(KINDLE)."
 
+deploy-wereadhome: build-wereadhome
+	@if [ ! -d "$(KINDLE)/documents" ]; then \
+		echo "Error: Kindle not mounted at $(KINDLE)"; exit 1; \
+	fi
+	@mkdir -p "$(KINDLE)/inkapps/bin" "$(KINDLE)/inkapps/wereadhome"
+	COPYFILE_DISABLE=1 cp -f "$(DIST)/wereadhome" "$(KINDLE)/inkapps/bin/wereadhome"
+	COPYFILE_DISABLE=1 cp -f "scripts/WeReadHome.sh" "$(KINDLE)/documents/WeReadHome.sh"
+	@rm -rf "$(KINDLE)/documents/WeReadHome.sh.sdr" "$(KINDLE)/documents/._WeReadHome.sh"
+	@find "$(KINDLE)/inkapps" -name '._*' -delete 2>/dev/null || true
+	@echo "Deployed wereadhome (WeRead Home) to $(KINDLE)."
+
 release-zips: build-all
 	@rm -rf $(DIST)/release $(DIST)/stage
 	@mkdir -p $(DIST)/release
@@ -207,6 +225,7 @@ release-zips: build-all
 	pack "InkClock" "inkclock" "InkClock.sh" ""; \
 	pack "InkWeb" "inkweb" "InkWeb.sh" ""; \
 	pack "XiaoLiuRen" "xiaoliuren" "XiaoLiuRen.sh" ""; \
+	pack "WeReadHome" "wereadhome" "WeReadHome.sh" ""; \
 	rm -rf $(DIST)/stage; \
 	(cd $(DIST)/release && (sha256sum *.zip 2>/dev/null || shasum -a 256 *.zip) > SHA256SUMS.txt)
 	@ls -lh $(DIST)/release/

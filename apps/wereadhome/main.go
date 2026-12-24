@@ -1,0 +1,643 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/epd"
+	"github.com/iamzhangjinpeng/inkapps/pkg/input"
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
+	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
+)
+
+const (
+	appID   = "wereadhome"
+	appName = "WeRead Home"
+)
+
+func main() {
+	daemonMode := flag.Bool("daemon", false, "run background screensaver daemon")
+	dataDir := flag.String("data-dir", "/mnt/us/inkapps/wereadhome", "directory for config.json and cache")
+	fbDev := flag.String("fb", "/dev/fb0", "Linux framebuffer device")
+	touchDev := flag.String("touch", "", "Linux evdev touchscreen device (auto-detect if empty)")
+	idleTimeout := flag.Duration("idle-timeout", 3*time.Minute, "auto-exit interactive UI after no touch input")
+	startDelay := flag.Duration("start-delay", 450*time.Millisecond, "delay before first frame so Kindle bookshelf tap animation finishes")
+	previewDir := flag.String("preview-dir", "", "render sample PNGs to this directory and exit")
+	previewW := flag.Int("w", 1072, "preview width (KPW4 default: 1072)")
+	previewH := flag.Int("h", 1448, "preview height (KPW4 default: 1448)")
+	flag.Parse()
+
+	store := NewWeReadStore(*dataDir)
+
+	if *daemonMode {
+		// Load fonts on-demand per sleep draw so the idle daemon stays at ~4MB RAM on KPW4.
+		renderForDaemon := func(w, h int) (*image.Gray, error) {
+			if store.HasAPIKey() {
+				ctx, cancel := context.WithTimeout(context.Background(), daemonTimeout)
+				_, _ = store.SyncAll(ctx, false)
+				cancel()
+			}
+			dfb, err := ui.LoadSystemFonts()
+			if err != nil {
+				return nil, err
+			}
+			defer dfb.Close()
+
+			now := time.Now()
+			seq := store.NextSleepSeq()
+			cfg := store.Config()
+			periodStat := store.GetStat(cfg.LockMode, 0)
+			annualStat := store.GetStat(ModeAnnually, 0)
+			var topCover image.Image
+			if periodStat != nil && len(periodStat.ReadLongest) > 0 {
+				topCover = store.LoadBookCover(periodStat.ReadLongest[0].BookID())
+			}
+			wd := WallpaperData{
+				Now:        now,
+				Config:     cfg,
+				PeriodStat: periodStat,
+				AnnualStat: annualStat,
+				Quote:      store.SelectQuote(now, seq),
+				TopCover:   topCover,
+				Seq:        seq,
+			}
+			return RenderWallpaper(dfb, wd, w, h), nil
+		}
+		if err := screensaver.RunDaemon(appID, appName, renderForDaemon); err != nil {
+			fmt.Fprintf(os.Stderr, "wereadhome daemon error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wereadhome: font init failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer fb.Close()
+
+	if *previewDir != "" {
+		if err := runPreview(fb, *previewDir, *previewW, *previewH); err != nil {
+			fmt.Fprintf(os.Stderr, "wereadhome: preview failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	disp, err := epd.Open(*fbDev)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wereadhome: display init failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer disp.Close()
+
+	touch, err := input.OpenTouch(*touchDev, disp.Width(), disp.Height())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wereadhome: touch init failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer touch.Close()
+
+	powerCh, closePower := input.WatchPowerKey()
+	defer closePower()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	if *startDelay > 0 {
+		time.Sleep(*startDelay)
+	}
+
+	selfExe, _ := os.Executable()
+	if selfExe == "" {
+		selfExe = os.Args[0]
+	}
+
+	st := UIState{
+		Tab:  TabOverview,
+		Mode: ModeMonthly,
+		Now:  time.Now(),
+	}
+
+	type syncMsg struct {
+		notice string
+		full   bool
+	}
+	syncCh := make(chan syncMsg, 2)
+
+	startAsyncSync := func(force bool) {
+		if st.Syncing {
+			return
+		}
+		st.Syncing = true
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			msg, _ := store.SyncAll(ctx, force)
+			syncCh <- syncMsg{notice: msg, full: true}
+		}()
+	}
+
+	startAsyncPeriod := func(mode string, baseTime int64) {
+		if st.Syncing {
+			return
+		}
+		st.Syncing = true
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
+			defer cancel()
+			_, err := store.SyncPeriod(ctx, mode, baseTime)
+			if err != nil {
+				syncCh <- syncMsg{notice: "拉取历史周期失败：" + err.Error(), full: false}
+				return
+			}
+			syncCh <- syncMsg{notice: "", full: false}
+		}()
+	}
+
+	var webSrv *ConfigWebServer
+	closeWeb := func() {
+		if webSrv != nil {
+			webSrv.Close()
+			webSrv = nil
+		}
+		st.ShowQR = false
+		st.QRURL = ""
+	}
+	defer closeWeb()
+
+	redraw := func(full bool) *ScreenLayout {
+		st.Now = time.Now()
+		status := screensaver.QueryStatus()
+		layout := RenderDashboard(fb, disp.Width(), disp.Height(), store, status, st)
+		mode := epd.RefreshPartial
+		if full {
+			mode = epd.RefreshFull
+		}
+		if err := disp.Blit(layout.Canvas.Img, image.Rectangle{}, mode); err != nil {
+			fmt.Fprintf(os.Stderr, "wereadhome: blit error: %v\n", err)
+		}
+		return layout
+	}
+
+	// Render cached first frame immediately, then async sync if API key exists.
+	if store.HasAPIKey() {
+		st.Notice = "正在后台同步微信读书数据..."
+		startAsyncSync(false)
+	}
+	layout := redraw(true)
+
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	resetIdle := func() {
+		if *idleTimeout <= 0 {
+			return
+		}
+		if idleTimer == nil {
+			idleTimer = time.NewTimer(*idleTimeout)
+			idleCh = idleTimer.C
+			return
+		}
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(*idleTimeout)
+	}
+	resetIdle()
+	if idleTimer != nil {
+		defer idleTimer.Stop()
+	}
+
+	for {
+		select {
+		case <-sigCh:
+			return
+		case <-powerCh:
+			fmt.Fprintln(os.Stderr, "wereadhome: power key pressed, exiting UI")
+			return
+		case <-idleCh:
+			fmt.Fprintln(os.Stderr, "wereadhome: idle timeout reached, exiting UI")
+			return
+		case res := <-syncCh:
+			st.Syncing = false
+			st.Notice = res.notice
+			layout = redraw(res.full && !st.ShowMenu && !st.ShowQR)
+		case ev, ok := <-touch.Events():
+			if !ok {
+				return
+			}
+			resetIdle()
+
+			// Horizontal swipe switches between the 5 dashboard pages when no modal is open.
+			if !st.ShowMenu && !st.ShowQR {
+				if ev.Kind == input.EventSwipeLeft {
+					st.Tab = (st.Tab + 1) % 5
+					st.Notice = ""
+					layout = redraw(false)
+					continue
+				}
+				if ev.Kind == input.EventSwipeRight {
+					st.Tab = (st.Tab + 4) % 5
+					st.Notice = ""
+					layout = redraw(false)
+					continue
+				}
+			}
+
+			if ev.Kind != input.EventTap {
+				continue
+			}
+
+			pt := image.Pt(ev.X, ev.Y)
+			handled := false
+			for _, hit := range layout.Hits {
+				if !pt.In(hit.Rect) {
+					continue
+				}
+				handled = true
+				st.Notice = ""
+				switch {
+				case hit.Action == "exit":
+					return
+				case hit.Action == "open_menu":
+					st.ShowMenu = true
+					layout = redraw(false)
+				case hit.Action == "close_menu":
+					st.ShowMenu = false
+					layout = redraw(true)
+				case hit.Action == "open_qr":
+					st.ShowMenu = false
+					ws, err := StartConfigWebServer(store, func(msg string) {
+						syncCh <- syncMsg{notice: msg, full: false}
+						if store.HasAPIKey() {
+							go func() {
+								ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+								defer cancel()
+								m, _ := store.SyncAll(ctx, true)
+								syncCh <- syncMsg{notice: m, full: true}
+							}()
+						}
+					})
+					if err != nil {
+						st.Notice = err.Error()
+						layout = redraw(false)
+					} else {
+						webSrv = ws
+						st.ShowQR = true
+						st.QRURL = ws.URL()
+						layout = redraw(false)
+					}
+				case hit.Action == "close_qr":
+					closeWeb()
+					layout = redraw(true)
+				case hit.Action == "sync":
+					st.ShowMenu = false
+					st.Notice = "正在联网同步微信读书数据..."
+					startAsyncSync(true)
+					layout = redraw(false)
+				case hit.Action == "clear_all":
+					_ = store.ClearCredentialsAndCache()
+					st.Notice = "已清除 API Key 与全部本地缓存"
+					st.ShowMenu = false
+					layout = redraw(true)
+				case hit.Action == "ss:enable":
+					if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
+						st.Notice = err.Error()
+					} else {
+						st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+					}
+					layout = redraw(false)
+				case hit.Action == "ss:disable":
+					if err := screensaver.Disable(""); err != nil {
+						st.Notice = "恢复原生屏保失败：" + err.Error()
+					} else {
+						st.Notice = "已关闭，恢复 Kindle 原生屏保"
+					}
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "tab:"):
+					if idx, err := strconv.Atoi(strings.TrimPrefix(hit.Action, "tab:")); err == nil && idx >= 0 && idx < 5 {
+						st.Tab = idx
+						layout = redraw(false)
+					}
+				case strings.HasPrefix(hit.Action, "mode:"):
+					m := strings.TrimPrefix(hit.Action, "mode:")
+					st.Mode = m
+					st.BaseTime = 0
+					layout = redraw(false)
+				case hit.Action == "period:prev":
+					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, -1, time.Now())
+					if store.GetStat(st.Mode, st.BaseTime) == nil && store.HasAPIKey() {
+						st.Notice = "正在拉取历史周期..."
+						startAsyncPeriod(st.Mode, st.BaseTime)
+					}
+					layout = redraw(false)
+				case hit.Action == "period:next":
+					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, +1, time.Now())
+					if st.BaseTime > 0 && store.GetStat(st.Mode, st.BaseTime) == nil && store.HasAPIKey() {
+						st.Notice = "正在拉取历史周期..."
+						startAsyncPeriod(st.Mode, st.BaseTime)
+					}
+					layout = redraw(false)
+				case hit.Action == "quote:next":
+					st.QuoteIdx++
+					layout = redraw(false)
+				case hit.Action == "quote:pin":
+					_, _, qs := store.QuoteSummary()
+					if len(qs) > 0 {
+						q := qs[st.QuoteIdx%len(qs)]
+						_ = store.UpdateConfig(func(c *AppConfig) { c.PinnedQuoteID = q.ID })
+						st.Notice = "已固定为锁屏金句"
+					}
+					layout = redraw(false)
+				case hit.Action == "quote:unpin":
+					_ = store.UpdateConfig(func(c *AppConfig) { c.PinnedQuoteID = "" })
+					st.Notice = "已恢复自动轮换金句"
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "tpl:"):
+					v := strings.TrimPrefix(hit.Action, "tpl:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.Template = v })
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "frame:"):
+					v := strings.TrimPrefix(hit.Action, "frame:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.Frame = v })
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "corner:"):
+					v := strings.TrimPrefix(hit.Action, "corner:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.Corner = v })
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "lockmode:"):
+					v := strings.TrimPrefix(hit.Action, "lockmode:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.LockMode = v })
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "qref:"):
+					v := strings.TrimPrefix(hit.Action, "qref:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.QuoteRefresh = v })
+					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "qsrc:"):
+					v := strings.TrimPrefix(hit.Action, "qsrc:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.QuoteSource = v })
+					layout = redraw(false)
+				}
+				break
+			}
+
+			// Tap outside modal closes it cleanly.
+			if !handled && st.ShowMenu {
+				st.ShowMenu = false
+				layout = redraw(true)
+			}
+		}
+	}
+}
+
+func shiftPeriodBase(mode string, currentBase int64, delta int, now time.Time) int64 {
+	if mode == ModeOverall {
+		return 0
+	}
+	t := now
+	if currentBase > 0 {
+		t = time.Unix(currentBase, 0).In(now.Location())
+	}
+	var next time.Time
+	switch mode {
+	case ModeWeekly:
+		wd := (int(t.Weekday()) + 6) % 7
+		mon := time.Date(t.Year(), t.Month(), t.Day()-wd, 0, 0, 0, 0, now.Location())
+		next = mon.AddDate(0, 0, delta*7)
+		curMon := time.Date(now.Year(), now.Month(), now.Day()-((int(now.Weekday())+6)%7), 0, 0, 0, 0, now.Location())
+		if !next.Before(curMon) {
+			return 0
+		}
+	case ModeMonthly:
+		m1 := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, now.Location())
+		next = m1.AddDate(0, delta, 0)
+		curM1 := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		if !next.Before(curM1) {
+			return 0
+		}
+	case ModeAnnually:
+		y1 := time.Date(t.Year(), 1, 1, 0, 0, 0, 0, now.Location())
+		next = y1.AddDate(delta, 0, 0)
+		curY1 := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
+		if !next.Before(curY1) {
+			return 0
+		}
+	default:
+		return 0
+	}
+	return next.Unix()
+}
+
+// runPreview generates high-res offline preview PNGs of all key views & lockscreen templates.
+func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return err
+	}
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	store := buildSampleStore(now)
+	stActive := screensaver.Status{Active: true, OwnerApp: appID, OwnerName: appName}
+
+	monthly := store.GetStat(ModeMonthly, 0)
+	annual := store.GetStat(ModeAnnually, 0)
+	quote := store.SelectQuote(now, 0)
+
+	// Synthetic monochrome book cover for offline book_cover preview.
+	sampleCover := image.NewGray(image.Rect(0, 0, 420, 580))
+	for y := 0; y < 580; y++ {
+		for x := 0; x < 420; x++ {
+			v := uint8(45 + (y*110)/580)
+			if (x-210)*(x-210)+(y-230)*(y-230) < 120*120 {
+				v = 215
+			}
+			sampleCover.SetGray(x, y, color.Gray{Y: v})
+		}
+	}
+
+	mkWP := func(tpl string) *image.Gray {
+		cfg := store.Config()
+		cfg.Template = tpl
+		return RenderWallpaper(fb, WallpaperData{
+			Now:        now,
+			Config:     cfg,
+			PeriodStat: monthly,
+			AnnualStat: annual,
+			Quote:      quote,
+			TopCover:   sampleCover,
+			Seq:        0,
+		}, w, h)
+	}
+
+	samples := []struct {
+		name string
+		img  *image.Gray
+	}{
+		{"wereadhome-ui-overview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-heatmap.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabHeatmap, Mode: ModeAnnually, Now: now}).Canvas.Img},
+		{"wereadhome-ui-rhythm.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabRhythm, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-ranking.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabRanking, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-notes.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabNotes, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-settings.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, Now: now}).Canvas.Img},
+		{"wereadhome-lock-one-heatmap.png", mkWP(TplOneHeatmap)},
+		{"wereadhome-lock-one-bar.png", mkWP(TplOneBar)},
+		{"wereadhome-lock-one-clock.png", mkWP(TplOneClock)},
+		{"wereadhome-lock-data-poster.png", mkWP(TplDataPoster)},
+		{"wereadhome-lock-book-cover.png", mkWP(TplBookCover)},
+		{"wereadhome-cover.png", RenderCoverIcon(fb, 600, 900).Img},
+	}
+
+	for _, s := range samples {
+		dst := filepath.Join(outDir, s.name)
+		f, err := os.Create(dst)
+		if err != nil {
+			return err
+		}
+		err = png.Encode(f, s.img)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("wrote %s (%dx%d)\n", dst, s.img.Bounds().Dx(), s.img.Bounds().Dy())
+	}
+	return nil
+}
+
+func buildSampleStore(now time.Time) *WeReadStore {
+	store := NewWeReadStore("")
+	_ = store.SetAPIKey("wrk-sample-preview-only")
+
+	cmp := 0.18
+	readRate := 88.0
+	monthRT := make(map[string]int64, 24)
+	for d := 1; d <= 24; d++ {
+		ts := time.Date(now.Year(), now.Month(), d, 0, 0, 0, 0, now.Location()).Unix()
+		sec := int64(((d*37)%110 + 18) * 60)
+		if d%6 == 0 {
+			sec = 0
+		}
+		monthRT[strconv.FormatInt(ts, 10)] = sec
+	}
+
+	// Official preferTime starts at 06:00 .. next-day 05:00.
+	preferTime := []int64{
+		900, 2100, 3200, 1800, 1400, 900, // 06..11
+		2400, 3800, 2900, 2200, 1900, 2600, // 12..17
+		3600, 4800, 6200, 9400, 11800, 10200, // 18..23
+		5400, 1600, 400, 0, 0, 300, // 00..05
+	}
+
+	longest := []ReadLongestItem{
+		{Book: &BookBrief{BookID: "b1", Title: "三体", Author: "刘慈欣"}, ReadTime: 12*3600 + 40*60},
+		{Book: &BookBrief{BookID: "b2", Title: "长安的荔枝", Author: "马伯庸"}, ReadTime: 6*3600 + 15*60},
+		{Book: &BookBrief{BookID: "b3", Title: "百年孤独", Author: "加西亚·马尔克斯"}, ReadTime: 5*3600 + 20*60},
+		{Book: &BookBrief{BookID: "b4", Title: "活着", Author: "余华"}, ReadTime: 3*3600 + 50*60},
+	}
+
+	cats := []PreferCategoryItem{
+		{CategoryTitle: "文学", Val: 1.0, ReadingTime: 62 * 3600, ReadingCount: 9},
+		{CategoryTitle: "科幻", Val: 0.78, ReadingTime: 48 * 3600, ReadingCount: 6},
+		{CategoryTitle: "历史", Val: 0.62, ReadingTime: 38 * 3600, ReadingCount: 5},
+		{CategoryTitle: "社会文化", Val: 0.45, ReadingTime: 27 * 3600, ReadingCount: 4},
+		{CategoryTitle: "传记", Val: 0.30, ReadingTime: 18 * 3600, ReadingCount: 3},
+	}
+
+	monthly := &ReadDataDetail{
+		ReadTimes:          monthRT,
+		ReadDays:           21,
+		TotalReadTime:      32*3600 + 15*60,
+		DayAverageReadTime: 80 * 60,
+		Compare:            &cmp,
+		ReadLongest:        longest,
+		PreferCategory:     cats,
+		PreferCategoryWord: "偏好阅读文学",
+		PreferTime:         preferTime,
+		PreferTimeWord:     "偏好夜间阅读",
+		PreferAuthor: []PreferAuthorItem{
+			{Name: "刘慈欣", Count: 3, ReadTime: "24小时10分钟"},
+			{Name: "余华", Count: 2, ReadTime: "12小时30分钟"},
+		},
+		PreferPublisher: []PreferPublisherItem{
+			{Name: "新经典文化", Count: 6},
+			{Name: "理想国", Count: 4},
+		},
+		ReadRate:     &readRate,
+		WRReadTime:   28*3600 + 20*60,
+		WRListenTime: 3*3600 + 55*60,
+	}
+	store.PutStat(ModeMonthly, 0, monthly)
+
+	// Annual daily heatmap & monthly bar breakdown.
+	daily := make(map[string]int64, 360)
+	annualMonths := make(map[string]int64, 12)
+	for d := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location()); !d.After(now); d = d.AddDate(0, 0, 1) {
+		seed := (d.YearDay()*29 + int(d.Month())*13) % 10
+		var sec int64
+		switch {
+		case seed < 2:
+			sec = 0
+		case seed < 4:
+			sec = 900
+		case seed < 7:
+			sec = 2700
+		case seed < 9:
+			sec = 5400
+		default:
+			sec = 12600
+		}
+		daily[strconv.FormatInt(d.Unix(), 10)] = sec
+		mKey := strconv.FormatInt(time.Date(now.Year(), d.Month(), 1, 0, 0, 0, 0, now.Location()).Unix(), 10)
+		annualMonths[mKey] += sec
+	}
+	annual := &ReadDataDetail{
+		ReadTimes:          annualMonths,
+		DailyReadTimes:     daily,
+		ReadDays:           216,
+		TotalReadTime:      248*3600 + 12*60,
+		DayAverageReadTime: 42 * 60,
+		ReadLongest:        longest,
+		PreferCategory:     cats,
+		PreferCategoryWord: "偏好阅读文学",
+		PreferTime:         preferTime,
+		PreferTimeWord:     "偏好夜间阅读",
+		ReadTimeGears:      defaultGear,
+	}
+	store.PutStat(ModeAnnually, 0, annual)
+
+	store.qcache = QuoteCache{
+		TotalBookCount: 28,
+		TotalNoteCount: 146,
+		Quotes: []QuoteEntry{
+			{
+				ID:        "q1",
+				BookID:    "b3",
+				BookTitle: "百年孤独",
+				Author:    "加西亚·马尔克斯",
+				Text:      "真正读进去的句子，会在某个寻常的傍晚突然回响，提醒你曾经走过怎样的世界。",
+				Kind:      "highlight",
+			},
+			{
+				ID:        "q2",
+				BookID:    "b4",
+				BookTitle: "活着",
+				Author:    "余华",
+				Text:      "人是为了活着本身而活着的，而不是为了活着之外的任何事物而活着。",
+				Kind:      "highlight",
+			},
+		},
+	}
+	return store
+}
