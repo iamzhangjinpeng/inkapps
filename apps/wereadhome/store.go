@@ -22,13 +22,21 @@ import (
 
 // Lockscreen template styles.
 const (
-	TplOneAuto    = "one_auto"
-	TplOneHeatmap = "one_heatmap"
-	TplOneBar     = "one_bar"
-	TplOneClock   = "one_clock"
-	TplOneAuthor  = "one_author"
-	TplDataPoster = "data_poster"
-	TplBookCover  = "book_cover"
+	TplOneAuto         = "one_auto"
+	TplOneHeatmap      = "one_heatmap"
+	TplOneBar          = "one_bar"
+	TplOneClock        = "one_clock"
+	TplOneAuthor       = "one_author"
+	TplOneBookshelf    = "one_bookshelf"
+	TplBookshelfPoster = "bookshelf_poster"
+	TplDataPoster      = "data_poster"
+	TplBookCover       = "book_cover"
+)
+
+// Bookshelf data sources (both strictly via official WeRead Skill read-only endpoints).
+const (
+	ShelfSourceMine      = "shelf"     // /shelf/sync (personal bookshelf)
+	ShelfSourceRecommend = "recommend" // /book/recommend (personalized recommendations)
 )
 
 // Frame styles (matching onepage visual language).
@@ -79,27 +87,32 @@ type AppConfig struct {
 	FavoritesOnly    bool     `json:"favorites_only,omitempty"`
 	HeatmapHideKPI   bool     `json:"heatmap_hide_kpi,omitempty"`
 	HeatmapHideBar   bool     `json:"heatmap_hide_bar,omitempty"`
+	BookshelfSource  string   `json:"bookshelf_source,omitempty"` // shelf / recommend
 	SleepSeq         int      `json:"sleep_seq"`
 	LastSyncAt       int64    `json:"last_sync_at"`
 }
 
 func defaultConfig() AppConfig {
 	return AppConfig{
-		Template:     TplOneAuto,
-		Frame:        FramePoster,
-		Corner:       CornerRound,
-		Contrast:     ContrastHigh,
-		LockMode:     ModeMonthly,
-		QuoteRefresh: QuoteRefreshDaily,
-		QuoteSource:  QuoteSourceAll,
+		Template:        TplOneAuto,
+		Frame:           FramePoster,
+		Corner:          CornerRound,
+		Contrast:        ContrastHigh,
+		LockMode:        ModeMonthly,
+		QuoteRefresh:    QuoteRefreshDaily,
+		QuoteSource:     QuoteSourceAll,
+		BookshelfSource: ShelfSourceMine,
 	}
 }
 
 func (c *AppConfig) normalize() {
 	switch c.Template {
-	case TplOneAuto, TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplDataPoster, TplBookCover:
+	case TplOneAuto, TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf, TplBookshelfPoster, TplDataPoster, TplBookCover:
 	default:
 		c.Template = TplOneAuto
+	}
+	if c.BookshelfSource != ShelfSourceRecommend {
+		c.BookshelfSource = ShelfSourceMine
 	}
 	switch c.Frame {
 	case FramePoster, FrameCard, FrameFullscreen:
@@ -194,15 +207,34 @@ type QuoteCache struct {
 	UpdatedAt      int64            `json:"updated_at"`
 }
 
+// BookshelfBook represents one book spine entry for the visual bookshelf lockscreen.
+type BookshelfBook struct {
+	BookID     string `json:"book_id"`
+	Title      string `json:"title"`
+	Author     string `json:"author,omitempty"`
+	RecentTime int64  `json:"recent_time,omitempty"`
+	ReadTime   int64  `json:"read_time,omitempty"`
+	Finished   bool   `json:"finished,omitempty"`
+	Pinned     bool   `json:"pinned,omitempty"`
+}
+
+// BookshelfCache caches books fetched from /shelf/sync and /book/recommend.
+type BookshelfCache struct {
+	ShelfBooks     []BookshelfBook `json:"shelf_books,omitempty"`
+	RecommendBooks []BookshelfBook `json:"recommend_books,omitempty"`
+	UpdatedAt      int64           `json:"updated_at"`
+}
+
 // WeReadStore manages local configuration, cached reading stats, quotes, and cover thumbnails.
 type WeReadStore struct {
-	mu       sync.RWMutex
-	dir      string
-	cfg      AppConfig
-	stats    map[string]*ReadDataDetail // key: mode or mode_baseTime
-	qcache   QuoteCache
-	client   *GatewayClient
-	clearGen uint64
+	mu        sync.RWMutex
+	dir       string
+	cfg       AppConfig
+	stats     map[string]*ReadDataDetail // key: mode or mode_baseTime
+	qcache    QuoteCache
+	shelf     BookshelfCache
+	client    *GatewayClient
+	clearGen  uint64
 }
 
 func NewWeReadStore(dir string) *WeReadStore {
@@ -254,6 +286,7 @@ func (s *WeReadStore) Reload() {
 	s.cfg = defaultConfig()
 	s.stats = make(map[string]*ReadDataDetail)
 	s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
+	s.shelf = BookshelfCache{}
 	s.loadAll()
 	// The daemon may still have a background SyncAll using the previous API key while
 	// another process clears or replaces credentials. Invalidate that in-flight sync.
@@ -275,6 +308,10 @@ func (s *WeReadStore) statCachePath(mode string, baseTime int64) string {
 
 func (s *WeReadStore) quotesCachePath() string {
 	return filepath.Join(s.dir, "quotes_cache.json")
+}
+
+func (s *WeReadStore) bookshelfCachePath() string {
+	return filepath.Join(s.dir, "bookshelf_cache.json")
 }
 
 func (s *WeReadStore) loadAll() {
@@ -309,6 +346,12 @@ func (s *WeReadStore) loadAll() {
 			}
 			migrateQuoteCache(&qc)
 			s.qcache = qc
+		}
+	}
+	if data, err := os.ReadFile(s.bookshelfCachePath()); err == nil {
+		var sc BookshelfCache
+		if json.Unmarshal(data, &sc) == nil {
+			s.shelf = sc
 		}
 	}
 }
@@ -531,12 +574,14 @@ func (s *WeReadStore) ClearCredentialsAndCache() error {
 		s.cfg = cfg
 		s.stats = make(map[string]*ReadDataDetail)
 		s.qcache = QuoteCache{BookSortMap: make(map[string]int64)}
+		s.shelf = BookshelfCache{}
 		if s.dir != "" {
 			matches, _ := filepath.Glob(filepath.Join(s.dir, "stat_*.json"))
 			for _, m := range matches {
 				_ = os.Remove(m)
 			}
 			_ = os.Remove(s.quotesCachePath())
+			_ = os.Remove(s.bookshelfCachePath())
 			_ = os.RemoveAll(filepath.Join(s.dir, coverCacheSubdir))
 			_ = os.MkdirAll(filepath.Join(s.dir, coverCacheSubdir), 0755)
 			return s.saveConfigLocked()
@@ -791,6 +836,17 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		} else if !s.isStaleSyncFor(gen, apiKey) {
 			quotesSynced = true
 		}
+	}
+
+	// Best-effort sync of personal bookshelf (/shelf/sync) and recommendations (/book/recommend).
+	s.mu.RLock()
+	shelfUpdated := s.shelf.UpdatedAt
+	shelfSource := s.cfg.BookshelfSource
+	hasRec := len(s.shelf.RecommendBooks) > 0
+	s.mu.RUnlock()
+	needShelf := force || shelfUpdated == 0 || now.Sub(time.Unix(shelfUpdated, 0)) >= defaultSyncTTL || (shelfSource == ShelfSourceRecommend && !hasRec)
+	if needShelf && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
+		s.syncBookshelf(ctx, client, apiKey, gen, force || shelfSource == ShelfSourceRecommend || !hasRec)
 	}
 
 	if s.isStaleSyncFor(gen, apiKey) {
@@ -1109,13 +1165,13 @@ func (s *WeReadStore) SelectQuote(now time.Time, seq int) *QuoteEntry {
 	return &cp
 }
 
-// ResolveOneChartVariant resolves TplOneAuto into one of the four ONE-style chart variants.
+// ResolveOneChartVariant resolves TplOneAuto into one of the ONE-style chart variants.
 func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) string {
 	switch tpl {
-	case TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor:
+	case TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf:
 		return tpl
 	case TplOneAuto:
-		variants := []string{TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor}
+		variants := []string{TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf}
 		if quoteRefresh == QuoteRefreshRandom {
 			if seq < 0 {
 				seq = 0
@@ -1126,6 +1182,207 @@ func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) st
 	default:
 		return TplOneHeatmap
 	}
+}
+
+// syncBookshelf fetches /shelf/sync (excluding private secret==1 books) and optionally /book/recommend.
+func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, apiKey string, gen uint64, wantRecommend bool) {
+	s.mu.RLock()
+	next := BookshelfCache{
+		ShelfBooks:     append([]BookshelfBook(nil), s.shelf.ShelfBooks...),
+		RecommendBooks: append([]BookshelfBook(nil), s.shelf.RecommendBooks...),
+		UpdatedAt:      s.shelf.UpdatedAt,
+	}
+	s.mu.RUnlock()
+
+	updated := false
+	if resp, err := client.FetchShelf(ctx, apiKey); err == nil && resp != nil {
+		books := make([]BookshelfBook, 0, len(resp.Books))
+		seen := make(map[string]bool, len(resp.Books))
+		for _, b := range resp.Books {
+			if b.Secret == 1 {
+				continue // Never display private/hidden shelf books on lockscreen.
+			}
+			title := strings.TrimSpace(b.Title)
+			if title == "" {
+				continue
+			}
+			key := b.BookID
+			if key == "" {
+				key = title
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			rt := b.ReadUpdateTime
+			if rt == 0 {
+				rt = b.UpdateTime
+			}
+			books = append(books, BookshelfBook{
+				BookID:     b.BookID,
+				Title:      title,
+				Author:     strings.TrimSpace(b.Author),
+				RecentTime: rt,
+				Finished:   b.FinishReading == 1,
+				Pinned:     b.IsTop == 1,
+			})
+		}
+		sort.SliceStable(books, func(i, j int) bool {
+			if books[i].Pinned != books[j].Pinned {
+				return books[i].Pinned
+			}
+			return books[i].RecentTime > books[j].RecentTime
+		})
+		if len(books) > 80 {
+			books = books[:80]
+		}
+		if len(books) > 0 {
+			next.ShelfBooks = books
+			updated = true
+		}
+	}
+
+	if wantRecommend && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
+		var recs []BookshelfBook
+		seen := make(map[string]bool)
+		for page := 0; page < 2 && len(recs) < 40 && ctx.Err() == nil; page++ {
+			resp, err := client.FetchRecommend(ctx, apiKey, 24, page*24)
+			if err != nil || resp == nil || len(resp.Books) == 0 {
+				break
+			}
+			added := 0
+			for _, b := range resp.Books {
+				title := strings.TrimSpace(b.ResolvedTitle())
+				if title == "" {
+					continue
+				}
+				key := b.ResolvedID()
+				if key == "" {
+					key = title
+				}
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				recs = append(recs, BookshelfBook{
+					BookID: b.ResolvedID(),
+					Title:  title,
+					Author: strings.TrimSpace(b.ResolvedAuthor()),
+				})
+				added++
+			}
+			if added == 0 {
+				break
+			}
+		}
+		if len(recs) > 0 {
+			next.RecommendBooks = recs
+			updated = true
+		}
+	}
+
+	if !updated || s.isStaleSyncFor(gen, apiKey) {
+		return
+	}
+	next.UpdatedAt = time.Now().Unix()
+	s.mu.Lock()
+	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) != apiKey {
+		s.mu.Unlock()
+		return
+	}
+	s.shelf = next
+	if s.dir != "" {
+		_ = writeJSONAtomic(s.bookshelfCachePath(), s.shelf, 0600)
+	}
+	s.mu.Unlock()
+}
+
+// SetBookshelfCache replaces the in-memory bookshelf cache (used by sample preview & tests).
+func (s *WeReadStore) SetBookshelfCache(sc BookshelfCache) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shelf = sc
+}
+
+// BookshelfBooks returns the ordered list of books for the requested bookshelf source,
+// enriching ReadTime from cached stats and falling back cleanly when a source has no cache yet.
+func (s *WeReadStore) BookshelfBooks(source string) []BookshelfBook {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	readTimeByID := make(map[string]int64)
+	readTimeByTitle := make(map[string]int64)
+	var fallback []BookshelfBook
+	fbSeen := make(map[string]bool)
+	for _, m := range []string{ModeOverall, ModeAnnually, ModeMonthly, ModeWeekly} {
+		d := s.stats[m]
+		if d == nil {
+			continue
+		}
+		for _, item := range d.ReadLongest {
+			t := strings.TrimSpace(item.DisplayTitle())
+			if t == "" || t == "未命名书籍" {
+				continue
+			}
+			if id := item.BookID(); id != "" && item.ReadTime > readTimeByID[id] {
+				readTimeByID[id] = item.ReadTime
+			}
+			if item.ReadTime > readTimeByTitle[t] {
+				readTimeByTitle[t] = item.ReadTime
+			}
+			if !fbSeen[t] {
+				fbSeen[t] = true
+				fallback = append(fallback, BookshelfBook{
+					BookID:   item.BookID(),
+					Title:    t,
+					Author:   item.DisplayAuthor(),
+					ReadTime: item.ReadTime,
+				})
+			}
+		}
+	}
+	for _, q := range s.qcache.Quotes {
+		t := strings.TrimSpace(q.BookTitle)
+		if t == "" || fbSeen[t] {
+			continue
+		}
+		fbSeen[t] = true
+		fallback = append(fallback, BookshelfBook{
+			BookID:     q.BookID,
+			Title:      t,
+			Author:     q.Author,
+			RecentTime: q.CreateTime,
+		})
+	}
+
+	var primary []BookshelfBook
+	if source == ShelfSourceRecommend {
+		primary = s.shelf.RecommendBooks
+		if len(primary) == 0 {
+			primary = s.shelf.ShelfBooks
+		}
+	} else {
+		primary = s.shelf.ShelfBooks
+		if len(primary) == 0 {
+			primary = s.shelf.RecommendBooks
+		}
+	}
+	if len(primary) == 0 {
+		primary = fallback
+	}
+
+	out := make([]BookshelfBook, 0, len(primary))
+	for _, b := range primary {
+		if b.ReadTime == 0 {
+			if b.BookID != "" && readTimeByID[b.BookID] > 0 {
+				b.ReadTime = readTimeByID[b.BookID]
+			} else if readTimeByTitle[b.Title] > 0 {
+				b.ReadTime = readTimeByTitle[b.Title]
+			}
+		}
+		out = append(out, b)
+	}
+	return out
 }
 
 // ApplyPreset applies one of the three curated lockscreen presets.

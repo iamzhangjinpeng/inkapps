@@ -383,6 +383,99 @@ func (c *GatewayClient) ValidateAPIKey(ctx context.Context, apiKey string) (*Rea
 	return c.FetchReadData(ctx, apiKey, ModeMonthly, 0)
 }
 
+// --- /shelf/sync (official shelf.md) ---
+
+type ShelfResp struct {
+	Books []ShelfBook `json:"books"`
+}
+
+type ShelfBook struct {
+	BookID         string `json:"bookId"`
+	Title          string `json:"title"`
+	Author         string `json:"author"`
+	Category       string `json:"category,omitempty"`
+	ReadUpdateTime int64  `json:"readUpdateTime,omitempty"`
+	UpdateTime     int64  `json:"updateTime,omitempty"`
+	FinishReading  int    `json:"finishReading,omitempty"`
+	IsTop          int    `json:"isTop,omitempty"`
+	Secret         int    `json:"secret,omitempty"` // 1 = private book, excluded from lockscreen
+}
+
+func (c *GatewayClient) FetchShelf(ctx context.Context, apiKey string) (*ShelfResp, error) {
+	payload := map[string]any{
+		"api_name": "/shelf/sync",
+	}
+	var out ShelfResp
+	if err := c.call(ctx, apiKey, payload, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// --- /book/recommend (official discover.md) ---
+
+type RecommendResp struct {
+	Books []RecommendBook `json:"books"`
+}
+
+type RecommendBook struct {
+	BookID   string     `json:"bookId"`
+	Title    string     `json:"title"`
+	Author   string     `json:"author"`
+	Category string     `json:"category,omitempty"`
+	BookInfo *BookBrief `json:"bookInfo,omitempty"`
+}
+
+func (b RecommendBook) ResolvedID() string {
+	if b.BookID != "" {
+		return b.BookID
+	}
+	if b.BookInfo != nil {
+		return b.BookInfo.BookID
+	}
+	return ""
+}
+
+func (b RecommendBook) ResolvedTitle() string {
+	if b.Title != "" {
+		return b.Title
+	}
+	if b.BookInfo != nil {
+		return b.BookInfo.Title
+	}
+	return ""
+}
+
+func (b RecommendBook) ResolvedAuthor() string {
+	if b.Author != "" {
+		return b.Author
+	}
+	if b.BookInfo != nil {
+		return b.BookInfo.Author
+	}
+	return ""
+}
+
+func (c *GatewayClient) FetchRecommend(ctx context.Context, apiKey string, count, maxIdx int) (*RecommendResp, error) {
+	if count <= 0 {
+		count = 24
+	}
+	// Official discover.md requires top-level context describing the recommendation intent.
+	payload := map[string]any{
+		"api_name": "/book/recommend",
+		"context":  "为我的 Kindle 墨水屏书架推荐一些好书",
+		"count":    count,
+	}
+	if maxIdx > 0 {
+		payload["maxIdx"] = maxIdx
+	}
+	var out RecommendResp
+	if err := c.call(ctx, apiKey, payload, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // DownloadCover downloads and decodes a book cover image with a strict size cap.
 func (c *GatewayClient) DownloadCover(ctx context.Context, rawURL string) (image.Image, error) {
 	rawURL = strings.TrimSpace(rawURL)

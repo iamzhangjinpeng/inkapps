@@ -44,6 +44,7 @@ type WallpaperData struct {
 	AnnualStat *ReadDataDetail // For annual heatmap
 	Quote      *QuoteEntry
 	TopCover   image.Image
+	ShelfBooks []BookshelfBook
 	Seq        int
 }
 
@@ -54,12 +55,15 @@ func RenderWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray 
 	}
 	cfg := data.Config
 	cfg.normalize()
+	data.Config = cfg
 
 	switch cfg.Template {
 	case TplDataPoster:
 		return renderDataPosterWallpaper(fb, data, w, h)
 	case TplBookCover:
 		return renderBookCoverWallpaper(fb, data, w, h)
+	case TplBookshelfPoster:
+		return renderBookshelfPosterWallpaper(fb, data, w, h)
 	default:
 		variant := ResolveOneChartVariant(cfg.Template, cfg.QuoteRefresh, data.Now, data.Seq)
 		return renderOneCalendarWallpaper(fb, data, variant, w, h)
@@ -164,6 +168,12 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		catLabel = fmt.Sprintf("偏好作者 · %s阅读词云", ModeLabelCN(cfg.LockMode))
 		if len(authors) > 0 {
 			catLabel += " · 最常读 " + authors[0].Name
+		}
+	case TplOneBookshelf:
+		drawOneBookshelfPanel(content, fb, chartRect, data.ShelfBooks, cfg.BookshelfSource, bookshelfSeed(data), cfg.Contrast)
+		catLabel = fmt.Sprintf("纸墨书架 · %s", BookshelfSourceLabelCN(cfg.BookshelfSource))
+		if len(data.ShelfBooks) > 0 {
+			catLabel += fmt.Sprintf(" · 共 %d 本", len(data.ShelfBooks))
 		}
 	default: // TplOneHeatmap
 		stat := data.AnnualStat

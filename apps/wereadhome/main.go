@@ -373,8 +373,22 @@ func main() {
 			}
 			resetIdle()
 
-			// Horizontal swipe switches between the 5 dashboard pages when no modal or preview is open.
-			if !st.ShowMenu && !st.ShowQR && !st.ShowPreview {
+			// Horizontal swipe cycles templates during preview, or switches dashboard tabs otherwise.
+			if st.ShowPreview {
+				if ev.Kind == input.EventSwipeLeft || ev.Kind == input.EventSwipeRight {
+					cur := st.PreviewTpl
+					if cur == "" {
+						cur = store.Config().Template
+					}
+					delta := 1
+					if ev.Kind == input.EventSwipeRight {
+						delta = -1
+					}
+					st.PreviewTpl = cyclePreviewTemplate(cur, delta)
+					layout = redraw(true)
+					continue
+				}
+			} else if !st.ShowMenu && !st.ShowQR {
 				if ev.Kind == input.EventSwipeLeft {
 					st.Tab = (st.Tab + 1) % 5
 					st.Notice = ""
@@ -424,10 +438,24 @@ func main() {
 				case hit.Action == "open_preview":
 					st.ShowMenu = false
 					st.ShowPreview = true
+					st.PreviewTpl = store.Config().Template
 					layout = redraw(true)
 				case hit.Action == "close_preview":
 					st.ShowPreview = false
+					st.PreviewTpl = ""
 					layout = redraw(true)
+				case hit.Action == "preview:next":
+					cur := st.PreviewTpl
+					if cur == "" {
+						cur = store.Config().Template
+					}
+					st.PreviewTpl = cyclePreviewTemplate(cur, 1)
+					layout = redraw(true)
+				case hit.Action == "preview:apply":
+					if st.PreviewTpl != "" {
+						_ = store.UpdateConfig(func(c *AppConfig) { c.Template = st.PreviewTpl })
+					}
+					layout = redraw(false)
 				case hit.Action == "toggle_advanced":
 					st.ShowAdvanced = !st.ShowAdvanced
 					layout = redraw(true)
@@ -591,6 +619,15 @@ func main() {
 						st.Notice = "已显示年度热力图月度分布"
 					}
 					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "shelfsrc:"):
+					v := strings.TrimPrefix(hit.Action, "shelfsrc:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.BookshelfSource = v })
+					if v == ShelfSourceRecommend {
+						st.Notice = "书架来源已切为「为你推荐」（刷新可拉取最新推荐）"
+					} else {
+						st.Notice = "书架来源已切为「我的书架」"
+					}
+					layout = redraw(false)
 				case strings.HasPrefix(hit.Action, "tpl:"):
 					v := strings.TrimPrefix(hit.Action, "tpl:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.Template = v })
@@ -644,6 +681,7 @@ func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData 
 		AnnualStat: annualStat,
 		Quote:      store.SelectQuote(now, seq),
 		TopCover:   topCover,
+		ShelfBooks: store.BookshelfBooks(cfg.BookshelfSource),
 		Seq:        seq,
 	}
 }
@@ -721,6 +759,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 			AnnualStat: annual,
 			Quote:      quote,
 			TopCover:   sampleCover,
+			ShelfBooks: store.BookshelfBooks(cfg.BookshelfSource),
 			Seq:        0,
 		}, w, h)
 	}
@@ -761,6 +800,8 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-lock-one-bar.png", mkWP(TplOneBar)},
 		{"wereadhome-lock-one-clock.png", mkWP(TplOneClock)},
 		{"wereadhome-lock-one-author.png", mkWP(TplOneAuthor)},
+		{"wereadhome-lock-one-bookshelf.png", mkWP(TplOneBookshelf)},
+		{"wereadhome-lock-bookshelf-poster.png", mkWP(TplBookshelfPoster)},
 		{"wereadhome-lock-data-poster.png", mkWP(TplDataPoster)},
 		{"wereadhome-lock-book-cover.png", mkWP(TplBookCover)},
 		{"wereadhome-cover.png", RenderCoverIcon(fb, 600, 900).Img},
@@ -918,5 +959,75 @@ func buildSampleStore(now time.Time) *WeReadStore {
 			},
 		},
 	}
+
+	sampleShelfTitles := []struct {
+		title  string
+		readH  int64
+		pinned bool
+	}{
+		{"三体", 14, true},
+		{"百年孤独", 10, true},
+		{"长安的荔枝", 7, false},
+		{"活着", 6, false},
+		{"局外人", 5, false},
+		{"悉达多", 8, false},
+		{"万历十五年", 11, false},
+		{"鼠疫", 6, false},
+		{"卡拉马佐夫兄弟", 16, false},
+		{"人类简史", 9, false},
+		{"大教堂", 4, false},
+		{"置身事内", 8, false},
+		{"红楼梦", 20, false},
+		{"茶馆", 3, false},
+		{"白鹿原", 13, false},
+		{"Sapiens", 7, false},
+		{"罪与罚", 12, false},
+		{"月亮与六便士", 6, false},
+		{"老人与海", 4, false},
+		{"枪炮、病菌与钢铁", 11, false},
+		{"设计心理学", 7, false},
+		{"沉默的大多数", 5, false},
+		{"乌合之众", 5, false},
+		{"看不见的城市", 4, false},
+		{"刀锋", 6, false},
+		{"小王子", 3, false},
+		{"围城", 8, false},
+		{"平凡的世界", 15, false},
+		{"时间简史", 6, false},
+		{"银河帝国", 12, false},
+		{"道德经", 5, false},
+		{"乡土中国", 4, false},
+		{"追风筝的人", 7, false},
+		{"解忧杂货店", 5, false},
+		{"杀死一只知更鸟", 8, false},
+		{"1984", 7, false},
+		{"瓦尔登湖", 6, false},
+		{"理想国", 10, false},
+		{"呼啸山庄", 9, false},
+		{"荒原狼", 5, false},
+		{"霍乱时期的爱情", 11, false},
+		{"金阁寺", 6, false},
+		{"雪国", 4, false},
+		{"挪威的森林", 8, false},
+		{"城南旧事", 4, false},
+		{"边城", 4, false},
+		{"呐喊", 5, false},
+		{"朝花夕拾", 4, false},
+	}
+	shelfBooks := make([]BookshelfBook, 0, len(sampleShelfTitles))
+	for i, b := range sampleShelfTitles {
+		shelfBooks = append(shelfBooks, BookshelfBook{
+			BookID:     fmt.Sprintf("sb-%d", i+1),
+			Title:      b.title,
+			ReadTime:   b.readH * 3600,
+			RecentTime: now.Unix() - int64(i)*3600*6,
+			Pinned:     b.pinned,
+		})
+	}
+	store.SetBookshelfCache(BookshelfCache{
+		ShelfBooks:     shelfBooks,
+		RecommendBooks: shelfBooks,
+		UpdatedAt:      now.Unix(),
+	})
 	return store
 }

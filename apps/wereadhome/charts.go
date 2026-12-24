@@ -946,12 +946,22 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 	}
 
 	var placed []image.Rectangle
+	placedByText := make(map[string][]image.Point, len(primary))
+	minSameDist := float64(minInt(cloudRect.Dx(), cloudRect.Dy())) * 0.28
 	padX, padY := 10, 6
 	innerBounds := image.Rect(cloudRect.Min.X+8, cloudRect.Min.Y+6, cloudRect.Max.X-8, cloudRect.Max.Y-6)
 
 	overlaps := func(r image.Rectangle) bool {
 		for _, p := range placed {
 			if r.Overlaps(p) {
+				return true
+			}
+		}
+		return false
+	}
+	tooCloseToSame := func(text string, x, y int) bool {
+		for _, pt := range placedByText[text] {
+			if math.Hypot(float64(x-pt.X), float64(y-pt.Y)) < minSameDist {
 				return true
 			}
 		}
@@ -985,12 +995,16 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			if !box.In(innerBounds) {
 				continue
 			}
+			if wd.echo && tooCloseToSame(wd.text, px+tw/2, py+th/2) {
+				continue
+			}
 			padded := image.Rect(px-padX, py-padY, px+tw+padX, py+th+padY)
 			if overlaps(padded) {
 				continue
 			}
 			c.DrawText(face, wd.text, px, py, wd.gray, wd.bold)
 			placed = append(placed, padded)
+			placedByText[wd.text] = append(placedByText[wd.text], image.Pt(px+tw/2, py+th/2))
 			break
 		}
 	}

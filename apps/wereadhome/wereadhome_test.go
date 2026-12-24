@@ -937,3 +937,142 @@ func TestHeatmapPanelOptionsPersistAndRender(t *testing.T) {
 		t.Fatalf("heatmap toggle variants should render differently")
 	}
 }
+
+func TestPreviewTemplateCyclingAndToolbar(t *testing.T) {
+	if got := cyclePreviewTemplate(TplOneAuto, 1); got != TplOneHeatmap {
+		t.Fatalf("expected %s, got %s", TplOneHeatmap, got)
+	}
+	if got := cyclePreviewTemplate(TplOneAuto, -1); got != TplBookCover {
+		t.Fatalf("expected wrap-around to %s, got %s", TplBookCover, got)
+	}
+	if got := cyclePreviewTemplate(TplBookCover, 1); got != TplOneAuto {
+		t.Fatalf("expected wrap-around to %s, got %s", TplOneAuto, got)
+	}
+
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	store := NewWeReadStore("")
+	// Same template as config -> preview:next + close_preview (no preview:apply).
+	layoutSame := RenderDashboard(fb, 1072, 1448, store, screensaver.Status{}, UIState{
+		ShowPreview: true,
+		PreviewTpl:  store.Config().Template,
+		Now:         time.Now(),
+	})
+	actionsSame := map[string]bool{}
+	for _, h := range layoutSame.Hits {
+		actionsSame[h.Action] = true
+	}
+	if !actionsSame["preview:next"] || !actionsSame["close_preview"] || actionsSame["preview:apply"] {
+		t.Fatalf("unexpected preview hits for active template: %v", actionsSame)
+	}
+
+	// Browsing a different template -> preview:apply appears too, and all hits stay in bounds.
+	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}} {
+		layoutDiff := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, UIState{
+			ShowPreview: true,
+			PreviewTpl:  TplDataPoster,
+			Now:         time.Now(),
+		})
+		actionsDiff := map[string]bool{}
+		for _, h := range layoutDiff.Hits {
+			actionsDiff[h.Action] = true
+			if h.Rect.Min.X < 0 || h.Rect.Min.Y < 0 || h.Rect.Max.X > dim[0] || h.Rect.Max.Y > dim[1] {
+				t.Fatalf("preview hit %q (%v) overflows %dx%d", h.Action, h.Rect, dim[0], dim[1])
+			}
+		}
+		if !actionsDiff["preview:next"] || !actionsDiff["close_preview"] || !actionsDiff["preview:apply"] {
+			t.Fatalf("expected preview:apply when previewing non-active template on %dx%d, got %v", dim[0], dim[1], actionsDiff)
+		}
+	}
+}
+
+func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	if err := store.SetAPIKey("wrk-shelf-key"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var sawRecommendContext bool
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["api_name"] {
+		case "/shelf/sync":
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
+				`{"bookId":"s1","title":"三体","author":"刘慈欣","readUpdateTime":200,"isTop":1,"secret":0},` +
+				`{"bookId":"s2","title":"私密日记","author":"匿名","readUpdateTime":300,"secret":1},` +
+				`{"bookId":"s3","title":"百年孤独","author":"马尔克斯","readUpdateTime":150,"secret":0}]}`))
+		case "/book/recommend":
+			if ctxStr, _ := body["context"].(string); strings.TrimSpace(ctxStr) != "" {
+				sawRecommendContext = true
+			}
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
+				`{"bookId":"r1","title":"悉达多","author":"黑塞"},` +
+				`{"bookId":"r2","title":"Sapiens","author":"Yuval Noah Harari"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":3600,"readDays":2}`))
+		}
+	}))
+
+	store.mu.RLock()
+	gen := store.clearGen
+	store.mu.RUnlock()
+	store.syncBookshelf(context.Background(), store.client, "wrk-shelf-key", gen, true)
+
+	if !sawRecommendContext {
+		t.Fatalf("expected /book/recommend to send required top-level context")
+	}
+	mine := store.BookshelfBooks(ShelfSourceMine)
+	if len(mine) != 2 {
+		t.Fatalf("expected 2 non-secret shelf books, got %+v", mine)
+	}
+	for _, b := range mine {
+		if b.Title == "私密日记" {
+			t.Fatalf("secret==1 private book leaked into bookshelf cache")
+		}
+	}
+	recs := store.BookshelfBooks(ShelfSourceRecommend)
+	if len(recs) != 2 || recs[0].Title != "悉达多" {
+		t.Fatalf("unexpected recommend books: %+v", recs)
+	}
+
+	// Reload from disk preserves bookshelf_cache.json; ClearCredentialsAndCache removes it.
+	reloaded := NewWeReadStore(dir)
+	if len(reloaded.BookshelfBooks(ShelfSourceMine)) != 2 {
+		t.Fatalf("bookshelf_cache.json not reloaded from disk")
+	}
+	if err := store.ClearCredentialsAndCache(); err != nil {
+		t.Fatalf("ClearCredentialsAndCache: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bookshelf_cache.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected bookshelf_cache.json removed on clear, err=%v", err)
+	}
+
+	// Verify both ONE bookshelf and full-screen bookshelf poster render cleanly.
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	sample := buildSampleStore(now)
+	for _, tpl := range []string{TplOneBookshelf, TplBookshelfPoster} {
+		cfg := sample.Config()
+		cfg.Template = tpl
+		img := RenderWallpaper(fb, WallpaperData{
+			Now:        now,
+			Config:     cfg,
+			PeriodStat: sample.GetStat(ModeMonthly, 0),
+			AnnualStat: sample.GetStat(ModeAnnually, 0),
+			Quote:      sample.SelectQuote(now, 0),
+			ShelfBooks: sample.BookshelfBooks(ShelfSourceMine),
+		}, 1072, 1448)
+		if img == nil || img.Bounds().Dx() != 1072 || img.Bounds().Dy() != 1448 {
+			t.Fatalf("unexpected render result for %s", tpl)
+		}
+	}
+}
