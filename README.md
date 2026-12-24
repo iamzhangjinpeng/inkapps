@@ -146,15 +146,15 @@ inkapps/
 - **官方 Skill 只读接入**：通过微信读书官方 Agent Gateway 与个人 `WEREAD_API_KEY` 只读获取阅读统计、个人划线与想法、个人书架（`/shelf/sync`，自动过滤私密书籍/专辑）及「为你推荐」书单（`/book/recommend`，仅当用户主动选择该来源时调用，携带规范 `context`）；非微信读书官方应用，不抓取 Cookie、不逆向登录态、不访问 Skill 之外的接口。
 - **配置与首次使用流程**：Kindle 上生成二维码，手机扫码粘贴并校验 Key；配置期间暂停空闲退出，手机端长时间无操作自动关闭本地服务，保存后自动关页并开始同步。支持无 Key 时先看本地示例锁屏预览；未配置且无缓存时不会直接开启空白锁屏，同步完成后自动继续开启。
 - **5 页阅读看板**：总览 KPI、年度 53×7 灰度热力图、24 小时阅读节律玫瑰图、偏好作者词云与最久阅读排行、个人笔记/划线回顾；支持本周/本月/本年/总计及历史周期翻页，并显示上次同步时间、同步失败或 Key 失效状态。
-- **9 套锁屏模板与预设**：ONE 日历风（自动轮换 / 年度热力 / 周期柱图 / 24h 时钟 / 作者词云 / 我的书架）、满屏书架、纯数据海报、最久阅读封面；书架模板支持「我的书架 / 为你推荐」数据源切换，年度热力支持独立关闭指标卡与月度分布；设置页提供「ONE 日历风 / 纯数据海报 / 最久阅读封面」一键预设与高级设置分层，支持海报框 / 留白卡 / 全屏、圆角 / 直角、高对比 / 经典灰、锁屏统计周期、划线刷新与来源筛选，并可全屏实时预览锁屏、左右滑动切换模板并一键应用。
+- **9 套锁屏模板与所见即所得交互**：对齐 `onepage` / `danxiangli` 交互体验，打开即全屏锁屏实时预览（左上角退出、右上角菜单、左右滑动直接切模板），改完设置关菜单即见最新效果；包含 ONE 日历风（自动轮换 / 年度热力 / 周期柱图 / 24h 时钟 / 作者词云 / 我的书架）、满屏书架、纯数据海报、最久阅读封面；书架模板支持「我的书架 / 为你推荐」数据源切换，年度热力支持独立关闭指标卡与月度分布；设置面板取消「高级设置」折叠层，采用大号触控按钮并按当前锁屏类型动态过滤只显示相关选项。
 - **本地句库筛选**：笔记页支持收藏句子、隐藏不想再看到的句子、恢复隐藏句，以及设置里开启「仅收藏轮换」；所有筛选仅保存在本地，不增加微信读书接口请求。
 - **缓存优先与隐私安全**：锁屏守护进程先立即用本地缓存出图，再在同步周期内后台静默刷新（当前模板优先；慢网时分两段短超时续传，避免书架/推荐被统计与划线同步饿死），断网或慢 Wi-Fi 不拖慢锁屏；API Key 与缓存保存在 `inkapps/wereadhome/`，配置网页仅绑定当前局域网 IP，带 Host/Origin 校验与一次性 CSRF 令牌；设置里可一键清除 Key 与全部本地缓存。
 
-| 统计看板总览 | 锁屏实时预览 | 设置与一键预设 |
+| 统计看板总览 | 锁屏实时预览 | ONE 设置（按类型过滤） |
 | :---: | :---: | :---: |
-| <img src="docs/images/wereadhome-overview.png" width="200" alt="WeRead Home 统计看板总览" /> | <img src="docs/images/wereadhome-preview.png" width="200" alt="WeRead Home 锁屏实时预览" /> | <img src="docs/images/wereadhome-settings.png" width="200" alt="WeRead Home 设置面板" /> |
-| **锁屏 ONE·我的书架** | **满屏书架** | **高级设置** |
-| <img src="docs/images/wereadhome-bookshelf-one.png" width="200" alt="WeRead Home 锁屏 ONE 我的书架" /> | <img src="docs/images/wereadhome-bookshelf-poster.png" width="200" alt="WeRead Home 满屏书架锁屏" /> | <img src="docs/images/wereadhome-settings-advanced.png" width="200" alt="WeRead Home 高级设置" /> |
+| <img src="docs/images/wereadhome-overview.png" width="200" alt="WeRead Home 统计看板总览" /> | <img src="docs/images/wereadhome-preview.png" width="200" alt="WeRead Home 锁屏实时预览" /> | <img src="docs/images/wereadhome-settings.png" width="200" alt="WeRead Home ONE 设置面板" /> |
+| **锁屏 ONE·我的书架** | **满屏书架** | **满屏书架设置** |
+| <img src="docs/images/wereadhome-bookshelf-one.png" width="200" alt="WeRead Home 锁屏 ONE 我的书架" /> | <img src="docs/images/wereadhome-bookshelf-poster.png" width="200" alt="WeRead Home 满屏书架锁屏" /> | <img src="docs/images/wereadhome-settings-bookshelf.png" width="200" alt="WeRead Home 满屏书架设置" /> |
 
 ## 安装与更新
 

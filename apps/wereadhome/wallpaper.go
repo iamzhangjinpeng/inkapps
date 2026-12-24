@@ -428,14 +428,12 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 	cw := w - 2*pad
 	cy := pad
 
-	// Header
-	brandFace := mustFace(fb, ui.FontSans, clampInt(w/26, 28, 42))
-	dateFace := mustFace(fb, ui.FontSans, clampInt(w/46, 16, 24))
-	c.DrawText(brandFace, "WeRead Home", pad, cy, 0x08, 1)
-	dateStr := fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
-	dw := ui.MeasureString(dateFace, dateStr)
-	c.DrawText(dateFace, dateStr, w-pad-dw, cy+10, 0x55, 0)
-	cy += brandFace.Metrics().Height.Ceil() + 14
+	// Centered header so top-left/right preview badges never overlap title or date.
+	brandFace := mustFace(fb, ui.FontSans, clampInt(w/30, 26, 36))
+	brand := "WeRead Home"
+	bw := ui.MeasureString(brandFace, brand)
+	c.DrawText(brandFace, brand, (w-bw)/2, cy, 0x08, 1)
+	cy += brandFace.Metrics().Height.Ceil() + 18
 	c.DrawHLine(pad, cy, cw, 2, 0x11)
 	cy += 24
 
@@ -520,7 +518,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 
 	// Footer
 	footFace := mustFace(fb, ui.FontSans, 16)
-	foot := "WEREAD HOME · 微信读书官方 Skill 驱动"
+	foot := fmt.Sprintf("%s · %s  ·  WEREAD HOME", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
 	fw := ui.MeasureString(footFace, foot)
 	c.DrawText(footFace, foot, (w-fw)/2, h-pad-18, 0x77, 0)
 	return c.Img

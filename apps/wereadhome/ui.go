@@ -37,21 +37,19 @@ type ScreenLayout struct {
 
 // UIState holds transient UI navigation and overlay states.
 type UIState struct {
-	Tab          int
-	Mode         string
-	BaseTime     int64 // 0 = current period
-	QuoteIdx     int
-	ShowMenu     bool
-	ShowAdvanced bool
-	ShowQR       bool
-	QRURL        string
-	ShowPreview  bool
-	PreviewTpl   string
-	Notice       string
-	Syncing      bool
-	SyncErr      bool
-	AuthFailed   bool
-	Now          time.Time
+	ShowDashboard bool // false = full-screen lockscreen preview home (default); true = 5-tab reading dashboard
+	Tab           int
+	Mode          string
+	BaseTime      int64 // 0 = current period
+	QuoteIdx      int
+	ShowMenu      bool
+	ShowQR        bool
+	QRURL         string
+	Notice        string
+	Syncing       bool
+	SyncErr       bool
+	AuthFailed    bool
+	Now           time.Time
 }
 
 var previewTemplateOrder = []string{
@@ -117,15 +115,13 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	pad := roundInt(float64(w) * 0.045)
 	cw := w - 2*pad
 
-	// Lockscreen full-screen preview (uses real cache, or bundled sample data before setup).
-	if st.ShowPreview {
+	// Default home view (matching sibling screensaver apps like onepage/danxiangli):
+	// full-screen live lockscreen preview with top-left close badge and top-right menu badge.
+	if !st.ShowDashboard {
 		pstore := store
 		userCfg := store.Config()
-		previewTpl := st.PreviewTpl
-		if previewTpl == "" {
-			previewTpl = userCfg.Template
-		}
-		if !store.HasCachedData() {
+		isSample := !store.HasCachedData()
+		if isSample {
 			pstore = buildSampleStore(st.Now)
 			_ = pstore.UpdateConfig(func(c *AppConfig) {
 				sampleKey := c.APIKey
@@ -136,40 +132,61 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 			})
 		}
 		wpData := wallpaperDataFor(pstore, st.Now, pstore.Config().SleepSeq+1)
-		wpData.Config.Template = previewTpl
 		c.Img = RenderWallpaper(fb, wpData, w, h)
 
-		pf := mustFace(fb, ui.FontSans, clampInt(w/54, 17, 20))
-		bh := 46
-		by := 22
-
-		// Top-left pill: tap (or swipe left/right) to cycle templates right inside preview.
-		tplLbl := templateLabelCN(previewTpl) + " >"
-		tplW := clampInt(ui.MeasureString(pf, tplLbl)+32, 160, minInt(270, w/2-40))
-		tplX := 22
-		c.FillRoundedRect(tplX-4, by-4, tplW+8, bh+8, 12, 0xFF)
-		c.StrokeRoundedRect(tplX, by, tplW, bh, 10, 2, 0x22, 0xFF)
-		tplDraw := truncateToWidth(pf, tplLbl, tplW-16)
-		c.DrawText(pf, tplDraw, tplX+(tplW-ui.MeasureString(pf, tplDraw))/2, by+(bh-pf.Metrics().Height.Ceil())/2, 0x11, 1)
-		layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(tplX, by, tplX+tplW, by+bh), Action: "preview:next"})
-
-		// Top-right pills: exit preview (+ one-tap apply when browsing another template).
-		closeW := clampInt(ui.MeasureString(pf, "退出预览")+32, 112, 140)
-		closeX := w - closeW - 22
-		c.FillRoundedRect(closeX-4, by-4, closeW+8, bh+8, 12, 0xFF)
-		c.StrokeRoundedRect(closeX, by, closeW, bh, 10, 2, 0x22, 0xFF)
-		c.DrawText(pf, "退出预览", closeX+(closeW-ui.MeasureString(pf, "退出预览"))/2, by+(bh-pf.Metrics().Height.Ceil())/2, 0x11, 1)
-		layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(closeX, by, closeX+closeW, by+bh), Action: "close_preview"})
-
-		if previewTpl != userCfg.Template {
-			applyW := clampInt(ui.MeasureString(pf, "应用模板")+32, 112, 140)
-			applyX := closeX - applyW - 12
-			if applyX > tplX+tplW+12 {
-				c.FillRoundedRect(applyX-4, by-4, applyW+8, bh+8, 12, 0xFF)
-				c.FillRoundedRect(applyX, by, applyW, bh, 10, 0x11)
-				c.DrawText(pf, "应用模板", applyX+(applyW-ui.MeasureString(pf, "应用模板"))/2, by+(bh-pf.Metrics().Height.Ceil())/2, 0xFF, 1)
-				layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(applyX, by, applyX+applyW, by+bh), Action: "preview:apply"})
+		// Match onepage/danxiangli badge geometry: top-left exit, top-right menu.
+		scale := func(dp int) int {
+			v := roundInt(float64(dp) * float64(minInt(w, h)) / 480.0)
+			if v < 1 && dp > 0 {
+				return 1
 			}
+			return v
+		}
+		badgeSz := scale(36)
+		margin := scale(18)
+		padHit := scale(20)
+		exitX, exitY := margin, margin
+		menuX, menuY := w-margin-badgeSz, margin
+
+		c.DrawCloseBadge(exitX, exitY, badgeSz)
+		c.DrawMenuBadge(menuX, menuY, badgeSz)
+
+		screenBounds := image.Rect(0, 0, w, h)
+		layout.Hits = append(layout.Hits,
+			HitTarget{Rect: image.Rect(exitX-padHit, exitY-padHit, exitX+badgeSz+padHit, exitY+badgeSz+padHit).Intersect(screenBounds), Action: "exit"},
+			HitTarget{Rect: image.Rect(menuX-padHit, menuY-padHit, menuX+badgeSz+padHit, menuY+badgeSz+padHit).Intersect(screenBounds), Action: "open_menu"},
+		)
+
+		// First-run setup CTA pill at bottom when no API Key and no cache exist yet.
+		if !store.HasAPIKey() && isSample && !st.ShowMenu && !st.ShowQR {
+			ctaW := minInt(w-80, 440)
+			ctaH := 64
+			ctaX := (w - ctaW) / 2
+			ctaY := h - ctaH - 28
+			// Cover the underlying sample footer cleanly with the canvas backdrop so no text peeks out.
+			backdropGray := wpPaletteFor(userCfg.Contrast).canvas
+			c.FillRect(0, ctaY-22, w, h-(ctaY-22), backdropGray)
+			c.FillRoundedRect(ctaX, ctaY, ctaW, ctaH, 14, 0x11)
+			cf := mustFace(fb, ui.FontSans, 22)
+			lbl := "扫码配置微信读书 API Key"
+			c.DrawText(cf, lbl, ctaX+(ctaW-ui.MeasureString(cf, lbl))/2, ctaY+(ctaH-cf.Metrics().Height.Ceil())/2, 0xFF, 1)
+			layout.Hits = append(layout.Hits, HitTarget{Rect: image.Rect(ctaX, ctaY, ctaX+ctaW, ctaY+ctaH), Action: "open_qr"})
+		} else if st.Notice != "" && !st.ShowMenu && !st.ShowQR {
+			nf := mustFace(fb, ui.FontSans, 19)
+			msg := truncateToWidth(nf, st.Notice, w-120)
+			nw := clampInt(ui.MeasureString(nf, msg)+40, 200, w-80)
+			nh := 48
+			nx := (w - nw) / 2
+			ny := h - nh - 28
+			c.FillRoundedRect(nx-2, ny-2, nw+4, nh+4, 14, 0xFF)
+			c.StrokeRoundedRect(nx, ny, nw, nh, 12, 2, 0x22, 0xFA)
+			c.DrawText(nf, msg, nx+(nw-ui.MeasureString(nf, msg))/2, ny+(nh-nf.Metrics().Height.Ceil())/2, 0x11, 0)
+		}
+
+		if st.ShowQR {
+			layout.Hits = renderQROverlay(c, fb, w, h, st.QRURL, store.MaskedAPIKey())
+		} else if st.ShowMenu {
+			layout.Hits = renderSettingsOverlay(c, fb, w, h, store, status, st)
 		}
 		return layout
 	}
@@ -187,17 +204,17 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	// Period segmented pill tabs on right (hidden during first-run onboarding).
 	if !onboarding {
 		modes := []string{ModeWeekly, ModeMonthly, ModeAnnually, ModeOverall}
-		segW := 320
-		segH := 48
+		segW := minInt(360, w/2-pad)
+		segH := 56
 		segX := w - pad - segW
 		segY := (topH - segH) / 2
-		c.StrokeRoundedRect(segX, segY, segW, segH, 24, 2, 0x22, 0xFF)
+		c.StrokeRoundedRect(segX, segY, segW, segH, 28, 2, 0x22, 0xFF)
 		tabW := segW / 4
-		segFace := mustFace(fb, ui.FontSans, 19)
+		segFace := mustFace(fb, ui.FontSans, 21)
 		for i, m := range modes {
 			tx := segX + i*tabW
 			if m == st.Mode {
-				c.FillRoundedRect(tx+3, segY+3, tabW-6, segH-6, 21, 0x11)
+				c.FillRoundedRect(tx+3, segY+3, tabW-6, segH-6, 25, 0x11)
 				lbl := ModeLabelCN(m)
 				lw := ui.MeasureString(segFace, lbl)
 				c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0xFF, 1)
@@ -207,7 +224,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 				c.DrawText(segFace, lbl, tx+(tabW-lw)/2, segY+(segH-segFace.Metrics().Height.Ceil())/2, 0x22, 0)
 			}
 			layout.Hits = append(layout.Hits, HitTarget{
-				Rect:   image.Rect(tx, segY-6, tx+tabW, segY+segH+6),
+				Rect:   image.Rect(tx, segY-8, tx+tabW, segY+segH+8),
 				Action: "mode:" + m,
 			})
 		}
@@ -215,31 +232,31 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	c.DrawHLine(pad, topH, cw, 2, 0x22)
 
 	// 2. Period Stepper Sub-bar (< 2026年12月 >) + Notice pill
-	subY := topH + 14
-	subH := 48
+	subY := topH + 12
+	subH := 54
 	if onboarding {
 		pFace := mustFace(fb, ui.FontSans, 20)
 		lbl := "配置 API Key 后可按本周 / 本月 / 本年 / 总计查看阅读统计"
 		c.DrawText(pFace, lbl, (w-ui.MeasureString(pFace, lbl))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x66, 0)
 	} else if st.Mode != ModeOverall {
 		pLabel := formatPeriodLabel(st.Mode, st.BaseTime, st.Now)
-		pFace := mustFace(fb, ui.FontSans, 22)
+		pFace := mustFace(fb, ui.FontSans, 23)
 		pw := ui.MeasureString(pFace, pLabel)
 		cx := w / 2
 		c.DrawText(pFace, pLabel, cx-pw/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x11, 1)
 
-		prevRect := image.Rect(cx-pw/2-68, subY, cx-pw/2-12, subY+subH)
-		nextRect := image.Rect(cx+pw/2+12, subY, cx+pw/2+68, subY+subH)
-		c.DrawText(pFace, "<", prevRect.Min.X+20, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0x22, 1)
+		prevRect := image.Rect(cx-pw/2-92, subY, cx-pw/2-12, subY+subH)
+		nextRect := image.Rect(cx+pw/2+12, subY, cx+pw/2+92, subY+subH)
+		c.DrawText(pFace, "<", prevRect.Min.X+(prevRect.Dx()-ui.MeasureString(pFace, "<"))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0x22, 1)
 		layout.Hits = append(layout.Hits, HitTarget{Rect: prevRect, Action: "period:prev"})
 		if st.BaseTime > 0 {
-			c.DrawText(pFace, ">", nextRect.Min.X+20, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0x22, 1)
+			c.DrawText(pFace, ">", nextRect.Min.X+(nextRect.Dx()-ui.MeasureString(pFace, ">"))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0x22, 1)
 			layout.Hits = append(layout.Hits, HitTarget{Rect: nextRect, Action: "period:next"})
 		} else {
-			c.DrawText(pFace, ">", nextRect.Min.X+20, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0xCC, 0)
+			c.DrawText(pFace, ">", nextRect.Min.X+(nextRect.Dx()-ui.MeasureString(pFace, ">"))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2-1, 0xCC, 0)
 		}
 	} else {
-		pFace := mustFace(fb, ui.FontSans, 22)
+		pFace := mustFace(fb, ui.FontSans, 23)
 		lbl := "全部历史阅读总览"
 		c.DrawText(pFace, lbl, (w-ui.MeasureString(pFace, lbl))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x11, 1)
 	}
@@ -252,7 +269,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	}
 
 	// Bottom navigation bar geometry
-	botH := 92
+	botH := 104
 	botY := h - botH
 	c.DrawHLine(0, botY, w, 2, 0x22)
 
@@ -299,15 +316,18 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	}
 
 	// 4. Bottom Navigation Tabs + Action Buttons (菜单 / 刷新 / 退出)
-	btnH := 52
+	btnH := 62
 	btnY := botY + (botH-btnH)/2
-	exitW, menuW, syncW := 86, 86, 86
+	exitW, menuW, syncW := 100, 100, 100
+	if w < 860 {
+		exitW, menuW, syncW = 86, 86, 86
+	}
 	gapBtn := 10
 	rightStart := w - pad - exitW - menuW - syncW - 2*gapBtn
 
 	tabsAreaW := rightStart - pad - 16
 	oneTabW := tabsAreaW / 5
-	navFace := mustFace(fb, ui.FontSans, 22)
+	navFace := mustFace(fb, ui.FontSans, clampInt(w/44, 20, 24))
 	for i, lbl := range tabLabels {
 		tx := pad + i*oneTabW
 		lw := ui.MeasureString(navFace, lbl)
@@ -325,13 +345,13 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		})
 	}
 
-	btnFace := mustFace(fb, ui.FontSans, 20)
+	btnFace := mustFace(fb, ui.FontSans, clampInt(w/48, 19, 22))
 	drawNavBtn := func(x, bw int, label, action string, active bool) {
 		if active {
-			c.FillRoundedRect(x, btnY, bw, btnH, 10, 0x18)
+			c.FillRoundedRect(x, btnY, bw, btnH, 12, 0x18)
 			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, btnY+(btnH-btnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
 		} else {
-			c.StrokeRoundedRect(x, btnY, bw, btnH, 10, 2, 0x33, 0xFF)
+			c.StrokeRoundedRect(x, btnY, bw, btnH, 12, 2, 0x33, 0xFF)
 			c.DrawText(btnFace, label, x+(bw-ui.MeasureString(btnFace, label))/2, btnY+(btnH-btnFace.Metrics().Height.Ceil())/2, 0x18, 0)
 		}
 		layout.Hits = append(layout.Hits, HitTarget{
@@ -339,7 +359,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 			Action: action,
 		})
 	}
-	drawNavBtn(rightStart, syncW, "刷新", "sync", st.Syncing)
+	drawNavBtn(rightStart, syncW, "锁屏", "close_dashboard", false)
 	drawNavBtn(rightStart+syncW+gapBtn, menuW, "菜单", "open_menu", st.ShowMenu)
 	drawNavBtn(rightStart+syncW+menuW+2*gapBtn, exitW, "退出", "exit", false)
 
@@ -710,9 +730,9 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	}
 
 	cardTop := y0 + 84
-	btnH := 56
-	rowGap := 12
-	reserve := 2*btnH + rowGap + 22
+	btnH := 66
+	rowGap := 14
+	reserve := 2*btnH + rowGap + 24
 	cardBot := y0 + h - reserve
 	cardRect := image.Rect(x0, cardTop, x0+w, cardBot)
 	c.StrokeRoundedRect(cardRect.Min.X, cardRect.Min.Y, cardRect.Dx(), cardRect.Dy(), 18, 2, 0x22, 0xFA)
@@ -766,7 +786,7 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	by := cardBot + 18
 	gap := 18
 	halfW := (w - gap) / 2
-	btnFace := mustFace(fb, ui.FontSans, 21)
+	btnFace := mustFace(fb, ui.FontSans, 23)
 	drawBtn := func(x, y, bw int, label, action string, primary, selected bool) {
 		lbl := truncateToWidth(btnFace, label, bw-16)
 		if primary {
@@ -801,53 +821,284 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	drawBtn(x0+halfW+gap, by2, halfW, "隐藏此句（不再轮换）", "quote:hide", false, false)
 }
 
+func isOneTemplate(tpl string) bool {
+	switch tpl {
+	case TplOneAuto, TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf:
+		return true
+	default:
+		return false
+	}
+}
+
+type settingsOpt struct {
+	lbl, act string
+	sel      bool
+}
+
+type settingsRow struct {
+	label      string
+	splitAfter int
+	opts       []settingsOpt
+}
+
 func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status, st UIState) []HitTarget {
 	var hits []HitTarget
 	cfg := store.Config()
-	expanded := st.ShowAdvanced
+	isOne := isOneTemplate(cfg.Template)
 
-	mw := minInt(w-84, 860)
-	mh := minInt(h-160, 440)
-	pad := 36
-	topPad := 30
-	hdrStep := 52
-	bannerH := 44
-	bannerStep := 58
-	labelGap := 32
-	bh := 50
-	rowGap := 20
-	subGap := 10
-	tPx, sPx, bPx := 28, 19, 19
+	// Build only the options relevant to the currently selected lockscreen type,
+	// so every button can stay large, uncrowded, and easy to tap on e-ink.
+	var rows []settingsRow
 
-	if expanded {
-		mh = minInt(h-110, 1280)
-		if h < 1260 {
-			mw = minInt(w-48, 860)
-			mh = minInt(h-48, 1280)
-			pad = 24
-			if mh < 820 {
-				topPad = 12
-				hdrStep = 36
-				bannerH = 30
-				bannerStep = 34
-				labelGap = 18
-				bh = 30
-				rowGap = 4
-				subGap = 3
-				tPx, sPx, bPx = 22, 15, 15
-			} else {
-				topPad = 20
-				hdrStep = 44
-				bannerH = 36
-				bannerStep = 46
-				labelGap = 24
-				bh = 38
-				rowGap = 10
-				subGap = 4
-				tPx, sPx, bPx = 24, 17, 17
-			}
-		}
+	viewLbl, viewAct := "数据看板", "open_dashboard"
+	if st.ShowDashboard {
+		viewLbl, viewAct = "锁屏预览", "close_dashboard"
 	}
+	rows = append(rows, settingsRow{
+		label:      "锁屏开关",
+		splitAfter: 2,
+		opts: []settingsOpt{
+			{"开启锁屏", "ss:enable", status.IsCurrentOwner(appID)},
+			{"恢复原生", "ss:disable", !status.IsCurrentOwner(appID)},
+			{viewLbl, viewAct, false},
+		},
+	})
+
+	rows = append(rows, settingsRow{
+		label: "锁屏类型",
+		opts: []settingsOpt{
+			{"ONE 日历", "tpl:one_group", isOne},
+			{"满屏书架", "tpl:" + TplBookshelfPoster, cfg.Template == TplBookshelfPoster},
+			{"数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
+			{"阅读封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
+		},
+	})
+
+	switch {
+	case isOne:
+		rows = append(rows, settingsRow{
+			label: "ONE 展示内容",
+			opts: []settingsOpt{
+				{"自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
+				{"年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
+				{"周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
+			},
+		})
+		rows = append(rows, settingsRow{
+			label: "",
+			opts: []settingsOpt{
+				{"24h 时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
+				{"作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
+				{"我的书架", "tpl:" + TplOneBookshelf, cfg.Template == TplOneBookshelf},
+			},
+		})
+
+		// Show only the sub-option that actually applies to the selected ONE chart.
+		switch cfg.Template {
+		case TplOneHeatmap:
+			kpiLbl := "指标卡：开"
+			if cfg.HeatmapHideKPI {
+				kpiLbl = "指标卡：关"
+			}
+			barLbl := "月度分布：开"
+			if cfg.HeatmapHideBar {
+				barLbl = "月度分布：关"
+			}
+			rows = append(rows, settingsRow{
+				label: "年度热力附加内容",
+				opts: []settingsOpt{
+					{kpiLbl, "heatkpi:toggle", !cfg.HeatmapHideKPI},
+					{barLbl, "heatbar:toggle", !cfg.HeatmapHideBar},
+				},
+			})
+		case TplOneBookshelf:
+			rows = append(rows, settingsRow{
+				label: "书架来源",
+				opts: []settingsOpt{
+					{"我的书架", "shelfsrc:" + ShelfSourceMine, cfg.BookshelfSource == ShelfSourceMine},
+					{"为你推荐", "shelfsrc:" + ShelfSourceRecommend, cfg.BookshelfSource == ShelfSourceRecommend},
+				},
+			})
+		default:
+			rows = append(rows, settingsRow{
+				label: "统计周期",
+				opts: []settingsOpt{
+					{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
+					{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
+					{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
+					{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
+				},
+			})
+		}
+
+		rows = append(rows, settingsRow{
+			label:      "外框与圆角",
+			splitAfter: 3,
+			opts: []settingsOpt{
+				{"海报框", "frame:" + FramePoster, cfg.Frame == FramePoster},
+				{"留白卡", "frame:" + FrameCard, cfg.Frame == FrameCard},
+				{"全屏", "frame:" + FrameFullscreen, cfg.Frame == FrameFullscreen},
+				{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
+				{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
+			},
+		})
+
+		rows = append(rows, settingsRow{
+			label:      "底部金句",
+			splitAfter: 2,
+			opts: []settingsOpt{
+				{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
+				{"每次随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
+				{"划线+想法", "qsrc:" + QuoteSourceAll, cfg.QuoteSource == QuoteSourceAll},
+				{"仅想法", "qsrc:" + QuoteSourceThought, cfg.QuoteSource == QuoteSourceThought},
+				{"仅摘要", "qsrc:" + QuoteSourceSummary, cfg.QuoteSource == QuoteSourceSummary},
+			},
+		})
+
+		rows = append(rows, settingsRow{
+			label:      "句库与对比度",
+			splitAfter: 2,
+			opts: []settingsOpt{
+				{"全部句库", "favscope:all", !cfg.FavoritesOnly},
+				{"仅收藏", "favscope:only", cfg.FavoritesOnly},
+				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
+				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
+			},
+		})
+
+	case cfg.Template == TplBookshelfPoster:
+		rows = append(rows, settingsRow{
+			label: "书架来源",
+			opts: []settingsOpt{
+				{"我的书架", "shelfsrc:" + ShelfSourceMine, cfg.BookshelfSource == ShelfSourceMine},
+				{"为你推荐", "shelfsrc:" + ShelfSourceRecommend, cfg.BookshelfSource == ShelfSourceRecommend},
+			},
+		})
+		rows = append(rows, settingsRow{
+			label: "画面对比度",
+			opts: []settingsOpt{
+				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
+				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
+			},
+		})
+
+	case cfg.Template == TplDataPoster:
+		rows = append(rows, settingsRow{
+			label: "统计周期",
+			opts: []settingsOpt{
+				{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
+				{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
+				{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
+				{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
+			},
+		})
+
+	case cfg.Template == TplBookCover:
+		rows = append(rows, settingsRow{
+			label: "统计周期",
+			opts: []settingsOpt{
+				{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
+				{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
+				{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
+				{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
+			},
+		})
+		rows = append(rows, settingsRow{
+			label:      "圆角与对比度",
+			splitAfter: 2,
+			opts: []settingsOpt{
+				{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
+				{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
+				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
+				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
+			},
+		})
+		rows = append(rows, settingsRow{
+			label:      "底部金句",
+			splitAfter: 2,
+			opts: []settingsOpt{
+				{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
+				{"每次随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
+				{"全部句库", "favscope:all", !cfg.FavoritesOnly},
+				{"仅收藏", "favscope:only", cfg.FavoritesOnly},
+			},
+		})
+	}
+
+	keyLabel := "扫码配 Key"
+	if store.HasAPIKey() {
+		keyLabel = "更新 Key"
+	}
+	rows = append(rows, settingsRow{
+		label: "账号与数据",
+		opts: []settingsOpt{
+			{"立即同步", "sync", false},
+			{keyLabel, "open_qr", false},
+			{"清除缓存", "clear_all", false},
+		},
+	})
+
+	// Choose generous touch button sizing that adapts smoothly to both KPW4 (1072x1448)
+	// and smaller Kindles (758x1024 / 600x800).
+	mw := minInt(w-56, 920)
+	pad := 34
+	topPad := 28
+	hdrStep := 58
+	bannerH := 48
+	bannerStep := 62
+	labelGap := 32
+	bh := 62
+	rowGap := 20
+	subGap := 8
+	tPx, sPx, bPx := 28, 20, 22
+
+	calcHeight := func(topP, hdrS, banS, lblG, btnH, rowG, subG int) int {
+		total := topP + hdrS + banS + topP - 8
+		for _, r := range rows {
+			if r.label != "" {
+				total += lblG
+			} else {
+				total -= subG
+			}
+			total += btnH + rowG
+		}
+		return total - rowG
+	}
+
+	maxMH := h - 48
+	mh := calcHeight(topPad, hdrStep, bannerStep, labelGap, bh, rowGap, subGap)
+	if mh > maxMH {
+		// Compact tier 1 (e.g. 758x1024 or 9-row ONE sheet on medium screens).
+		mw = minInt(w-40, 900)
+		pad = 24
+		topPad = 20
+		hdrStep = 48
+		bannerH = 40
+		bannerStep = 50
+		labelGap = 26
+		bh = 50
+		rowGap = 14
+		subGap = 6
+		tPx, sPx, bPx = 25, 18, 19
+		mh = calcHeight(topPad, hdrStep, bannerStep, labelGap, bh, rowGap, subGap)
+	}
+	if mh > maxMH {
+		// Compact tier 2 (e.g. 600x800).
+		topPad = 14
+		hdrStep = 40
+		bannerH = 34
+		bannerStep = 42
+		labelGap = 22
+		bh = 40
+		rowGap = 8
+		subGap = 4
+		tPx, sPx, bPx = 22, 16, 16
+		mh = calcHeight(topPad, hdrStep, bannerStep, labelGap, bh, rowGap, subGap)
+	}
+	if mh > maxMH {
+		mh = maxMH
+	}
+
 	mx := (w - mw) / 2
 	my := (h - mh) / 2
 
@@ -863,9 +1114,10 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	bFace := mustFace(fb, ui.FontSans, bPx)
 
 	c.DrawText(tFace, "WeRead Home 设置", mx+pad, cy, 0x08, 2)
-	closeH := maxInt(34, hdrStep-10)
-	closeR := image.Rect(mx+mw-pad-84, cy-4, mx+mw-pad, cy-4+closeH)
-	c.StrokeRoundedRect(closeR.Min.X, closeR.Min.Y, closeR.Dx(), closeR.Dy(), 10, 2, 0x33, 0xFF)
+	closeW := clampInt(mw/8, 92, 116)
+	closeH := maxInt(36, hdrStep-8)
+	closeR := image.Rect(mx+mw-pad-closeW, cy-4, mx+mw-pad, cy-4+closeH)
+	c.StrokeRoundedRect(closeR.Min.X, closeR.Min.Y, closeR.Dx(), closeR.Dy(), 12, 2, 0x33, 0xFF)
 	c.DrawText(bFace, "关闭", closeR.Min.X+(closeR.Dx()-ui.MeasureString(bFace, "关闭"))/2, closeR.Min.Y+(closeR.Dy()-bFace.Metrics().Height.Ceil())/2, 0x11, 0)
 	hits = append(hits, HitTarget{Rect: closeR, Action: "close_menu"})
 	cy += hdrStep
@@ -885,35 +1137,32 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	c.DrawText(sFace, ssLine, mx+pad+14, cy+(bannerH-sFace.Metrics().Height.Ceil())/2, 0x22, 0)
 	cy += bannerStep
 
-	drawGroupedRow := func(label string, splitAfter int, opts []struct {
-		lbl, act string
-		sel      bool
-	}) {
-		if label != "" {
-			c.DrawText(sFace, label, mx+pad, cy, 0x44, 1)
+	for _, r := range rows {
+		if r.label != "" {
+			c.DrawText(sFace, r.label, mx+pad, cy, 0x44, 1)
 			cy += labelGap
 		} else {
 			cy -= subGap
 		}
-		gap := 10
+		gap := 12
 		extraSep := 0
-		if splitAfter > 0 && splitAfter < len(opts) {
-			extraSep = 18
+		if r.splitAfter > 0 && r.splitAfter < len(r.opts) {
+			extraSep = 20
 		}
-		bw := (iw - gap*(len(opts)-1) - extraSep) / len(opts)
+		bw := (iw - gap*(len(r.opts)-1) - extraSep) / len(r.opts)
 		bx := mx + pad
-		for i, o := range opts {
-			if i == splitAfter && extraSep > 0 {
+		for i, o := range r.opts {
+			if i == r.splitAfter && extraSep > 0 {
 				sepX := bx + (extraSep-gap)/2
-				c.FillRect(sepX, cy+8, 2, maxInt(10, bh-16), 0xBB)
+				c.FillRect(sepX, cy+10, 2, maxInt(10, bh-20), 0xBB)
 				bx += extraSep
 			}
 			if o.sel {
-				c.FillRoundedRect(bx, cy, bw, bh, 10, 0x11)
+				c.FillRoundedRect(bx, cy, bw, bh, 12, 0x11)
 				lbl := truncateToWidth(bFace, o.lbl, bw-12)
 				c.DrawText(bFace, lbl, bx+(bw-ui.MeasureString(bFace, lbl))/2, cy+(bh-bFace.Metrics().Height.Ceil())/2, 0xFF, 1)
 			} else {
-				c.StrokeRoundedRect(bx, cy, bw, bh, 10, 2, 0x44, 0xFF)
+				c.StrokeRoundedRect(bx, cy, bw, bh, 12, 2, 0x44, 0xFF)
 				lbl := truncateToWidth(bFace, o.lbl, bw-12)
 				c.DrawText(bFace, lbl, bx+(bw-ui.MeasureString(bFace, lbl))/2, cy+(bh-bFace.Metrics().Height.Ceil())/2, 0x18, 0)
 			}
@@ -921,158 +1170,6 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 			bx += bw + gap
 		}
 		cy += bh + rowGap
-	}
-	drawRow := func(label string, opts []struct {
-		lbl, act string
-		sel      bool
-	}) {
-		drawGroupedRow(label, 0, opts)
-	}
-
-	// Lockscreen enable / disable (content-first handled by main loop)
-	drawRow("锁屏开关", []struct {
-		lbl, act string
-		sel      bool
-	}{
-		{"开启 WeRead 锁屏", "ss:enable", status.IsCurrentOwner(appID)},
-		{"关闭并恢复原生", "ss:disable", !status.IsCurrentOwner(appID)},
-	})
-
-	// One-tap presets: cover the three common use cases before exposing advanced options.
-	drawRow("一键预设", []struct {
-		lbl, act string
-		sel      bool
-	}{
-		{"ONE · 日历风", "preset:one", cfg.Template == TplOneAuto || cfg.Template == TplOneHeatmap || cfg.Template == TplOneBar || cfg.Template == TplOneClock || cfg.Template == TplOneAuthor || cfg.Template == TplOneBookshelf},
-		{"纯数据海报", "preset:poster", cfg.Template == TplDataPoster},
-		{"最久阅读封面", "preset:cover", cfg.Template == TplBookCover},
-	})
-
-	advancedLbl := "高级设置"
-	if expanded {
-		advancedLbl = "收起高级"
-	}
-	drawRow("", []struct {
-		lbl, act string
-		sel      bool
-	}{
-		{"预览锁屏", "open_preview", false},
-		{advancedLbl, "toggle_advanced", expanded},
-		{"立即全量同步", "sync", false},
-	})
-
-	if expanded {
-		// All 9 templates (two balanced rows)
-		drawRow("锁屏模板（ONE 日历 / 书架 / 海报）", []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{"自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
-			{"年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
-			{"周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
-			{"24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
-		})
-		drawRow("", []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{"作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
-			{"ONE书架", "tpl:" + TplOneBookshelf, cfg.Template == TplOneBookshelf},
-			{"满屏书架", "tpl:" + TplBookshelfPoster, cfg.Template == TplBookshelfPoster},
-			{"数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
-			{"阅读封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
-		})
-
-		// Annual heatmap add-ons & bookshelf data source (two distinct groups)
-		kpiLbl := "指标卡：开"
-		if cfg.HeatmapHideKPI {
-			kpiLbl = "指标卡：关"
-		}
-		barLbl := "月度分布：开"
-		if cfg.HeatmapHideBar {
-			barLbl = "月度分布：关"
-		}
-		drawGroupedRow("热力图附加 & 书架来源", 2, []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{kpiLbl, "heatkpi:toggle", !cfg.HeatmapHideKPI},
-			{barLbl, "heatbar:toggle", !cfg.HeatmapHideBar},
-			{"我的书架", "shelfsrc:" + ShelfSourceMine, cfg.BookshelfSource == ShelfSourceMine},
-			{"为你推荐", "shelfsrc:" + ShelfSourceRecommend, cfg.BookshelfSource == ShelfSourceRecommend},
-		})
-
-		// Frame & corner (separated into two distinct option groups)
-		drawGroupedRow("外框与圆角", 3, []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{"海报框", "frame:" + FramePoster, cfg.Frame == FramePoster},
-			{"留白卡", "frame:" + FrameCard, cfg.Frame == FrameCard},
-			{"全屏", "frame:" + FrameFullscreen, cfg.Frame == FrameFullscreen},
-			{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
-			{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
-		})
-
-		// Contrast (previously missing from UI)
-		drawRow("画面对比度", []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
-			{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
-		})
-
-		// Lockscreen stat period
-		drawRow("锁屏统计周期", []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
-			{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
-			{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
-			{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
-		})
-
-		// Quote refresh & source (separated into two distinct option groups)
-		drawGroupedRow("锁屏划线刷新 & 来源", 2, []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
-			{"每次锁屏随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
-			{"划线+想法", "qsrc:" + QuoteSourceAll, cfg.QuoteSource == QuoteSourceAll},
-			{"仅个人想法", "qsrc:" + QuoteSourceThought, cfg.QuoteSource == QuoteSourceThought},
-			{"仅阅读摘要", "qsrc:" + QuoteSourceSummary, cfg.QuoteSource == QuoteSourceSummary},
-		})
-
-		// Local quote pool curation scope
-		hiddenN := len(cfg.HiddenQuoteIDs)
-		restoreLbl := "恢复隐藏句"
-		if hiddenN > 0 {
-			restoreLbl = fmt.Sprintf("恢复隐藏句(%d)", hiddenN)
-		}
-		drawRow("锁屏句库（仅本地筛选）", []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{"全部句库", "favscope:all", !cfg.FavoritesOnly},
-			{"仅收藏轮换", "favscope:only", cfg.FavoritesOnly},
-			{restoreLbl, "quote:unhide_all", false},
-		})
-
-		// Account & data
-		keyLabel := "扫码配置 API Key"
-		if store.HasAPIKey() {
-			keyLabel = "更新 Key (" + store.MaskedAPIKey() + ")"
-		}
-		drawRow("账号与数据", []struct {
-			lbl, act string
-			sel      bool
-		}{
-			{keyLabel, "open_qr", false},
-			{"清除Key与缓存", "clear_all", false},
-		})
 	}
 
 	return hits
@@ -1122,11 +1219,12 @@ func renderQROverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, url, maskedKey str
 		cy += 32
 	}
 
-	btnW, btnH := 220, 58
+	btnW, btnH := 260, 66
 	bx := cx - btnW/2
 	by := my + mh - btnH - 36
-	c.FillRoundedRect(bx, by, btnW, btnH, 12, 0x18)
-	c.DrawText(sFace, "完成并关闭", cx-ui.MeasureString(sFace, "完成并关闭")/2, by+(btnH-sFace.Metrics().Height.Ceil())/2, 0xFF, 1)
+	c.FillRoundedRect(bx, by, btnW, btnH, 14, 0x18)
+	qBtnFace := mustFace(fb, ui.FontSans, 22)
+	c.DrawText(qBtnFace, "完成并关闭", cx-ui.MeasureString(qBtnFace, "完成并关闭")/2, by+(btnH-qBtnFace.Metrics().Height.Ceil())/2, 0xFF, 1)
 	return []HitTarget{{Rect: image.Rect(bx, by, bx+btnW, by+btnH), Action: "close_qr"}}
 }
 

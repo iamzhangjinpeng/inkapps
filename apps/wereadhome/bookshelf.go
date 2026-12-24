@@ -735,19 +735,16 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 	pad := roundInt(float64(w) * 0.048)
 	cw := w - 2*pad
 
-	// Minimal top header: brand + bookshelf source on left, date on right.
-	cy := roundInt(float64(h) * 0.032)
-	titleFace := mustFace(fb, ui.FontSans, clampInt(w/30, 24, 34))
+	// Centered minimal top header so top-left/right preview badges never overlap text.
+	cy := roundInt(float64(h) * 0.036)
+	titleFace := mustFace(fb, ui.FontSans, clampInt(w/34, 22, 30))
 	metaFace := mustFace(fb, ui.FontSans, clampInt(w/50, 15, 21))
 
 	hdr := "WEREAD · " + BookshelfSourceLabelCN(data.Config.BookshelfSource)
-	c.DrawText(titleFace, hdr, pad, cy, pal.text, 1)
+	hw := ui.MeasureString(titleFace, hdr)
+	c.DrawText(titleFace, hdr, (w-hw)/2, cy, pal.text, 1)
 
-	dateStr := fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
-	dw := ui.MeasureString(metaFace, dateStr)
-	c.DrawText(metaFace, dateStr, w-pad-dw, cy+(titleFace.Metrics().Height.Ceil()-metaFace.Metrics().Height.Ceil())/2, pal.muted, 0)
-
-	shelfTop := cy + titleFace.Metrics().Height.Ceil() + 18
+	shelfTop := cy + titleFace.Metrics().Height.Ceil() + 20
 	footH := metaFace.Metrics().Height.Ceil() + roundInt(float64(h)*0.028)
 	shelfBot := h - footH - 12
 
@@ -755,16 +752,13 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 	seed := bookshelfSeed(data)
 	DrawOrganicBookshelf(c, fb, image.Rect(pad, shelfTop, pad+cw, shelfBot), data.ShelfBooks, rows, seed, data.Config.Contrast, data.Config.BookshelfSource, data.ShelfSynced)
 
-	// Minimal footer.
-	footParts := []string{}
+	// Minimal centered footer with date + book count + reading time.
+	footParts := []string{fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])}
 	if len(data.ShelfBooks) > 0 {
 		footParts = append(footParts, fmt.Sprintf("收录 %d 本", len(data.ShelfBooks)))
 	}
 	if data.PeriodStat != nil {
 		footParts = append(footParts, ModeLabelCN(data.Config.LockMode)+"阅读 "+FormatDurationShort(data.PeriodStat.TotalReadTime))
-	}
-	if len(footParts) == 0 {
-		footParts = append(footParts, "WEREAD HOME · 微信读书官方 Skill")
 	}
 	foot := strings.Join(footParts, "  ·  ")
 	fw := ui.MeasureString(metaFace, foot)

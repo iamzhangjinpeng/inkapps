@@ -327,10 +327,8 @@ func main() {
 				resetIdle()
 				continue
 			}
-			if st.ShowMenu || st.ShowPreview {
+			if st.ShowMenu {
 				st.ShowMenu = false
-				st.ShowAdvanced = false
-				st.ShowPreview = false
 				layout = redraw(true)
 				resetIdle()
 				continue
@@ -402,33 +400,34 @@ func main() {
 			}
 			resetIdle()
 
-			// Horizontal swipe cycles templates during preview, or switches dashboard tabs otherwise.
-			if st.ShowPreview {
-				if ev.Kind == input.EventSwipeLeft || ev.Kind == input.EventSwipeRight {
-					cur := st.PreviewTpl
-					if cur == "" {
-						cur = store.Config().Template
+			// Horizontal swipe cycles lockscreen templates on the lockscreen home,
+			// or switches dashboard tabs when viewing the 5-tab reading dashboard.
+			if !st.ShowMenu && !st.ShowQR {
+				if !st.ShowDashboard {
+					if ev.Kind == input.EventSwipeLeft || ev.Kind == input.EventSwipeRight {
+						delta := 1
+						if ev.Kind == input.EventSwipeRight {
+							delta = -1
+						}
+						nextTpl := cyclePreviewTemplate(store.Config().Template, delta)
+						_ = store.UpdateConfig(func(c *AppConfig) { c.Template = nextTpl })
+						st.Notice = "已切换模板：" + templateLabelCN(nextTpl)
+						layout = redraw(true)
+						continue
 					}
-					delta := 1
+				} else {
+					if ev.Kind == input.EventSwipeLeft {
+						st.Tab = (st.Tab + 1) % 5
+						st.Notice = ""
+						layout = redraw(false)
+						continue
+					}
 					if ev.Kind == input.EventSwipeRight {
-						delta = -1
+						st.Tab = (st.Tab + 4) % 5
+						st.Notice = ""
+						layout = redraw(false)
+						continue
 					}
-					st.PreviewTpl = cyclePreviewTemplate(cur, delta)
-					layout = redraw(true)
-					continue
-				}
-			} else if !st.ShowMenu && !st.ShowQR {
-				if ev.Kind == input.EventSwipeLeft {
-					st.Tab = (st.Tab + 1) % 5
-					st.Notice = ""
-					layout = redraw(false)
-					continue
-				}
-				if ev.Kind == input.EventSwipeRight {
-					st.Tab = (st.Tab + 4) % 5
-					st.Notice = ""
-					layout = redraw(false)
-					continue
 				}
 			}
 
@@ -449,7 +448,6 @@ func main() {
 					return
 				case hit.Action == "open_menu":
 					st.ShowMenu = true
-					st.ShowAdvanced = false
 					layout = redraw(false)
 				case hit.Action == "close_menu":
 					st.ShowMenu = false
@@ -464,29 +462,13 @@ func main() {
 					pendingEnable = false
 					closeWeb()
 					layout = redraw(true)
-				case hit.Action == "open_preview":
+				case hit.Action == "open_dashboard":
 					st.ShowMenu = false
-					st.ShowPreview = true
-					st.PreviewTpl = store.Config().Template
+					st.ShowDashboard = true
 					layout = redraw(true)
-				case hit.Action == "close_preview":
-					st.ShowPreview = false
-					st.PreviewTpl = ""
-					layout = redraw(true)
-				case hit.Action == "preview:next":
-					cur := st.PreviewTpl
-					if cur == "" {
-						cur = store.Config().Template
-					}
-					st.PreviewTpl = cyclePreviewTemplate(cur, 1)
-					layout = redraw(true)
-				case hit.Action == "preview:apply":
-					if st.PreviewTpl != "" {
-						_ = store.UpdateConfig(func(c *AppConfig) { c.Template = st.PreviewTpl })
-					}
-					layout = redraw(false)
-				case hit.Action == "toggle_advanced":
-					st.ShowAdvanced = !st.ShowAdvanced
+				case hit.Action == "close_dashboard":
+					st.ShowMenu = false
+					st.ShowDashboard = false
 					layout = redraw(true)
 				case hit.Action == "sync":
 					st.ShowMenu = false
@@ -615,11 +597,6 @@ func main() {
 					_ = store.UnhideAllQuotes()
 					st.Notice = "已恢复全部隐藏句子"
 					layout = redraw(false)
-				case strings.HasPrefix(hit.Action, "preset:"):
-					preset := strings.TrimPrefix(hit.Action, "preset:")
-					_ = store.UpdateConfig(func(c *AppConfig) { ApplyPreset(c, preset) })
-					st.Notice = "已应用预设，可点「预览锁屏」查看效果"
-					layout = redraw(false)
 				case strings.HasPrefix(hit.Action, "contrast:"):
 					v := strings.TrimPrefix(hit.Action, "contrast:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.Contrast = v })
@@ -675,8 +652,14 @@ func main() {
 					}
 				case strings.HasPrefix(hit.Action, "tpl:"):
 					v := strings.TrimPrefix(hit.Action, "tpl:")
-					_ = store.UpdateConfig(func(c *AppConfig) { c.Template = v })
-					layout = redraw(false)
+					if v == "one_group" {
+						if !isOneTemplate(store.Config().Template) {
+							_ = store.UpdateConfig(func(c *AppConfig) { c.Template = TplOneAuto })
+						}
+					} else {
+						_ = store.UpdateConfig(func(c *AppConfig) { c.Template = v })
+					}
+					layout = redraw(true)
 				case strings.HasPrefix(hit.Action, "frame:"):
 					v := strings.TrimPrefix(hit.Action, "frame:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.Frame = v })
@@ -826,20 +809,24 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		}, w, h)
 	}
 
+	shelfStore := buildSampleStore(now)
+	_ = shelfStore.UpdateConfig(func(c *AppConfig) { c.Template = TplBookshelfPoster })
+
 	stInactive := screensaver.Status{}
 	samples := []struct {
 		name string
 		img  *image.Gray
 	}{
-		{"wereadhome-ui-overview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, Now: now}).Canvas.Img},
-		{"wereadhome-ui-heatmap.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabHeatmap, Mode: ModeAnnually, Now: now}).Canvas.Img},
-		{"wereadhome-ui-rhythm.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabRhythm, Mode: ModeMonthly, Now: now}).Canvas.Img},
-		{"wereadhome-ui-ranking.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabRanking, Mode: ModeMonthly, Now: now}).Canvas.Img},
-		{"wereadhome-ui-notes.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabNotes, Mode: ModeMonthly, Now: now}).Canvas.Img},
-		{"wereadhome-ui-settings.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, Now: now}).Canvas.Img},
-		{"wereadhome-ui-settings-advanced.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, ShowAdvanced: true, Now: now}).Canvas.Img},
-		{"wereadhome-lock-preview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Tab: TabOverview, Mode: ModeMonthly, ShowPreview: true, Now: now}).Canvas.Img},
-		{"wereadhome-onboarding.png", RenderDashboard(fb, w, h, NewWeReadStore(""), stInactive, UIState{Tab: TabOverview, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-overview.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowDashboard: true, Tab: TabOverview, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-heatmap.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowDashboard: true, Tab: TabHeatmap, Mode: ModeAnnually, Now: now}).Canvas.Img},
+		{"wereadhome-ui-rhythm.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowDashboard: true, Tab: TabRhythm, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-ranking.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowDashboard: true, Tab: TabRanking, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-notes.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowDashboard: true, Tab: TabNotes, Mode: ModeMonthly, Now: now}).Canvas.Img},
+		{"wereadhome-ui-settings.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
+		{"wereadhome-ui-settings-bookshelf.png", RenderDashboard(fb, w, h, shelfStore, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
+		{"wereadhome-lock-preview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Now: now}).Canvas.Img},
+		{"wereadhome-lock-preview-bookshelf.png", RenderDashboard(fb, w, h, shelfStore, stActive, UIState{Now: now}).Canvas.Img},
+		{"wereadhome-onboarding.png", RenderDashboard(fb, w, h, NewWeReadStore(""), stInactive, UIState{Now: now}).Canvas.Img},
 		{"wereadhome-lock-one-heatmap.png", mkWP(TplOneHeatmap)},
 		{"wereadhome-lock-one-heatmap-no-bars.png", mkHeatmapWP(false, true)},
 		{"wereadhome-lock-one-heatmap-no-kpi.png", mkHeatmapWP(true, false)},

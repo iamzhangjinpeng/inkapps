@@ -824,7 +824,7 @@ func TestExpandedSettingsFitsSmallKindleScreens(t *testing.T) {
 	defer fb.Close()
 
 	store := NewWeReadStore("")
-	st := UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, ShowAdvanced: true, Now: time.Now()}
+	st := UIState{Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, Now: time.Now()}
 	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}, {600, 800}} {
 		layout := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, st)
 		for _, hit := range layout.Hits {
@@ -991,37 +991,30 @@ func TestPreviewTemplateCyclingAndToolbar(t *testing.T) {
 	defer fb.Close()
 
 	store := NewWeReadStore("")
-	// Same template as config -> preview:next + close_preview (no preview:apply).
-	layoutSame := RenderDashboard(fb, 1072, 1448, store, screensaver.Status{}, UIState{
-		ShowPreview: true,
-		PreviewTpl:  store.Config().Template,
-		Now:         time.Now(),
-	})
-	actionsSame := map[string]bool{}
-	for _, h := range layoutSame.Hits {
-		actionsSame[h.Action] = true
-	}
-	if !actionsSame["preview:next"] || !actionsSame["close_preview"] || actionsSame["preview:apply"] {
-		t.Fatalf("unexpected preview hits for active template: %v", actionsSame)
-	}
-
-	// Browsing a different template -> preview:apply appears too, and all hits stay in bounds.
+	// Default home view (no key, no cache) shows lockscreen preview + close/menu badges + setup CTA.
 	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}, {600, 800}} {
-		layoutDiff := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, UIState{
-			ShowPreview: true,
-			PreviewTpl:  TplDataPoster,
-			Now:         time.Now(),
-		})
-		actionsDiff := map[string]bool{}
-		for _, h := range layoutDiff.Hits {
-			actionsDiff[h.Action] = true
+		layout := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, UIState{Now: time.Now()})
+		actions := map[string]bool{}
+		for _, h := range layout.Hits {
+			actions[h.Action] = true
 			if h.Rect.Min.X < 0 || h.Rect.Min.Y < 0 || h.Rect.Max.X > dim[0] || h.Rect.Max.Y > dim[1] {
-				t.Fatalf("preview hit %q (%v) overflows %dx%d", h.Action, h.Rect, dim[0], dim[1])
+				t.Fatalf("home hit %q (%v) overflows %dx%d", h.Action, h.Rect, dim[0], dim[1])
 			}
 		}
-		if !actionsDiff["preview:next"] || !actionsDiff["close_preview"] || !actionsDiff["preview:apply"] {
-			t.Fatalf("expected preview:apply when previewing non-active template on %dx%d, got %v", dim[0], dim[1], actionsDiff)
+		if !actions["exit"] || !actions["open_menu"] || !actions["open_qr"] {
+			t.Fatalf("expected exit/open_menu/open_qr on default onboarding lockscreen home (%dx%d), got %v", dim[0], dim[1], actions)
 		}
+	}
+
+	// With API key configured, home view shows clean lockscreen preview with exit & menu badges only.
+	_ = store.SetAPIKey("wrk-home-test")
+	layoutAuthed := RenderDashboard(fb, 1072, 1448, store, screensaver.Status{}, UIState{Now: time.Now()})
+	actionsAuthed := map[string]bool{}
+	for _, h := range layoutAuthed.Hits {
+		actionsAuthed[h.Action] = true
+	}
+	if !actionsAuthed["exit"] || !actionsAuthed["open_menu"] || actionsAuthed["open_qr"] {
+		t.Fatalf("unexpected hits on configured lockscreen home: %v", actionsAuthed)
 	}
 }
 
@@ -1326,5 +1319,56 @@ func TestBookshelfEmptyCopyAndShortPosterRows(t *testing.T) {
 	}
 	if rows := bookshelfPosterRows(48, 960, 1448); rows != 3 {
 		t.Fatalf("large screen poster should stay at 3 rows for 48 books, got %d", rows)
+	}
+}
+
+func TestSettingsOverlayFiltersByTemplate(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	actionsFor := func(tpl string, w, h int) map[string]bool {
+		store := NewWeReadStore("")
+		_ = store.UpdateConfig(func(c *AppConfig) { c.Template = tpl })
+		layout := RenderDashboard(fb, w, h, store, screensaver.Status{}, UIState{
+			Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, Now: time.Now(),
+		})
+		acts := make(map[string]bool, len(layout.Hits))
+		for _, hit := range layout.Hits {
+			acts[hit.Action] = true
+			if hit.Rect.Min.X < 0 || hit.Rect.Min.Y < 0 || hit.Rect.Max.X > w || hit.Rect.Max.Y > h {
+				t.Fatalf("tpl=%s hit %q (%v) overflows %dx%d", tpl, hit.Action, hit.Rect, w, h)
+			}
+		}
+		return acts
+	}
+
+	shelfActs := actionsFor(TplBookshelfPoster, 1072, 1448)
+	if !shelfActs["shelfsrc:"+ShelfSourceMine] || shelfActs["lockmode:"+ModeMonthly] || shelfActs["frame:"+FramePoster] || shelfActs["qref:"+QuoteRefreshDaily] || shelfActs["heatkpi:toggle"] {
+		t.Fatalf("bookshelf poster settings leaked irrelevant controls: %v", shelfActs)
+	}
+
+	posterActs := actionsFor(TplDataPoster, 1072, 1448)
+	if !posterActs["lockmode:"+ModeMonthly] || posterActs["shelfsrc:"+ShelfSourceMine] || posterActs["frame:"+FramePoster] || posterActs["qref:"+QuoteRefreshDaily] {
+		t.Fatalf("data poster settings leaked irrelevant controls: %v", posterActs)
+	}
+
+	hmActs := actionsFor(TplOneHeatmap, 1072, 1448)
+	if !hmActs["heatkpi:toggle"] || !hmActs["heatbar:toggle"] || hmActs["shelfsrc:"+ShelfSourceMine] {
+		t.Fatalf("ONE heatmap settings mismatch: %v", hmActs)
+	}
+
+	oneShelfActs := actionsFor(TplOneBookshelf, 1072, 1448)
+	if !oneShelfActs["shelfsrc:"+ShelfSourceMine] || oneShelfActs["heatkpi:toggle"] {
+		t.Fatalf("ONE bookshelf settings mismatch: %v", oneShelfActs)
+	}
+
+	// Ensure all template types fit smaller Kindle screens too.
+	for _, tpl := range []string{TplOneAuto, TplOneHeatmap, TplBookshelfPoster, TplDataPoster, TplBookCover} {
+		for _, dim := range [][2]int{{758, 1024}, {600, 800}} {
+			actionsFor(tpl, dim[0], dim[1])
+		}
 	}
 }
