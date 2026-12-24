@@ -173,18 +173,14 @@ func main() {
 	}
 
 	var syncCancel context.CancelFunc
-	var syncSeq, activeSyncID uint64
-	// startupSyncPending marks the first background sync after launch. Its
-	// completion only updates the already-rendered cached frame, so it must not
-	// trigger a second flashing full refresh. Any other sync (manual, period
-	// prefetch, or a later one) clears the mark and keeps the normal policy.
-	startupSyncPending := false
+	var syncSeq, activeSyncID, startupSyncID uint64
 	cancelActiveSync := func() {
 		if syncCancel != nil {
 			syncCancel()
 			syncCancel = nil
 		}
 		activeSyncID = 0
+		startupSyncID = 0
 		st.Syncing = false
 	}
 	defer cancelActiveSync()
@@ -300,12 +296,12 @@ func main() {
 	}
 
 	// Render cached first frame immediately, then async sync if API key exists.
-	// Remember this background sync so its completion can update the cached frame
-	// with a partial refresh instead of triggering another flashing full refresh.
+	// Remember this background sync's ID so only its completion updates the cached
+	// frame with a partial refresh instead of triggering another flashing full refresh.
 	if store.HasAPIKey() {
 		st.Notice = "正在后台同步微信读书数据..."
 		startAsyncSync(false)
-		startupSyncPending = true
+		startupSyncID = activeSyncID
 	}
 	layout := redraw(true)
 
@@ -389,8 +385,8 @@ func main() {
 				continue
 			}
 			activeSyncID = 0
-			startupSync := startupSyncPending && res.id == syncSeq
-			startupSyncPending = false
+			startupSync := startupSyncID != 0 && res.id == startupSyncID
+			startupSyncID = 0
 			st.Syncing = false
 			st.Notice = res.notice
 			if !res.optional {
