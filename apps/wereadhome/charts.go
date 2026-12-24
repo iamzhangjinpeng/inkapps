@@ -910,12 +910,7 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 		px = clampInt(px, minPx, maxPx)
 		// Guard against overly long names: shrink further so the text width stays inside the box.
 		// Only overly long names are shrunk; short names keep the enlarged size.
-		// Measure once and derive the target size so each word adds at most one
-		// extra font size to the FontBook cache instead of one per 2px step.
-		maxTextW := cloudRect.Dx() - 32
-		if w := ui.MeasureString(mustFace(fb, ui.FontSerif, px), a.Name); w > maxTextW && w > 0 {
-			px = clampInt(roundInt(float64(px)*float64(maxTextW)/float64(w)), minPx, px)
-		}
+		px = fitAuthorNameSize(fb, a.Name, px, minPx, cloudRect.Dx()-32)
 
 		gray := uint8(0x68)
 		bold := 0
@@ -1036,6 +1031,28 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			break
 		}
 	}
+}
+
+// fitAuthorNameSize shrinks an over-wide author name to the largest size that
+// fits maxWidth. Size-to-width is close to but not strictly linear (glyph
+// advance has discrete steps), so the proportional estimate is rounded and then
+// re-measured, stepping down until it actually fits. Names that already fit are
+// returned unchanged, and the result never exceeds the input size.
+func fitAuthorNameSize(fb *ui.FontBook, name string, px, minPx, maxWidth int) int {
+	if px <= minPx || maxWidth <= 0 || name == "" {
+		return px
+	}
+	w := ui.MeasureString(mustFace(fb, ui.FontSerif, px), name)
+	if w <= maxWidth || w <= 0 {
+		return px
+	}
+	px = clampInt(roundInt(float64(px)*float64(maxWidth)/float64(w)), minPx, px)
+	// The estimate can still be a pixel too large because width is not exactly
+	// proportional to size; verify and step down.
+	for px > minPx && ui.MeasureString(mustFace(fb, ui.FontSerif, px), name) > maxWidth {
+		px--
+	}
+	return px
 }
 
 func clampFloatVal(v, lo, hi float64) float64 {

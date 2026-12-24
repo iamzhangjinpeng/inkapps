@@ -2305,3 +2305,74 @@ func TestAuthorWordCloudKeepsLongNamesAtFullscreenScale(t *testing.T) {
 		t.Fatalf("long author names appear to have been dropped: only %d ink pixels", ink)
 	}
 }
+
+func TestFitAuthorNameSizeContract(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	const maxWidth = 1040
+	// Longest names we expect from WeRead, plus synthetic extremes to exercise
+	// the shrink path across many starting sizes.
+	names := []string{
+		"陀思妥耶夫斯基", "加西亚·马尔克斯", "赫尔曼·黑塞", "阿尔贝·加缪",
+		"雷蒙德·卡佛", "保罗·海恩", "渡边淳一", "村上春树",
+	}
+	for _, name := range names {
+		for px := 150; px >= 20; px-- {
+			got := fitAuthorNameSize(fb, name, px, 18, maxWidth)
+			if got > px {
+				t.Fatalf("%s: fit size %d exceeds input %d", name, got, px)
+			}
+			if got < 18 {
+				t.Fatalf("%s: fit size %d below min 18", name, got)
+			}
+			// Either it fits, or it is pinned at minPx (cannot shrink further).
+			if w := ui.MeasureString(mustFace(fb, ui.FontSerif, got), name); w > maxWidth && got > 18 {
+				t.Fatalf("%s: size %d still too wide (%d > %d)", name, got, w, maxWidth)
+			}
+		}
+	}
+
+	// Names that already fit must be returned unchanged.
+	if got := fitAuthorNameSize(fb, "余华", 100, 18, maxWidth); got != 100 {
+		t.Fatalf("short name should keep its size, got %d", got)
+	}
+	// Degenerate inputs must not shrink or divide by zero.
+	if got := fitAuthorNameSize(fb, "余华", 40, 18, 0); got != 40 {
+		t.Fatalf("zero maxWidth should keep size, got %d", got)
+	}
+	if got := fitAuthorNameSize(fb, "", 40, 18, maxWidth); got != 40 {
+		t.Fatalf("empty name should keep size, got %d", got)
+	}
+	if got := fitAuthorNameSize(fb, "余华", 10, 18, maxWidth); got != 10 {
+		t.Fatalf("px at or below min should keep size, got %d", got)
+	}
+
+	// Pin the exact algorithm, not just the outcome: round the proportional
+	// estimate, then re-measure and step down while it is still too wide.
+	// A floored estimate fails "largest fitting size"; an unverified rounded
+	// estimate fails "fits". Both regressions have occurred before.
+	for _, name := range names {
+		measure := func(px int) int {
+			return ui.MeasureString(mustFace(fb, ui.FontSerif, px), name)
+		}
+		for px := 150; px >= 20; px-- {
+			w := measure(px)
+			if w <= maxWidth {
+				continue
+			}
+			got := fitAuthorNameSize(fb, name, px, 18, maxWidth)
+			// Must fit (or be pinned at the floor).
+			if got > 18 && measure(got) > maxWidth {
+				t.Fatalf("%s @%d: size %d still too wide (%d > %d)", name, px, got, measure(got), maxWidth)
+			}
+			// Must be the largest fitting size: one step up has to be too wide.
+			if got < px && got+1 <= px && measure(got+1) <= maxWidth {
+				t.Fatalf("%s @%d: size %d is not maximal, %d also fits (%d <= %d)", name, px, got, got+1, measure(got+1), maxWidth)
+			}
+		}
+	}
+}
