@@ -56,7 +56,7 @@ func TestGatewayClientProtocolAndEndpoints(t *testing.T) {
 		apiName, _ := body["api_name"].(string)
 		switch apiName {
 		case "/readdata/detail":
-			_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":7260,"readDays":5,"dayAverageReadTime":1200,"preferTimeWord":"偏好夜间阅读"}`))
+			_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":7260,"readDays":5,"dayAverageReadTime":1200,"preferTimeWord":"偏好夜间阅读","preferCategoryWord":"偏好阅读文学","preferCategory":[{"categoryId":12345,"categoryTitle":"文学","val":1,"readingTime":3600,"readingCount":2}],"preferAuthor":[{"authorId":67890,"name":"刘慈欣","count":1,"readTime":"1小时"}]}`))
 		case "/user/notebooks":
 			_, _ = w.Write([]byte(`{"errcode":0,"totalBookCount":2,"totalNoteCount":15,"hasMore":0,"books":[{"bookId":"b1","book":{"bookId":"b1","title":"三体","author":"刘慈欣"},"reviewCount":2,"noteCount":10,"bookmarkCount":3,"sort":100}]}`))
 		case "/book/bookmarklist":
@@ -83,6 +83,12 @@ func TestGatewayClientProtocolAndEndpoints(t *testing.T) {
 	if d.TotalReadTime != 7260 || d.ReadDays != 5 {
 		t.Fatalf("unexpected detail: %+v", d)
 	}
+	if len(d.PreferCategory) != 1 || d.PreferCategory[0].CategoryID.String() != "12345" || d.PreferCategory[0].CategoryTitle != "文学" {
+		t.Fatalf("numeric categoryId was not decoded: %+v", d.PreferCategory)
+	}
+	if len(d.PreferAuthor) != 1 || d.PreferAuthor[0].AuthorID.String() != "67890" {
+		t.Fatalf("numeric authorId was not decoded: %+v", d.PreferAuthor)
+	}
 	// Ensure flat top-level parameters (never nested under "params").
 	if _, hasParams := seenBodies[0]["params"]; hasParams {
 		t.Fatalf("payload must be flat top-level, not nested under params")
@@ -100,6 +106,34 @@ func TestGatewayClientProtocolAndEndpoints(t *testing.T) {
 	}
 	if _, err := c.FetchMineReviews(ctx, "wrk-test-key", "b1", 10); err != nil {
 		t.Fatalf("FetchMineReviews: %v", err)
+	}
+}
+
+func TestFlexStringUnmarshal(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{`"12345"`, "12345"},
+		{`12345`, "12345"},
+		{`0`, "0"},
+		{`null`, ""},
+	} {
+		var v struct {
+			ID FlexString `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(`{"id":`+tc.raw+`}`), &v); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.raw, err)
+		}
+		if v.ID.String() != tc.want {
+			t.Fatalf("unmarshal %s = %q, want %q", tc.raw, v.ID.String(), tc.want)
+		}
+	}
+	var v struct {
+		ID FlexString `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(`{"id":true}`), &v); err == nil {
+		t.Fatalf("expected error for boolean ID")
 	}
 }
 

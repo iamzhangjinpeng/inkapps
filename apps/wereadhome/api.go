@@ -226,20 +226,49 @@ type ReadStatItem struct {
 	Counts string `json:"counts"`
 }
 
+// FlexString accepts IDs returned as either JSON strings or JSON numbers.
+// WeRead's /readdata/detail currently returns numeric categoryId/authorId values
+// even though they are documented as IDs rather than a fixed scalar type.
+type FlexString string
+
+func (s *FlexString) UnmarshalJSON(data []byte) error {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == "null" {
+		*s = ""
+		return nil
+	}
+	if raw[0] == '"' {
+		var v string
+		if err := json.Unmarshal(data, &v); err != nil {
+			return err
+		}
+		*s = FlexString(v)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(data, &n); err != nil {
+		return fmt.Errorf("expected string or number, got %s", raw)
+	}
+	*s = FlexString(n.String())
+	return nil
+}
+
+func (s FlexString) String() string { return string(s) }
+
 type PreferCategoryItem struct {
-	CategoryID          string  `json:"categoryId"`
-	CategoryTitle       string  `json:"categoryTitle"`
-	ParentCategoryTitle string  `json:"parentCategoryTitle"`
-	Val                 float64 `json:"val"`
-	ReadingTime         int64   `json:"readingTime"`
-	ReadingCount        int     `json:"readingCount"`
+	CategoryID          FlexString `json:"categoryId"`
+	CategoryTitle       string     `json:"categoryTitle"`
+	ParentCategoryTitle string     `json:"parentCategoryTitle"`
+	Val                 float64    `json:"val"`
+	ReadingTime         int64      `json:"readingTime"`
+	ReadingCount        int        `json:"readingCount"`
 }
 
 type PreferAuthorItem struct {
-	AuthorID string `json:"authorId"`
-	Name     string `json:"name"`
-	Count    int    `json:"count"`
-	ReadTime string `json:"readTime"` // Formatted string per official docs (e.g. "5小时30分钟").
+	AuthorID FlexString `json:"authorId"`
+	Name     string     `json:"name"`
+	Count    int        `json:"count"`
+	ReadTime string     `json:"readTime"` // Formatted string per official docs (e.g. "5小时30分钟").
 }
 
 type PreferPublisherItem struct {
