@@ -34,22 +34,29 @@ type ConfigWebServer struct {
 	lastActivity atomic.Int64
 }
 
-func generateCSRFToken() string {
+// generateCSRFToken returns a cryptographically random token. It fails closed:
+// a predictable fallback would defeat the CSRF check, so the caller must abort
+// the temporary config server instead of opening it with a weak token.
+func generateCSRFToken() (string, error) {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		return hex.EncodeToString(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("生成会话令牌失败: %w", err)
 	}
-	return fmt.Sprintf("%x", time.Now().UnixNano())
+	return hex.EncodeToString(b[:]), nil
 }
 
-func newConfigWebServer(store *WeReadStore, onUpdated func(msg string)) *ConfigWebServer {
+func newConfigWebServer(store *WeReadStore, onUpdated func(msg string)) (*ConfigWebServer, error) {
+	token, err := generateCSRFToken()
+	if err != nil {
+		return nil, err
+	}
 	ws := &ConfigWebServer{
 		store:     store,
-		csrfToken: generateCSRFToken(),
+		csrfToken: token,
 		onUpdated: onUpdated,
 	}
 	ws.lastActivity.Store(time.Now().UnixNano())
-	return ws
+	return ws, nil
 }
 
 // touch records phone-side HTTP activity so the Kindle UI can keep the QR page alive.
@@ -72,10 +79,16 @@ func (ws *ConfigWebServer) currentCSRF() string {
 	return ws.csrfToken
 }
 
+// rotateCSRF replaces the token after each successful mutation. On the rare
+// crypto/rand failure the old token is kept rather than swapping in a weak one.
 func (ws *ConfigWebServer) rotateCSRF() string {
+	token, err := generateCSRFToken()
+	if err != nil {
+		return ws.currentCSRF()
+	}
 	ws.tokenMu.Lock()
 	defer ws.tokenMu.Unlock()
-	ws.csrfToken = generateCSRFToken()
+	ws.csrfToken = token
 	return ws.csrfToken
 }
 
@@ -197,7 +210,11 @@ func StartConfigWebServer(store *WeReadStore, onUpdated func(msg string)) (*Conf
 		}
 	}
 	addr := ln.Addr().(*net.TCPAddr)
-	ws := newConfigWebServer(store, onUpdated)
+	ws, err := newConfigWebServer(store, onUpdated)
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
 	ws.host = net.JoinHostPort(ip, fmt.Sprintf("%d", addr.Port))
 	ws.url = "http://" + ws.host
 	ws.port = addr.Port

@@ -756,8 +756,10 @@ func coverHTTPClient(base *http.Client) *http.Client {
 				return nil, err
 			}
 			var lastErr error
+			rejected := 0
 			for _, rec := range ips {
 				if !isPublicCoverIP(rec.IP) {
+					rejected++
 					continue
 				}
 				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(rec.IP.String(), port))
@@ -768,6 +770,9 @@ func coverHTTPClient(base *http.Client) *http.Client {
 			}
 			if lastErr != nil {
 				return nil, lastErr
+			}
+			if rejected > 0 {
+				return nil, fmt.Errorf("cover host %s only resolves to %d non-public address(es)", host, rejected)
 			}
 			return nil, fmt.Errorf("cover host %s has no public address", host)
 		}

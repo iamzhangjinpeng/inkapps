@@ -229,7 +229,10 @@ func TestConfigWebServerCSRFAndSave(t *testing.T) {
 
 	const host = "192.168.1.50:8901"
 	base := "http://" + host
-	ws := newConfigWebServer(store, nil)
+	ws, err := newConfigWebServer(store, nil)
+	if err != nil {
+		t.Fatalf("newConfigWebServer: %v", err)
+	}
 	ws.host = host
 	h := ws.handler()
 
@@ -788,7 +791,10 @@ func TestWebPageShowsCacheAndSyncStatus(t *testing.T) {
 	store.mu.Lock()
 	store.qcache.Quotes = []QuoteEntry{{ID: "q1", Text: "用于显示本地缓存状态的测试句子"}}
 	store.mu.Unlock()
-	ws := newConfigWebServer(store, nil)
+	ws, err := newConfigWebServer(store, nil)
+	if err != nil {
+		t.Fatalf("newConfigWebServer: %v", err)
+	}
 	ws.host = "192.168.1.50:8901"
 	h := ws.handler()
 	rec := httptest.NewRecorder()

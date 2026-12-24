@@ -910,9 +910,11 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 		px = clampInt(px, minPx, maxPx)
 		// Guard against overly long names: shrink further so the text width stays inside the box.
 		// Only overly long names are shrunk; short names keep the enlarged size.
+		// Measure once and derive the target size so each word adds at most one
+		// extra font size to the FontBook cache instead of one per 2px step.
 		maxTextW := cloudRect.Dx() - 32
-		for px > minPx && ui.MeasureString(mustFace(fb, ui.FontSerif, px), a.Name) > maxTextW {
-			px -= 2
+		if w := ui.MeasureString(mustFace(fb, ui.FontSerif, px), a.Name); w > maxTextW && w > 0 {
+			px = clampInt(px*maxTextW/w, minPx, px)
 		}
 
 		gray := uint8(0x68)

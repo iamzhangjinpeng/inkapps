@@ -82,7 +82,10 @@ const (
 )
 
 const (
-	defaultSyncTTL   = 2 * time.Hour
+	defaultSyncTTL = 2 * time.Hour
+	// Recommendations change faster than the user's own reading stats, so
+	// they expire sooner to keep the "为你推荐" shelf from going stale.
+	recommendSyncTTL = 30 * time.Minute
 	maxNotebookSync  = 12
 	minQuoteRunes    = 14
 	maxQuoteRunes    = 110
@@ -960,7 +963,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	}
 
 	needShelf := force || shelfUpdated == 0 || now.Sub(time.Unix(shelfUpdated, 0)) >= defaultSyncTTL
-	needRecommend := force || (shelfSource == ShelfSourceRecommend && (recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= defaultSyncTTL || !hasRec))
+	needRecommend := force || (shelfSource == ShelfSourceRecommend && (recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= recommendSyncTTL || !hasRec))
 	if !force {
 		allFresh := true
 		for _, m := range modes {
