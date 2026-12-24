@@ -728,23 +728,18 @@ func bookshelfPosterRows(bookCount, contentW, screenH int) int {
 	return clampInt(needRows, 3, maxRows)
 }
 
-// renderBookshelfPosterWallpaper renders a full-screen 4-to-5 shelf bookcase lockscreen.
+// renderBookshelfPosterWallpaper renders a full-screen 3-to-5 shelf bookcase lockscreen.
 func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray {
-	pal := wpPaletteFor(data.Config.Contrast)
 	c := ui.NewCanvas(w, h, 0xFF)
 	pad := roundInt(float64(w) * 0.048)
 	cw := w - 2*pad
-
-	// Centered minimal top header so top-left/right preview badges never overlap text.
-	cy := roundInt(float64(h) * 0.036)
-	titleFace := mustFace(fb, ui.FontSans, clampInt(w/34, 22, 30))
 	metaFace := mustFace(fb, ui.FontSans, clampInt(w/50, 15, 21))
 
-	hdr := "微信读书 · " + BookshelfSourceLabelCN(data.Config.BookshelfSource)
-	hw := ui.MeasureString(titleFace, hdr)
-	c.DrawText(titleFace, hdr, (w-hw)/2, cy, pal.text, 1)
-
-	shelfTop := cy + titleFace.Metrics().Height.Ceil() + 20
+	// Pure fullscreen bookcase without a top title bar; leave room for top badges in preview.
+	shelfTop := pad
+	if data.PreviewTopInset > shelfTop {
+		shelfTop = data.PreviewTopInset
+	}
 	footH := metaFace.Metrics().Height.Ceil() + roundInt(float64(h)*0.028)
 	shelfBot := h - footH - 12
 
@@ -753,6 +748,7 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 	DrawOrganicBookshelf(c, fb, image.Rect(pad, shelfTop, pad+cw, shelfBot), data.ShelfBooks, rows, seed, data.Config.Contrast, data.Config.BookshelfSource, data.ShelfSynced)
 
 	// Minimal centered footer with date + book count + reading time.
+	pal := wpPaletteFor(data.Config.Contrast)
 	footParts := []string{fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])}
 	if len(data.ShelfBooks) > 0 {
 		footParts = append(footParts, fmt.Sprintf("收录 %d 本", len(data.ShelfBooks)))

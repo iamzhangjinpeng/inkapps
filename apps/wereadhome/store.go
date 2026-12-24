@@ -1537,7 +1537,9 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 		seen := make(map[string]bool)
 		recOK := false
 		maxIdx := 0
-		for page := 0; page < 2 && len(recs) < 40 && ctx.Err() == nil; page++ {
+		// Fetch up to 6 pages (target ~60 books) so the "为你推荐" bookshelf stays
+		// richly populated even when the gateway returns ~10-12 items per page.
+		for page := 0; page < 6 && len(recs) < 64 && ctx.Err() == nil; page++ {
 			resp, err := client.FetchRecommend(ctx, apiKey, 24, maxIdx)
 			if err != nil {
 				if firstErr == nil {
@@ -1553,10 +1555,12 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 				break
 			}
 			added := 0
-			lastIdx := 0
+			lastIdx := maxIdx
 			for _, b := range resp.Books {
 				// Official discover.md: next maxIdx is the last item's searchIdx.
-				lastIdx = b.SearchIdx
+				if b.SearchIdx > lastIdx {
+					lastIdx = b.SearchIdx
+				}
 				title := strings.TrimSpace(b.ResolvedTitle())
 				if title == "" {
 					continue

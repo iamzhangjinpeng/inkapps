@@ -2376,3 +2376,51 @@ func TestFitAuthorNameSizeContract(t *testing.T) {
 		}
 	}
 }
+
+func TestRecommendFetchesMultiplePagesToFillBookshelf(t *testing.T) {
+	store := NewWeReadStore(t.TempDir())
+	if err := store.SetAPIKey("wrk-rec-pages"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var pages int
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] != "/book/recommend" {
+			_, _ = w.Write([]byte(`{"errcode":0}`))
+			return
+		}
+		pages++
+		start := 0
+		if v, ok := body["maxIdx"].(float64); ok {
+			start = int(v)
+		}
+		// Simulate gateway returning 12 books per page.
+		var items []map[string]any
+		for i := 1; i <= 12; i++ {
+			idx := start + i
+			items = append(items, map[string]any{
+				"bookId":    "r-" + jsonNumber(int64(idx)),
+				"title":     "推荐书" + jsonNumber(int64(idx)),
+				"author":    "作者",
+				"searchIdx": idx,
+			})
+		}
+		raw, _ := json.Marshal(map[string]any{"errcode": 0, "books": items})
+		_, _ = w.Write(raw)
+	}))
+
+	store.mu.RLock()
+	gen := store.clearGen
+	store.mu.RUnlock()
+	if _, err := store.syncBookshelf(context.Background(), store.client, "wrk-rec-pages", gen, false, true); err != nil {
+		t.Fatalf("syncBookshelf: %v", err)
+	}
+	recs := store.BookshelfBooks(ShelfSourceRecommend)
+	if len(recs) < 60 {
+		t.Fatalf("expected >=60 recommended books across multiple pages, got %d (pages=%d)", len(recs), pages)
+	}
+	if pages > 6 {
+		t.Fatalf("expected recommend pagination capped at 6 pages, got %d", pages)
+	}
+}
