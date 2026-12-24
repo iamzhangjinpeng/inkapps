@@ -52,56 +52,53 @@ type UIState struct {
 	Now           time.Time
 }
 
-var previewTemplateOrder = []string{
-	TplOneAuto,
-	TplOneHeatmap,
-	TplOneBar,
-	TplOneClock,
-	TplOneAuthor,
-	TplOneBookshelf,
-	TplBookshelfPoster,
-	TplDataPoster,
-	TplBookCover,
+var previewContentOrder = []string{
+	ContentAuto,
+	ContentHeatmap,
+	ContentBar,
+	ContentClock,
+	ContentAuthor,
+	ContentBookshelf,
+	ContentOverview,
+	ContentCover,
 }
 
-func templateLabelCN(tpl string) string {
-	switch tpl {
-	case TplOneAuto:
-		return "ONE·自动轮换"
-	case TplOneHeatmap:
-		return "ONE·年度热力"
-	case TplOneBar:
-		return "ONE·周期柱图"
-	case TplOneClock:
-		return "ONE·24h时钟"
-	case TplOneAuthor:
-		return "ONE·作者词云"
-	case TplOneBookshelf:
-		return "ONE·我的书架"
-	case TplBookshelfPoster:
-		return "满屏书架"
-	case TplDataPoster:
-		return "纯数据海报"
-	case TplBookCover:
-		return "最久阅读封面"
+func contentLabelCN(content string) string {
+	switch content {
+	case ContentAuto:
+		return "自动轮换"
+	case ContentHeatmap:
+		return "年度热力"
+	case ContentBar:
+		return "周期柱图"
+	case ContentClock:
+		return "24h 时钟"
+	case ContentAuthor:
+		return "作者词云"
+	case ContentBookshelf:
+		return "我的书架"
+	case ContentOverview:
+		return "数据总览"
+	case ContentCover:
+		return "阅读封面"
 	default:
-		return "ONE·自动轮换"
+		return "自动轮换"
 	}
 }
 
-func cyclePreviewTemplate(cur string, delta int) string {
+func cyclePreviewContent(cur string, delta int) string {
 	idx := 0
-	for i, t := range previewTemplateOrder {
-		if t == cur {
+	for i, c := range previewContentOrder {
+		if c == cur {
 			idx = i
 			break
 		}
 	}
-	n := len(previewTemplateOrder)
-	return previewTemplateOrder[(idx+delta%n+n)%n]
+	n := len(previewContentOrder)
+	return previewContentOrder[(idx+delta%n+n)%n]
 }
 
-// RenderDashboard renders the full interactive WeRead Home screen including optional overlays.
+// RenderDashboard renders the full interactive 微信读书 screen including optional overlays.
 func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status, st UIState) *ScreenLayout {
 	if st.Now.IsZero() {
 		st.Now = time.Now()
@@ -202,8 +199,8 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	// 1. Top Header Bar
 	topH := 86
 	brandFace := mustFace(fb, ui.FontSans, clampInt(w/28, 28, 38))
-	c.DrawText(brandFace, "WeRead Home", pad, (topH-brandFace.Metrics().Height.Ceil())/2, 0x08, 2)
-	brandW := ui.MeasureString(brandFace, "WeRead Home")
+	c.DrawText(brandFace, appName, pad, (topH-brandFace.Metrics().Height.Ceil())/2, 0x08, 2)
+	brandW := ui.MeasureString(brandFace, appName)
 	subHdrFace := mustFace(fb, ui.FontSans, 17)
 	subHdr := "阅读统计锁屏"
 	subW := ui.MeasureString(subHdrFace, subHdr)
@@ -412,7 +409,7 @@ func renderOnboardingEmpty(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, 
 	bodyFace := mustFace(fb, ui.FontSans, 22)
 	btnFace := mustFace(fb, ui.FontSans, 24)
 
-	t := "欢迎使用 WeRead Home"
+	t := "欢迎使用 " + appName
 	c.DrawText(titleFace, t, cx-ui.MeasureString(titleFace, t)/2, cy, 0x08, 2)
 	cy += 60
 
@@ -861,15 +858,6 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 	drawBtn(x0+halfW+gap, by2, halfW, "隐藏此句（不再轮换）", "quote:hide", false, false)
 }
 
-func isOneTemplate(tpl string) bool {
-	switch tpl {
-	case TplOneAuto, TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf:
-		return true
-	default:
-		return false
-	}
-}
-
 type settingsOpt struct {
 	lbl, act string
 	sel      bool
@@ -884,10 +872,9 @@ type settingsRow struct {
 func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeReadStore, status screensaver.Status, st UIState) []HitTarget {
 	var hits []HitTarget
 	cfg := store.Config()
-	isOne := isOneTemplate(cfg.Template)
 
-	// Build only the options relevant to the currently selected lockscreen type,
-	// so every button can stay large, uncrowded, and easy to tap on e-ink.
+	// Build only the options relevant to the current content + display mode, so
+	// every button can stay large, uncrowded, and easy to tap on e-ink.
 	var rows []settingsRow
 
 	viewLbl, viewAct := "数据看板", "open_dashboard"
@@ -905,113 +892,56 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	})
 
 	rows = append(rows, settingsRow{
-		label: "锁屏类型",
+		label: "展示内容",
 		opts: []settingsOpt{
-			{"ONE 日历", "tpl:one_group", isOne},
-			{"满屏书架", "tpl:" + TplBookshelfPoster, cfg.Template == TplBookshelfPoster},
-			{"数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
-			{"阅读封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},
+			{"自动轮换", "content:" + ContentAuto, cfg.Content == ContentAuto},
+			{"年度热力", "content:" + ContentHeatmap, cfg.Content == ContentHeatmap},
+			{"周期柱图", "content:" + ContentBar, cfg.Content == ContentBar},
+		},
+	})
+	rows = append(rows, settingsRow{
+		label: "",
+		opts: []settingsOpt{
+			{"24h 时钟", "content:" + ContentClock, cfg.Content == ContentClock},
+			{"作者词云", "content:" + ContentAuthor, cfg.Content == ContentAuthor},
+			{"我的书架", "content:" + ContentBookshelf, cfg.Content == ContentBookshelf},
+		},
+	})
+	rows = append(rows, settingsRow{
+		label: "",
+		opts: []settingsOpt{
+			{"数据总览", "content:" + ContentOverview, cfg.Content == ContentOverview},
+			{"阅读封面", "content:" + ContentCover, cfg.Content == ContentCover},
 		},
 	})
 
-	switch {
-	case isOne:
-		rows = append(rows, settingsRow{
-			label: "ONE 展示内容",
-			opts: []settingsOpt{
-				{"自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
-				{"年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
-				{"周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
-			},
-		})
-		rows = append(rows, settingsRow{
-			label: "",
-			opts: []settingsOpt{
-				{"24h 时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
-				{"作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
-				{"我的书架", "tpl:" + TplOneBookshelf, cfg.Template == TplOneBookshelf},
-			},
-		})
+	rows = append(rows, settingsRow{
+		label: "呈现方式",
+		opts: []settingsOpt{
+			{"全屏", "display:" + DisplayFullscreen, cfg.DisplayMode == DisplayFullscreen},
+			{"ONE 全屏", "display:" + DisplayOneFullscreen, cfg.DisplayMode == DisplayOneFullscreen},
+			{"ONE 卡片", "display:" + DisplayOneCard, cfg.DisplayMode == DisplayOneCard},
+		},
+	})
 
-		// Show only the sub-option that actually applies to the selected ONE chart.
-		switch cfg.Template {
-		case TplOneHeatmap:
-			kpiLbl := "指标卡：开"
-			if cfg.HeatmapHideKPI {
-				kpiLbl = "指标卡：关"
-			}
-			barLbl := "月度分布：开"
-			if cfg.HeatmapHideBar {
-				barLbl = "月度分布：关"
-			}
-			rows = append(rows, settingsRow{
-				label: "年度热力附加内容",
-				opts: []settingsOpt{
-					{kpiLbl, "heatkpi:toggle", !cfg.HeatmapHideKPI},
-					{barLbl, "heatbar:toggle", !cfg.HeatmapHideBar},
-				},
-			})
-		case TplOneBookshelf:
-			rows = append(rows, settingsRow{
-				label: "书架来源",
-				opts: []settingsOpt{
-					{"我的书架", "shelfsrc:" + ShelfSourceMine, cfg.BookshelfSource == ShelfSourceMine},
-					{"为你推荐", "shelfsrc:" + ShelfSourceRecommend, cfg.BookshelfSource == ShelfSourceRecommend},
-				},
-			})
+	switch cfg.Content {
+	case ContentHeatmap:
+		kpiLbl := "指标卡：开"
+		if cfg.HeatmapHideKPI {
+			kpiLbl = "指标卡：关"
 		}
-
-		// Every ONE layout can fall back to a bottom summary, which follows LockMode.
-		statsLabel := "统计周期"
-		if cfg.Template == TplOneHeatmap || cfg.Template == TplOneBookshelf {
-			statsLabel = "底部摘要周期"
+		barLbl := "月度分布：开"
+		if cfg.HeatmapHideBar {
+			barLbl = "月度分布：关"
 		}
 		rows = append(rows, settingsRow{
-			label: statsLabel,
+			label: "年度热力附加内容",
 			opts: []settingsOpt{
-				{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
-				{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
-				{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
-				{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
+				{kpiLbl, "heatkpi:toggle", !cfg.HeatmapHideKPI},
+				{barLbl, "heatbar:toggle", !cfg.HeatmapHideBar},
 			},
 		})
-
-		rows = append(rows, settingsRow{
-			label:      "外框与圆角",
-			splitAfter: 3,
-			opts: []settingsOpt{
-				{"海报框", "frame:" + FramePoster, cfg.Frame == FramePoster},
-				{"留白卡", "frame:" + FrameCard, cfg.Frame == FrameCard},
-				{"全屏", "frame:" + FrameFullscreen, cfg.Frame == FrameFullscreen},
-				{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
-				{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
-			},
-		})
-
-		rows = append(rows, settingsRow{
-			label:      "底部金句",
-			splitAfter: 2,
-			opts: []settingsOpt{
-				{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
-				{"每次随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
-				{"划线+想法", "qsrc:" + QuoteSourceAll, cfg.QuoteSource == QuoteSourceAll},
-				{"仅想法", "qsrc:" + QuoteSourceThought, cfg.QuoteSource == QuoteSourceThought},
-				{"仅摘要", "qsrc:" + QuoteSourceSummary, cfg.QuoteSource == QuoteSourceSummary},
-			},
-		})
-
-		rows = append(rows, settingsRow{
-			label:      "句库与对比度",
-			splitAfter: 2,
-			opts: []settingsOpt{
-				{"全部句库", "favscope:all", !cfg.FavoritesOnly},
-				{"仅收藏", "favscope:only", cfg.FavoritesOnly},
-				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
-				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
-			},
-		})
-
-	case cfg.Template == TplBookshelfPoster:
+	case ContentBookshelf:
 		rows = append(rows, settingsRow{
 			label: "书架来源",
 			opts: []settingsOpt{
@@ -1019,24 +949,13 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 				{"为你推荐", "shelfsrc:" + ShelfSourceRecommend, cfg.BookshelfSource == ShelfSourceRecommend},
 			},
 		})
-		rows = append(rows, settingsRow{
-			label: "统计周期",
-			opts: []settingsOpt{
-				{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
-				{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
-				{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
-				{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
-			},
-		})
-		rows = append(rows, settingsRow{
-			label: "画面对比度",
-			opts: []settingsOpt{
-				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
-				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
-			},
-		})
+	}
 
-	case cfg.Template == TplDataPoster:
+	// Fullscreen heatmap/clock always render annual data, so the period control
+	// would have no visible effect for those two combinations.
+	showPeriodControls := !(cfg.DisplayMode == DisplayFullscreen &&
+		(cfg.Content == ContentHeatmap || cfg.Content == ContentClock))
+	if showPeriodControls {
 		rows = append(rows, settingsRow{
 			label: "统计周期",
 			opts: []settingsOpt{
@@ -1046,43 +965,41 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 				{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
 			},
 		})
+	}
 
-	case cfg.Template == TplBookCover:
-		rows = append(rows, settingsRow{
-			label: "统计周期",
-			opts: []settingsOpt{
-				{"本周", "lockmode:" + ModeWeekly, cfg.LockMode == ModeWeekly},
-				{"本月", "lockmode:" + ModeMonthly, cfg.LockMode == ModeMonthly},
-				{"本年", "lockmode:" + ModeAnnually, cfg.LockMode == ModeAnnually},
-				{"总计", "lockmode:" + ModeOverall, cfg.LockMode == ModeOverall},
-			},
-		})
-		rows = append(rows, settingsRow{
-			label:      "圆角与对比度",
-			splitAfter: 2,
-			opts: []settingsOpt{
-				{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
-				{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
-				{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
-				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
-			},
-		})
+	rows = append(rows, settingsRow{
+		label:      "圆角与对比度",
+		splitAfter: 2,
+		opts: []settingsOpt{
+			{"圆角", "corner:" + CornerRound, cfg.Corner == CornerRound},
+			{"直角", "corner:" + CornerSquare, cfg.Corner == CornerSquare},
+			{"高对比", "contrast:" + ContrastHigh, cfg.Contrast == ContrastHigh},
+			{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
+		},
+	})
+
+	// Quote settings only matter when the selected combination renders a quote:
+	// all ONE modes except reading cover (its bottom slot shows the book itself),
+	// plus fullscreen reading cover.
+	showQuoteControls := cfg.DisplayMode != DisplayFullscreen && cfg.Content != ContentCover ||
+		cfg.DisplayMode == DisplayFullscreen && cfg.Content == ContentCover
+	if showQuoteControls {
 		rows = append(rows, settingsRow{
 			label:      "底部金句",
 			splitAfter: 2,
 			opts: []settingsOpt{
 				{"每日一签", "qref:" + QuoteRefreshDaily, cfg.QuoteRefresh == QuoteRefreshDaily},
 				{"每次随机", "qref:" + QuoteRefreshRandom, cfg.QuoteRefresh == QuoteRefreshRandom},
-				{"全部句库", "favscope:all", !cfg.FavoritesOnly},
-				{"仅收藏", "favscope:only", cfg.FavoritesOnly},
-			},
-		})
-		rows = append(rows, settingsRow{
-			label: "划线来源",
-			opts: []settingsOpt{
 				{"划线+想法", "qsrc:" + QuoteSourceAll, cfg.QuoteSource == QuoteSourceAll},
 				{"仅想法", "qsrc:" + QuoteSourceThought, cfg.QuoteSource == QuoteSourceThought},
 				{"仅摘要", "qsrc:" + QuoteSourceSummary, cfg.QuoteSource == QuoteSourceSummary},
+			},
+		})
+		rows = append(rows, settingsRow{
+			label: "",
+			opts: []settingsOpt{
+				{"全部句库", "favscope:all", !cfg.FavoritesOnly},
+				{"仅收藏", "favscope:only", cfg.FavoritesOnly},
 			},
 		})
 	}
@@ -1190,7 +1107,7 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	sFace := mustFace(fb, ui.FontSans, sPx)
 	bFace := mustFace(fb, ui.FontSans, bPx)
 
-	c.DrawText(tFace, "WeRead Home 设置", mx+pad, cy, 0x08, 2)
+	c.DrawText(tFace, appName+"设置", mx+pad, cy, 0x08, 2)
 	closeW := clampInt(mw/8, 92, 116)
 	closeH := maxInt(36, hdrStep-8)
 	closeR := image.Rect(mx+mw-pad-closeW, cy-4, mx+mw-pad, cy-4+closeH)
@@ -1203,7 +1120,7 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	ssText := "当前锁屏：Kindle 原生屏保"
 	if status.Active {
 		if status.IsCurrentOwner(appID) {
-			ssText = "当前锁屏：WeRead Home 已开启"
+			ssText = "当前锁屏：" + appName + "已开启"
 		} else {
 			ssText = "当前锁屏：" + status.OwnerName + "（开启将自动切换）"
 		}

@@ -20,7 +20,26 @@ import (
 	"unicode/utf8"
 )
 
-// Lockscreen template styles.
+// Lockscreen content types (what data to show), independent from presentation mode.
+const (
+	ContentAuto      = "auto"
+	ContentHeatmap   = "heatmap"
+	ContentBar       = "bar"
+	ContentClock     = "clock"
+	ContentAuthor    = "author"
+	ContentBookshelf = "bookshelf"
+	ContentOverview  = "overview"
+	ContentCover     = "cover"
+)
+
+// Lockscreen presentation modes (how the selected content is laid out).
+const (
+	DisplayFullscreen    = "fullscreen"
+	DisplayOneFullscreen = "one_fullscreen"
+	DisplayOneCard       = "one_card"
+)
+
+// Legacy template identifiers kept only for migrating existing config.json files.
 const (
 	TplOneAuto         = "one_auto"
 	TplOneHeatmap      = "one_heatmap"
@@ -74,8 +93,10 @@ const (
 // AppConfig holds user settings and the local WeRead Skill API Key.
 type AppConfig struct {
 	APIKey           string   `json:"api_key"`
-	Template         string   `json:"template"`
-	Frame            string   `json:"frame"`
+	Content          string   `json:"content"`
+	DisplayMode      string   `json:"display_mode"`
+	Template         string   `json:"template,omitempty"` // legacy config.json field; migrated and cleared on normalize
+	Frame            string   `json:"frame,omitempty"`    // legacy config.json field; normalized to poster
 	Corner           string   `json:"corner"`
 	Contrast         string   `json:"contrast"`
 	LockMode         string   `json:"lock_mode"`     // weekly / monthly / annually / overall
@@ -94,7 +115,8 @@ type AppConfig struct {
 
 func defaultConfig() AppConfig {
 	return AppConfig{
-		Template:        TplOneAuto,
+		Content:         ContentAuto,
+		DisplayMode:     DisplayOneCard,
 		Frame:           FramePoster,
 		Corner:          CornerRound,
 		Contrast:        ContrastHigh,
@@ -105,20 +127,57 @@ func defaultConfig() AppConfig {
 	}
 }
 
-func (c *AppConfig) normalize() {
-	switch c.Template {
-	case TplOneAuto, TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf, TplBookshelfPoster, TplDataPoster, TplBookCover:
+func migrateLegacyTemplate(tpl, frame string) (content, mode string) {
+	mode = DisplayOneCard
+	if frame == FrameFullscreen {
+		mode = DisplayOneFullscreen
+	}
+	switch tpl {
+	case TplOneHeatmap:
+		content = ContentHeatmap
+	case TplOneBar:
+		content = ContentBar
+	case TplOneClock:
+		content = ContentClock
+	case TplOneAuthor:
+		content = ContentAuthor
+	case TplOneBookshelf:
+		content = ContentBookshelf
+	case TplBookshelfPoster:
+		return ContentBookshelf, DisplayFullscreen
+	case TplDataPoster:
+		return ContentOverview, DisplayFullscreen
+	case TplBookCover:
+		return ContentCover, DisplayFullscreen
 	default:
-		c.Template = TplOneAuto
+		content = ContentAuto
+	}
+	return content, mode
+}
+
+func (c *AppConfig) normalize() {
+	// Migrate configs written before content and display_mode were split apart.
+	if c.Content == "" {
+		content, mode := migrateLegacyTemplate(c.Template, c.Frame)
+		c.Content, c.DisplayMode = content, mode
+	}
+	c.Template = ""
+	switch c.Content {
+	case ContentAuto, ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookshelf, ContentOverview, ContentCover:
+	default:
+		c.Content = ContentAuto
+	}
+	switch c.DisplayMode {
+	case DisplayFullscreen, DisplayOneFullscreen, DisplayOneCard:
+	default:
+		c.DisplayMode = DisplayOneCard
 	}
 	if c.BookshelfSource != ShelfSourceRecommend {
 		c.BookshelfSource = ShelfSourceMine
 	}
-	switch c.Frame {
-	case FramePoster, FrameCard, FrameFullscreen:
-	default:
-		c.Frame = FramePoster
-	}
+	// The legacy card/poster frame split is folded into the unified ONE card
+	// presentation mode; keep the field only for old config.json compatibility.
+	c.Frame = FramePoster
 	if c.Corner != CornerSquare {
 		c.Corner = CornerRound
 	}
@@ -836,7 +895,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	s.mu.RLock()
 	apiKey := strings.TrimSpace(s.cfg.APIKey)
 	lockMode := s.cfg.LockMode
-	template := s.cfg.Template
+	content := s.cfg.Content
 	quoteRefresh := s.cfg.QuoteRefresh
 	shelfSource := s.cfg.BookshelfSource
 	client := s.client
@@ -887,11 +946,11 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	quotesSynced := false
 	shelfSynced := false
 	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
-	activeTemplate := template
-	if activeTemplate == TplOneAuto && quoteRefresh != QuoteRefreshRandom {
-		activeTemplate = ResolveOneChartVariant(activeTemplate, quoteRefresh, now, 0)
+	activeContent := content
+	if activeContent == ContentAuto && quoteRefresh != QuoteRefreshRandom {
+		activeContent = ResolveActiveContent(activeContent, quoteRefresh, now, 0)
 	}
-	bookshelfPriority := activeTemplate == TplOneBookshelf || activeTemplate == TplBookshelfPoster
+	bookshelfPriority := activeContent == ContentBookshelf
 
 	syncShelfIfNeeded := func() {
 		if (needShelf || needRecommend) && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
@@ -1275,13 +1334,14 @@ func (s *WeReadStore) SelectQuote(now time.Time, seq int) *QuoteEntry {
 	return &cp
 }
 
-// ResolveOneChartVariant resolves TplOneAuto into one of the ONE-style chart variants.
-func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) string {
-	switch tpl {
-	case TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf:
-		return tpl
-	case TplOneAuto:
-		variants := []string{TplOneHeatmap, TplOneBar, TplOneClock, TplOneAuthor, TplOneBookshelf}
+// ResolveActiveContent resolves ContentAuto into one of the chart/bookshelf
+// contents. Presentation mode is intentionally not involved.
+func ResolveActiveContent(content, quoteRefresh string, now time.Time, seq int) string {
+	switch content {
+	case ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookshelf, ContentOverview, ContentCover:
+		return content
+	case ContentAuto:
+		variants := []string{ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookshelf}
 		if quoteRefresh == QuoteRefreshRandom {
 			if seq < 0 {
 				seq = 0
@@ -1290,7 +1350,7 @@ func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) st
 		}
 		return variants[now.YearDay()%len(variants)]
 	default:
-		return TplOneHeatmap
+		return ContentHeatmap
 	}
 }
 
@@ -1556,18 +1616,21 @@ func (s *WeReadStore) BookshelfBooks(source string) []BookshelfBook {
 func ApplyPreset(cfg *AppConfig, preset string) {
 	switch preset {
 	case "one":
-		cfg.Template = TplOneAuto
+		cfg.Content = ContentAuto
+		cfg.DisplayMode = DisplayOneCard
 		cfg.Frame = FramePoster
 		cfg.Corner = CornerRound
 		cfg.Contrast = ContrastHigh
 	case "poster":
-		cfg.Template = TplDataPoster
-		cfg.Frame = FrameFullscreen
+		cfg.Content = ContentOverview
+		cfg.DisplayMode = DisplayFullscreen
+		cfg.Frame = FramePoster
 		cfg.Corner = CornerRound
 		cfg.Contrast = ContrastHigh
 	case "cover":
-		cfg.Template = TplBookCover
-		cfg.Frame = FrameFullscreen
+		cfg.Content = ContentCover
+		cfg.DisplayMode = DisplayFullscreen
+		cfg.Frame = FramePoster
 		cfg.Corner = CornerRound
 		cfg.Contrast = ContrastHigh
 	}

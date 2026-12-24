@@ -245,7 +245,7 @@ var configPageTmpl = template.Must(template.New("cfg").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>WeRead Home · API Key 配置</title>
+<title>微信读书 · API Key 配置</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:18px 14px 40px;background:#f5f6f8;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;font-size:15px;line-height:1.5}
@@ -272,7 +272,7 @@ input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>WeRead Home · Kindle</h1>
+    <h1>微信读书 · Kindle</h1>
     <p class="sub">通过微信读书官方 Skill API Key 连接你的个人阅读统计与划线</p>
   </div>
 
@@ -379,7 +379,7 @@ var resultPageTmpl = template.Must(template.New("result").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>WeRead Home · {{.Title}}</title>
+<title>微信读书 · {{.Title}}</title>
 <style>
 body{margin:0;padding:28px 18px;background:#f5f6f8;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;line-height:1.6}
 .card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:24px 20px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
@@ -392,7 +392,7 @@ p{margin:0;color:#374151;font-size:15px}
 <div class="card">
   <h1>{{.Title}}</h1>
   <p>{{.Message}}</p>
-  <p class="note">WeRead Home · 仅在本机局域网临时服务中处理，不经过第三方服务器。</p>
+  <p class="note">微信读书 · 仅在本机局域网临时服务中处理，不经过第三方服务器。</p>
 </div>
 </body>
 </html>`))

@@ -36,7 +36,7 @@ func wpPaletteFor(contrast string) wpPalette {
 	}
 }
 
-// WallpaperData bundles all pre-fetched inputs needed to render any WeRead Home lockscreen.
+// WallpaperData bundles all pre-fetched inputs needed to render any 微信读书 lockscreen.
 type WallpaperData struct {
 	Now         time.Time
 	Config      AppConfig
@@ -53,34 +53,79 @@ type WallpaperData struct {
 	PreviewTopInset int
 }
 
-// RenderWallpaper renders the configured WeRead Home lockscreen template at (w, h).
+// RenderWallpaper renders the configured content in the selected presentation
+// mode. Content and presentation are independent: every content type supports
+// fullscreen, ONE fullscreen and ONE card.
 func RenderWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray {
 	if data.Now.IsZero() {
 		data.Now = time.Now()
 	}
 	cfg := data.Config
 	cfg.normalize()
+	cfg.Content = ResolveActiveContent(cfg.Content, cfg.QuoteRefresh, data.Now, data.Seq)
 	data.Config = cfg
 
-	switch cfg.Template {
-	case TplDataPoster:
-		return renderDataPosterWallpaper(fb, data, w, h)
-	case TplBookCover:
-		return renderBookCoverWallpaper(fb, data, w, h)
-	case TplBookshelfPoster:
-		return renderBookshelfPosterWallpaper(fb, data, w, h)
-	default:
-		variant := ResolveOneChartVariant(cfg.Template, cfg.QuoteRefresh, data.Now, data.Seq)
-		return renderOneCalendarWallpaper(fb, data, variant, w, h)
+	if cfg.DisplayMode == DisplayFullscreen {
+		switch cfg.Content {
+		case ContentOverview:
+			return renderDataPosterWallpaper(fb, data, w, h)
+		case ContentCover:
+			return renderBookCoverWallpaper(fb, data, w, h)
+		case ContentBookshelf:
+			return renderBookshelfPosterWallpaper(fb, data, w, h)
+		default:
+			return renderContentFullscreenWallpaper(fb, data, cfg.Content, w, h)
+		}
 	}
+	return renderOneCalendarWallpaper(fb, data, cfg.Content, w, h)
+}
+
+// renderContentFullscreenWallpaper draws a single content panel edge-to-edge
+// without ONE's date, quote or card chrome.
+func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, content string, w, h int) *image.Gray {
+	c := ui.NewCanvas(w, h, 0xFF)
+	padX := roundInt(float64(w) * 0.055)
+	top := roundInt(float64(h) * 0.06)
+	if data.PreviewTopInset > top {
+		top = data.PreviewTopInset
+	}
+	bottom := h - roundInt(float64(h)*0.045)
+	rect := image.Rect(padX, top, w-padX, bottom)
+	switch content {
+	case ContentBar:
+		stat := data.PeriodStat
+		if stat == nil {
+			stat = data.AnnualStat
+		}
+		drawOneBarPanel(c, fb, rect, stat, data.Config.LockMode, data.Now.Location())
+	case ContentClock:
+		stat := data.AnnualStat
+		if stat == nil || len(stat.PreferTime) < 24 {
+			stat = data.PeriodStat
+		}
+		drawOneClockPanel(c, fb, rect, stat)
+	case ContentAuthor:
+		stat := data.PeriodStat
+		if stat == nil || len(BuildAuthorWeights(stat)) == 0 {
+			stat = data.AnnualStat
+		}
+		drawOneAuthorPanel(c, fb, rect, BuildAuthorWeights(stat), data.Config.LockMode)
+	default: // ContentHeatmap
+		stat := data.AnnualStat
+		if stat == nil {
+			stat = data.PeriodStat
+		}
+		drawOneHeatmapPanel(c, fb, rect, stat, data.Now, data.Config.HeatmapHideKPI, data.Config.HeatmapHideBar)
+	}
+	return c.Img
 }
 
 // renderOneCalendarWallpaper builds the ONE-inspired calendar lockscreen:
-// top 68% WeRead Skill chart + 4.5% dark band + bottom-left quote/summary + bottom-right calendar.
-func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant string, w, h int) *image.Gray {
+// top 68% selected content + 4.5% dark band + bottom-left quote/summary + bottom-right calendar.
+func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType string, w, h int) *image.Gray {
 	cfg := data.Config
 	pal := wpPaletteFor(cfg.Contrast)
-	isCard := cfg.Frame == FrameCard || cfg.Frame == FramePoster
+	isCard := cfg.DisplayMode == DisplayOneCard
 
 	c := ui.NewCanvas(w, h, pal.canvas)
 
@@ -109,12 +154,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		c.FillRoundedRect(cardRect.Min.X, cardRect.Min.Y+roundInt(float64(h)*0.006), cardRect.Dx(), cardRect.Dy(), cardRadius, 0xC4)
 		c.StrokeRoundedRect(cardRect.Min.X, cardRect.Min.Y, cardRect.Dx(), cardRect.Dy(), cardRadius, 2, pal.rule, pal.card)
 
-		if cfg.Frame == FramePoster {
-			contentRect = cardRect
-		} else {
-			pad := roundInt(float64(w) * 0.030)
-			contentRect = image.Rect(cardRect.Min.X+pad, cardRect.Min.Y+pad, cardRect.Max.X-pad, cardRect.Max.Y-pad)
-		}
+		contentRect = cardRect
 		headerY = roundInt(float64(cardY) * 0.40)
 		headerH = roundInt(float64(cardY) * 0.40)
 		below := h - cardRect.Max.Y
@@ -143,11 +183,11 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 	infoW := cw - dateW
 	pad := roundInt(float64(cw) * 0.042)
 
-	// 1. Top 68% WeRead Skill visual chart area.
+	// 1. Top 68% selected content area.
 	var catLabel string
 	chartRect := image.Rect(pad, pad, cw-pad, chartH-pad/2)
-	switch variant {
-	case TplOneBar:
+	switch contentType {
+	case ContentBar:
 		stat := data.PeriodStat
 		if stat == nil {
 			stat = data.AnnualStat
@@ -157,7 +197,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		if stat != nil {
 			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
 		}
-	case TplOneClock:
+	case ContentClock:
 		stat := data.AnnualStat
 		if stat == nil || len(stat.PreferTime) < 24 {
 			stat = data.PeriodStat
@@ -167,7 +207,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		if stat != nil && stat.PreferTimeWord != "" {
 			catLabel += " · " + stat.PreferTimeWord
 		}
-	case TplOneAuthor:
+	case ContentAuthor:
 		stat := data.PeriodStat
 		if stat == nil || len(BuildAuthorWeights(stat)) == 0 {
 			stat = data.AnnualStat
@@ -178,13 +218,22 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 		if len(authors) > 0 {
 			catLabel += " · 最常读 " + authors[0].Name
 		}
-	case TplOneBookshelf:
+	case ContentBookshelf:
 		drawOneBookshelfPanel(content, fb, chartRect, data.ShelfBooks, cfg.BookshelfSource, data.ShelfSynced, bookshelfSeed(data), cfg.Contrast)
 		catLabel = fmt.Sprintf("纸墨书架 · %s", BookshelfSourceLabelCN(cfg.BookshelfSource))
 		if len(data.ShelfBooks) > 0 {
 			catLabel += fmt.Sprintf(" · 共 %d 本", len(data.ShelfBooks))
 		}
-	default: // TplOneHeatmap
+	case ContentOverview:
+		drawOneOverviewPanel(content, fb, chartRect, data)
+		catLabel = fmt.Sprintf("数据总览 · %s阅读", ModeLabelCN(cfg.LockMode))
+		if data.PeriodStat != nil {
+			catLabel += " · " + FormatDurationCN(data.PeriodStat.TotalReadTime)
+		}
+	case ContentCover:
+		topTitle := drawOneCoverPanel(content, fb, chartRect, data)
+		catLabel = "最久阅读 · " + topTitle
+	default: // ContentHeatmap
 		stat := data.AnnualStat
 		if stat == nil {
 			stat = data.PeriodStat
@@ -210,25 +259,31 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, variant str
 	content.FillRect(infoW, infoTop, dateW, infoH, pal.date)
 	content.FillRect(infoW, infoTop+pad/2, 2, maxInt(1, infoH-pad), pal.rule)
 
-	quoteText := BuildFallbackSummary(data.PeriodStat, cfg.LockMode)
-	quoteAttr := ""
-	if data.Quote != nil && data.Quote.Text != "" {
-		quoteText = "“" + data.Quote.Text + "”"
-		if data.Quote.BookTitle != "" {
-			quoteAttr = "—— 《" + data.Quote.BookTitle + "》"
-			if data.Quote.Author != "" {
-				quoteAttr += " · " + data.Quote.Author
+	infoRect := image.Rect(pad, infoTop+pad/2, infoW-pad, infoTop+infoH-pad/2)
+	if contentType == ContentCover {
+		// Reading cover uses the bottom "quote" slot for the book itself.
+		drawCoverInfoBlock(content, fb, infoRect, data, pal)
+	} else {
+		quoteText := BuildFallbackSummary(data.PeriodStat, cfg.LockMode)
+		quoteAttr := ""
+		if data.Quote != nil && data.Quote.Text != "" {
+			quoteText = "“" + data.Quote.Text + "”"
+			if data.Quote.BookTitle != "" {
+				quoteAttr = "—— 《" + data.Quote.BookTitle + "》"
+				if data.Quote.Author != "" {
+					quoteAttr += " · " + data.Quote.Author
+				}
 			}
 		}
+		drawAutoFitQuote(content, fb, infoRect, quoteText, quoteAttr, pal.text, pal.muted)
 	}
-	drawAutoFitQuote(content, fb, image.Rect(pad, infoTop+pad/2, infoW-pad, infoTop+infoH-pad/2), quoteText, quoteAttr, pal.text, pal.muted)
 
 	// 4. Right-hand ONE Calendar column (DAY xxx / Big Day Numeral / Mon.YYYY).
 	drawOneDateColumn(content, fb, image.Rect(infoW+4, infoTop+pad/2, cw-4, infoTop+infoH-pad/2), data.Now, pal)
 
 	// Blit content onto main canvas with rounded-corner clipping.
 	if isCard {
-		blitRounded(c, content, contentRect, cardRect, cardRadius, cfg.Frame == FramePoster)
+		blitRounded(c, content, contentRect, cardRect, cardRadius, true)
 		hdrFace := mustFace(fb, ui.FontSans, clampInt(roundInt(float64(w)*0.022), 14, 24))
 		hdrText := "WEREAD · 微信读书"
 		hw := ui.MeasureString(hdrFace, hdrText)
@@ -431,6 +486,175 @@ func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, aut
 	DrawAuthorWordCloud(c, fb, image.Rect(x0, curY, x0+w, y0+h), authors, "")
 }
 
+func coverTopBook(data WallpaperData) (title, author string, readTime int64, ok bool) {
+	if data.PeriodStat != nil && len(data.PeriodStat.ReadLongest) > 0 {
+		top := data.PeriodStat.ReadLongest[0]
+		return top.DisplayTitle(), top.DisplayAuthor(), top.ReadTime, true
+	}
+	return "", "", 0, false
+}
+
+func drawOneCoverPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, data WallpaperData) string {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	title, _, _, ok := coverTopBook(data)
+	heading := "最久阅读"
+	if ok && strings.TrimSpace(title) != "" {
+		heading = "《" + title + "》"
+	}
+	coverH := minInt(h-16, roundInt(float64(w)*0.62*1.38))
+	if coverH < 120 {
+		coverH = maxInt(120, h-16)
+	}
+	coverW := roundInt(float64(coverH) / 1.38)
+	cx := x0 + w/2
+	coverX := cx - coverW/2
+	coverY := y0 + maxInt(0, (h-coverH)/2)
+
+	c.FillRoundedRect(coverX+8, coverY+10, coverW, coverH, 6, 0xC4)
+	if data.TopCover != nil {
+		c.StrokeRoundedRect(coverX, coverY, coverW, coverH, 0, 2, 0x22, 0xFF)
+		grayCover := screensaver.RenderImageToGray(data.TopCover, coverW-4, coverH-4, screensaver.FitFill, true)
+		copyGrayAt(c.Img, grayCover, coverX+2, coverY+2)
+	} else {
+		c.StrokeRoundedRect(coverX, coverY, coverW, coverH, 8, 2, 0x22, 0xF4)
+		f := mustFace(fb, ui.FontSerif, clampInt(coverW/8, 18, 28))
+		lbl := "微信读书"
+		if ok {
+			lbl = title
+		}
+		lns := ui.WrapText(f, lbl, coverW-28)
+		th := ui.MeasureWrappedHeight(f, lns, 1.35)
+		c.DrawWrappedText(f, lns, coverX+14, coverY+(coverH-th)/2, 1.35, 0x22, 1)
+	}
+	return heading
+}
+
+func drawCoverInfoBlock(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, data WallpaperData, pal wpPalette) {
+	w, h := rect.Dx(), rect.Dy()
+	if w < 80 || h < 40 {
+		return
+	}
+	title, author, readTime, ok := coverTopBook(data)
+	if !ok || strings.TrimSpace(title) == "" {
+		title = "最久阅读"
+	}
+	titleText := "《" + title + "》"
+	meta := ModeLabelCN(data.Config.LockMode) + "最久阅读"
+	if ok {
+		meta = ModeLabelCN(data.Config.LockMode) + "已读 " + FormatDurationCN(readTime)
+		if strings.TrimSpace(author) != "" {
+			meta = author + " · " + meta
+		}
+	}
+
+	metaFace := mustFace(fb, ui.FontSans, clampInt(w/38, 14, 20))
+	meta = truncateToWidth(metaFace, meta, w)
+	metaH := metaFace.Metrics().Height.Ceil()
+
+	maxPx := clampInt(w/18, 22, 34)
+	minPx := clampInt(w/30, 16, maxPx)
+	var titleLines []string
+	titlePx := maxPx
+	for px := maxPx; px >= minPx; px-- {
+		f := mustFace(fb, ui.FontSerif, px)
+		lns := ui.WrapText(f, titleText, w)
+		if len(lns) > 2 {
+			lns = lns[:2]
+			r := []rune(lns[1])
+			if len(r) > 2 {
+				lns[1] = string(r[:len(r)-2]) + "…"
+			}
+		}
+		if ui.MeasureWrappedHeight(f, lns, 1.35)+13+metaH <= h || px == minPx {
+			titlePx = px
+			titleLines = lns
+			break
+		}
+	}
+	titleFace := mustFace(fb, ui.FontSerif, titlePx)
+	titleH := ui.MeasureWrappedHeight(titleFace, titleLines, 1.35)
+	totalH := titleH + 13 + metaH
+	startY := rect.Min.Y + maxInt(0, (h-totalH)/2)
+	drawnH := c.DrawWrappedText(titleFace, titleLines, rect.Min.X, startY, 1.35, pal.text, 1)
+	c.DrawText(metaFace, meta, rect.Min.X, startY+drawnH+13, pal.muted, 0)
+}
+
+func drawOneOverviewPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, data WallpaperData) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	cfg := data.Config
+	stat := data.PeriodStat
+	if stat == nil {
+		stat = data.AnnualStat
+	}
+	titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
+	subFace := mustFace(fb, ui.FontSans, clampInt(w/42, 15, 22))
+	title := ModeLabelCN(cfg.LockMode) + "数据总览"
+	c.DrawText(titleFace, title, x0, y0, 0x11, 1)
+
+	curY := y0 + titleFace.Metrics().Height.Ceil() + 18
+	totalSec, avgSec := int64(0), int64(0)
+	readDays := 0
+	if stat != nil {
+		totalSec = stat.TotalReadTime
+		avgSec = stat.DayAverageReadTime
+		readDays = stat.ReadDays
+	}
+	curStreak, _ := ComputeStreaks(func() map[string]int64 {
+		if data.AnnualStat != nil {
+			return data.AnnualStat.DailyReadTimes
+		}
+		return nil
+	}(), data.Now)
+	right := fmt.Sprintf("%s · %d天", FormatDurationCN(totalSec), readDays)
+	rw := ui.MeasureString(subFace, right)
+	c.DrawText(subFace, right, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-subFace.Metrics().Height.Ceil())/2, 0x33, 0)
+
+	kpiH := clampInt(roundInt(float64(h)*0.17), 72, 110)
+	kgap := 12
+	cardW := (w - 3*kgap) / 4
+	kpis := [4]struct{ lbl, val string }{
+		{"总时长", FormatDurationShort(totalSec)},
+		{"有效天数", fmt.Sprintf("%d天", readDays)},
+		{"自然日均", FormatDurationShort(avgSec)},
+		{"连续阅读", fmt.Sprintf("%d天", curStreak)},
+	}
+	kLbl := mustFace(fb, ui.FontSans, clampInt(w/58, 12, 17))
+	for i, k := range kpis {
+		kx := x0 + i*(cardW+kgap)
+		c.StrokeRoundedRect(kx, curY, cardW, kpiH, 10, 1, 0xCC, 0xFA)
+		c.DrawText(kLbl, k.lbl, kx+10, curY+10, 0x66, 0)
+		val := fitFaceToWidth(fb, ui.FontSans, k.val, cardW-20, clampInt(w/38, 17, 25), 13)
+		c.DrawText(val, k.val, kx+10, curY+12+kLbl.Metrics().Height.Ceil()+6, 0x11, 1)
+	}
+	curY += kpiH + 18
+	avail := y0 + h - curY
+	if avail < 90 {
+		return
+	}
+	var daily map[string]int64
+	var gears []int64
+	if data.AnnualStat != nil {
+		daily = data.AnnualStat.DailyReadTimes
+		gears = data.AnnualStat.ReadTimeGears
+	}
+	pts := BuildBarPoints(stat, cfg.LockMode, data.Now.Location())
+	if avail >= 300 {
+		hmTitleFace := mustFace(fb, ui.FontSans, clampInt(w/48, 14, 19))
+		c.DrawText(hmTitleFace, fmt.Sprintf("%d 年度阅读热力图", data.Now.Year()), x0, curY, 0x11, 1)
+		curY += hmTitleFace.Metrics().Height.Ceil() + 8
+		avail = y0 + h - curY
+		hmH := maxInt(110, roundInt(float64(avail)*0.42))
+		DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), data.Now.Year(), daily, gears, data.Now.Location())
+		curY += hmH + 16
+		avail = y0 + h - curY
+		if avail >= 110 {
+			DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, ModeLabelCN(cfg.LockMode)+"阅读趋势")
+		}
+	} else {
+		DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, y0+h), pts, ModeLabelCN(cfg.LockMode)+"阅读趋势")
+	}
+}
+
 // renderDataPosterWallpaper renders a full-screen high-density reading dashboard poster.
 func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray {
 	c := ui.NewCanvas(w, h, 0xFF)
@@ -440,7 +664,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 
 	// Centered header so top-left/right preview badges never overlap title or date.
 	brandFace := mustFace(fb, ui.FontSans, clampInt(w/30, 26, 36))
-	brand := "WeRead Home"
+	brand := "微信读书"
 	bw := ui.MeasureString(brandFace, brand)
 	c.DrawText(brandFace, brand, (w-bw)/2, cy, 0x08, 1)
 	cy += brandFace.Metrics().Height.Ceil() + clampInt(roundInt(float64(h)*0.012), 10, 18)
@@ -550,7 +774,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 
 	// Footer
 	footFace := mustFace(fb, ui.FontSans, 16)
-	foot := fmt.Sprintf("%s · %s  ·  WEREAD HOME", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
+	foot := fmt.Sprintf("%s · %s  ·  微信读书", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
 	fw := ui.MeasureString(footFace, foot)
 	c.DrawText(footFace, foot, (w-fw)/2, h-pad-18, 0x77, 0)
 	return c.Img
@@ -780,7 +1004,7 @@ func copyGrayAt(dst, src *image.Gray, dstX, dstY int) {
 	}
 }
 
-// RenderCoverIcon draws the 600x900 Kindle bookshelf cover icon for WeRead Home.
+// RenderCoverIcon draws the 600x900 Kindle bookshelf cover icon for 微信读书.
 // It follows the shared inkapps cover layout: light-paper canvas with a hairline border,
 // centered rounded-square icon in the upper area, then title and spaced caption below.
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
@@ -828,14 +1052,14 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 
 	// Bold title below icon, matching the shared horizontal/vertical rhythm.
 	titleFace := mustFace(fb, ui.FontSans, w*104/1000)
-	title := "WeRead Home"
+	title := "微信读书"
 	tw := ui.MeasureString(titleFace, title)
 	titleY := iconY + iconSz + h*8/100
 	c.DrawText(titleFace, title, cx-tw/2, titleY, titleBlack, 2)
 
 	// Spaced caption directly under the title.
 	subFace := mustFace(fb, ui.FontSans, w*34/1000)
-	sub := "微 信 读 书 统 计 · 锁 屏"
+	sub := "阅 读 统 计 · 锁 屏"
 	sw := ui.MeasureString(subFace, sub)
 	subY := titleY + titleFace.Metrics().Height.Ceil() + h*2/100
 	c.DrawText(subFace, sub, cx-sw/2, subY, subGray, 0)

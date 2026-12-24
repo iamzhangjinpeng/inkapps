@@ -194,16 +194,16 @@ func TestStoreConfigPermissionsAndRotation(t *testing.T) {
 		t.Fatalf("unexpected masked key: %q", masked)
 	}
 
-	// Test ResolveOneChartVariant for daily & per-sleep random rotation.
+	// Test ResolveActiveContent for daily & per-sleep random rotation.
 	d1 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.Local)
 	d2 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.Local)
-	v1 := ResolveOneChartVariant(TplOneAuto, QuoteRefreshDaily, d1, 0)
-	v2 := ResolveOneChartVariant(TplOneAuto, QuoteRefreshDaily, d2, 0)
+	v1 := ResolveActiveContent(ContentAuto, QuoteRefreshDaily, d1, 0)
+	v2 := ResolveActiveContent(ContentAuto, QuoteRefreshDaily, d2, 0)
 	if v1 == v2 {
 		t.Fatalf("expected daily auto rotation to change across consecutive days: %s == %s", v1, v2)
 	}
-	r1 := ResolveOneChartVariant(TplOneAuto, QuoteRefreshRandom, d1, 1)
-	r2 := ResolveOneChartVariant(TplOneAuto, QuoteRefreshRandom, d1, 2)
+	r1 := ResolveActiveContent(ContentAuto, QuoteRefreshRandom, d1, 1)
+	r2 := ResolveActiveContent(ContentAuto, QuoteRefreshRandom, d1, 2)
 	if r1 == r2 {
 		t.Fatalf("expected per-sleep auto rotation to advance with seq: %s == %s", r1, r2)
 	}
@@ -350,7 +350,7 @@ func TestStoreReloadPreservesInteractiveEdits(t *testing.T) {
 	// Interactive UI updates template, lock_mode, and API key on disk.
 	if err := uiStore.UpdateConfig(func(c *AppConfig) {
 		c.APIKey = "wrk-updated-key"
-		c.Template = TplOneAuthor
+		c.Content = ContentAuthor
 		c.LockMode = ModeAnnually
 	}); err != nil {
 		t.Fatalf("uiStore.UpdateConfig: %v", err)
@@ -363,7 +363,7 @@ func TestStoreReloadPreservesInteractiveEdits(t *testing.T) {
 		t.Fatalf("expected sleep seq 1, got %d", seq)
 	}
 	cfg := daemonStore.Config()
-	if cfg.Template != TplOneAuthor || cfg.LockMode != ModeAnnually || cfg.APIKey != "wrk-updated-key" {
+	if cfg.Content != ContentAuthor || cfg.LockMode != ModeAnnually || cfg.APIKey != "wrk-updated-key" {
 		t.Fatalf("daemon lost UI config after Reload+NextSleepSeq: %+v", cfg)
 	}
 }
@@ -433,14 +433,14 @@ func TestConfigUpdateMergeAndNoCredentialResurrection(t *testing.T) {
 
 	if err := uiStore.UpdateConfig(func(c *AppConfig) {
 		c.APIKey = "wrk-shared-key"
-		c.Template = TplOneHeatmap
+		c.Content = ContentHeatmap
 	}); err != nil {
 		t.Fatalf("initial UpdateConfig: %v", err)
 	}
 	daemonStore.Reload()
 
 	// UI changes a setting after the daemon already loaded its snapshot.
-	if err := uiStore.UpdateConfig(func(c *AppConfig) { c.Template = TplOneBar }); err != nil {
+	if err := uiStore.UpdateConfig(func(c *AppConfig) { c.Content = ContentBar }); err != nil {
 		t.Fatalf("second UpdateConfig: %v", err)
 	}
 	// Daemon writes unrelated fields; it must merge onto disk instead of overwriting UI edits.
@@ -448,7 +448,7 @@ func TestConfigUpdateMergeAndNoCredentialResurrection(t *testing.T) {
 		t.Fatalf("expected sleep seq 1, got %d", seq)
 	}
 	fresh := NewWeReadStore(dir).Config()
-	if fresh.Template != TplOneBar || fresh.APIKey != "wrk-shared-key" || fresh.SleepSeq != 1 {
+	if fresh.Content != ContentBar || fresh.APIKey != "wrk-shared-key" || fresh.SleepSeq != 1 {
 		t.Fatalf("daemon write lost concurrent UI edit: %+v", fresh)
 	}
 
@@ -638,18 +638,51 @@ func TestQuoteCurationFavoritesAndHidden(t *testing.T) {
 	}
 }
 
+func TestLegacyTemplateConfigMigration(t *testing.T) {
+	cases := []struct {
+		tpl, frame string
+		content    string
+		mode       string
+	}{
+		{TplOneAuto, FramePoster, ContentAuto, DisplayOneCard},
+		{TplOneHeatmap, FrameFullscreen, ContentHeatmap, DisplayOneFullscreen},
+		{TplOneBar, FrameCard, ContentBar, DisplayOneCard},
+		{TplBookshelfPoster, "", ContentBookshelf, DisplayFullscreen},
+		{TplDataPoster, FrameFullscreen, ContentOverview, DisplayFullscreen},
+		{TplBookCover, FrameFullscreen, ContentCover, DisplayFullscreen},
+	}
+	for _, tc := range cases {
+		cfg := AppConfig{Template: tc.tpl, Frame: tc.frame}
+		cfg.normalize()
+		if cfg.Content != tc.content || cfg.DisplayMode != tc.mode || cfg.Template != "" || cfg.Frame != FramePoster {
+			t.Fatalf("migrate %s/%s => %s/%s (template=%q frame=%q), want %s/%s/%s", tc.tpl, tc.frame, cfg.Content, cfg.DisplayMode, cfg.Template, cfg.Frame, tc.content, tc.mode, FramePoster)
+		}
+	}
+
+	// Existing config.json on disk should migrate transparently on reload.
+	dir := t.TempDir()
+	raw := `{"api_key":"wrk-legacy","template":"one_heatmap","frame":"fullscreen","lock_mode":"annually"}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(raw), 0600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	cfg := NewWeReadStore(dir).Config()
+	if cfg.Content != ContentHeatmap || cfg.DisplayMode != DisplayOneFullscreen || cfg.Template != "" || cfg.APIKey != "wrk-legacy" {
+		t.Fatalf("legacy config migration failed: %+v", cfg)
+	}
+}
+
 func TestApplyPresetAndPreviewRender(t *testing.T) {
 	cfg := defaultConfig()
 	ApplyPreset(&cfg, "poster")
-	if cfg.Template != TplDataPoster || cfg.Frame != FrameFullscreen {
+	if cfg.Content != ContentOverview || cfg.DisplayMode != DisplayFullscreen {
 		t.Fatalf("poster preset applied incorrectly: %+v", cfg)
 	}
 	ApplyPreset(&cfg, "cover")
-	if cfg.Template != TplBookCover {
+	if cfg.Content != ContentCover || cfg.DisplayMode != DisplayFullscreen {
 		t.Fatalf("cover preset applied incorrectly: %+v", cfg)
 	}
 	ApplyPreset(&cfg, "one")
-	if cfg.Template != TplOneAuto || cfg.Frame != FramePoster || cfg.Corner != CornerRound || cfg.Contrast != ContrastHigh {
+	if cfg.Content != ContentAuto || cfg.DisplayMode != DisplayOneCard || cfg.Frame != FramePoster || cfg.Corner != CornerRound || cfg.Contrast != ContrastHigh {
 		t.Fatalf("one preset applied incorrectly: %+v", cfg)
 	}
 
@@ -758,11 +791,15 @@ func TestConfigSliceIsolationAndInMemoryClear(t *testing.T) {
 		t.Fatalf("ToggleFavoriteQuote mutated snapshot backing array: %+v", snap2.FavoriteQuoteIDs)
 	}
 	// Clearing an in-memory store must keep existing template settings and clear credentials.
-	_ = store.UpdateConfig(func(c *AppConfig) { c.Template = TplDataPoster; c.APIKey = "wrk-mem" })
+	_ = store.UpdateConfig(func(c *AppConfig) {
+		c.Content = ContentOverview
+		c.DisplayMode = DisplayFullscreen
+		c.APIKey = "wrk-mem"
+	})
 	if err := store.ClearCredentialsAndCache(); err != nil {
 		t.Fatalf("ClearCredentialsAndCache: %v", err)
 	}
-	if cfg := store.Config(); cfg.APIKey != "" || cfg.Template != TplDataPoster {
+	if cfg := store.Config(); cfg.APIKey != "" || cfg.Content != ContentOverview {
 		t.Fatalf("in-memory clear corrupted config: %+v", cfg)
 	}
 }
@@ -1041,14 +1078,14 @@ func TestHeatmapPanelOptionsPersistAndRender(t *testing.T) {
 	dir := t.TempDir()
 	disk := NewWeReadStore(dir)
 	if err := disk.UpdateConfig(func(c *AppConfig) {
-		c.Template = TplOneHeatmap
+		c.Content = ContentHeatmap
 		c.HeatmapHideKPI = true
 		c.HeatmapHideBar = true
 	}); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
 	}
 	reloaded := NewWeReadStore(dir).Config()
-	if reloaded.Template != TplOneHeatmap || !reloaded.HeatmapHideKPI || !reloaded.HeatmapHideBar {
+	if reloaded.Content != ContentHeatmap || !reloaded.HeatmapHideKPI || !reloaded.HeatmapHideBar {
 		t.Fatalf("heatmap options not persisted: %+v", reloaded)
 	}
 
@@ -1064,7 +1101,7 @@ func TestHeatmapPanelOptionsPersistAndRender(t *testing.T) {
 	quote := store.SelectQuote(now, 0)
 	render := func(hideKPI, hideBar bool) *image.Gray {
 		cfg := store.Config()
-		cfg.Template = TplOneHeatmap
+		cfg.Content = ContentHeatmap
 		cfg.HeatmapHideKPI = hideKPI
 		cfg.HeatmapHideBar = hideBar
 		return RenderWallpaper(fb, WallpaperData{
@@ -1086,14 +1123,14 @@ func TestHeatmapPanelOptionsPersistAndRender(t *testing.T) {
 }
 
 func TestPreviewTemplateCyclingAndToolbar(t *testing.T) {
-	if got := cyclePreviewTemplate(TplOneAuto, 1); got != TplOneHeatmap {
-		t.Fatalf("expected %s, got %s", TplOneHeatmap, got)
+	if got := cyclePreviewContent(ContentAuto, 1); got != ContentHeatmap {
+		t.Fatalf("expected %s, got %s", ContentHeatmap, got)
 	}
-	if got := cyclePreviewTemplate(TplOneAuto, -1); got != TplBookCover {
-		t.Fatalf("expected wrap-around to %s, got %s", TplBookCover, got)
+	if got := cyclePreviewContent(ContentAuto, -1); got != ContentCover {
+		t.Fatalf("expected wrap-around to %s, got %s", ContentCover, got)
 	}
-	if got := cyclePreviewTemplate(TplBookCover, 1); got != TplOneAuto {
-		t.Fatalf("expected wrap-around to %s, got %s", TplOneAuto, got)
+	if got := cyclePreviewContent(ContentCover, 1); got != ContentAuto {
+		t.Fatalf("expected wrap-around to %s, got %s", ContentAuto, got)
 	}
 
 	fb, err := ui.LoadSystemFonts()
@@ -1242,9 +1279,9 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 	defer fb.Close()
 	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
 	sample := buildSampleStore(now)
-	for _, tpl := range []string{TplOneBookshelf, TplBookshelfPoster} {
+	for _, combo := range [][2]string{{ContentBookshelf, DisplayOneCard}, {ContentBookshelf, DisplayFullscreen}} {
 		cfg := sample.Config()
-		cfg.Template = tpl
+		cfg.Content, cfg.DisplayMode = combo[0], combo[1]
 		img := RenderWallpaper(fb, WallpaperData{
 			Now:        now,
 			Config:     cfg,
@@ -1254,7 +1291,7 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 			ShelfBooks: sample.BookshelfBooks(ShelfSourceMine),
 		}, 1072, 1448)
 		if img == nil || img.Bounds().Dx() != 1072 || img.Bounds().Dy() != 1448 {
-			t.Fatalf("unexpected render result for %s", tpl)
+			t.Fatalf("unexpected render result for %s/%s", combo[0], combo[1])
 		}
 	}
 }
@@ -1377,7 +1414,8 @@ func TestSyncAllPrioritizesBookshelfTemplate(t *testing.T) {
 		_, _ = w.Write([]byte(`{"errcode":0}`))
 	}))
 	if err := store.UpdateConfig(func(c *AppConfig) {
-		c.Template = TplBookshelfPoster
+		c.Content = ContentBookshelf
+		c.DisplayMode = DisplayFullscreen
 		c.BookshelfSource = ShelfSourceMine
 	}); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
@@ -1447,16 +1485,59 @@ func TestBookshelfEmptyCopyAndShortPosterRows(t *testing.T) {
 	}
 }
 
-func TestSettingsOverlayFiltersByTemplate(t *testing.T) {
+func TestAllContentsSupportThreeDisplayModes(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	sample := buildSampleStore(now)
+	contents := []string{
+		ContentHeatmap, ContentBar, ContentClock, ContentAuthor,
+		ContentBookshelf, ContentOverview, ContentCover,
+	}
+	for _, content := range contents {
+		seen := map[string]bool{}
+		for _, mode := range []string{DisplayFullscreen, DisplayOneFullscreen, DisplayOneCard} {
+			cfg := sample.Config()
+			cfg.Content, cfg.DisplayMode = content, mode
+			cfg.HeatmapHideKPI, cfg.HeatmapHideBar = false, false
+			img := RenderWallpaper(fb, WallpaperData{
+				Now:         now,
+				Config:      cfg,
+				PeriodStat:  sample.GetStat(ModeMonthly, 0),
+				AnnualStat:  sample.GetStat(ModeAnnually, 0),
+				Quote:       sample.SelectQuote(now, 0),
+				TopCover:    image.NewGray(image.Rect(0, 0, 120, 160)),
+				ShelfBooks:  sample.BookshelfBooks(ShelfSourceMine),
+				ShelfSynced: true,
+			}, 600, 800)
+			if img == nil || img.Bounds().Dx() != 600 || img.Bounds().Dy() != 800 {
+				t.Fatalf("%s/%s render unexpected bounds: %v", content, mode, img)
+			}
+			key := string(img.Pix)
+			if seen[key] {
+				t.Fatalf("%s/%s rendered identically to another display mode", content, mode)
+			}
+			seen[key] = true
+		}
+	}
+}
+
+func TestSettingsOverlayFiltersByContentAndMode(t *testing.T) {
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
 		t.Skipf("system fonts unavailable: %v", err)
 	}
 	defer fb.Close()
 
-	actionsFor := func(tpl string, w, h int) map[string]bool {
+	actionsFor := func(content, mode string, w, h int) map[string]bool {
 		store := NewWeReadStore("")
-		_ = store.UpdateConfig(func(c *AppConfig) { c.Template = tpl })
+		_ = store.UpdateConfig(func(c *AppConfig) {
+			c.Content = content
+			c.DisplayMode = mode
+		})
 		layout := RenderDashboard(fb, w, h, store, screensaver.Status{}, UIState{
 			Tab: TabOverview, Mode: ModeMonthly, ShowMenu: true, Now: time.Now(),
 		})
@@ -1464,41 +1545,67 @@ func TestSettingsOverlayFiltersByTemplate(t *testing.T) {
 		for _, hit := range layout.Hits {
 			acts[hit.Action] = true
 			if hit.Rect.Min.X < 0 || hit.Rect.Min.Y < 0 || hit.Rect.Max.X > w || hit.Rect.Max.Y > h {
-				t.Fatalf("tpl=%s hit %q (%v) overflows %dx%d", tpl, hit.Action, hit.Rect, w, h)
+				t.Fatalf("content=%s mode=%s hit %q (%v) overflows %dx%d", content, mode, hit.Action, hit.Rect, w, h)
 			}
 		}
 		return acts
 	}
 
-	shelfActs := actionsFor(TplBookshelfPoster, 1072, 1448)
-	if !shelfActs["shelfsrc:"+ShelfSourceMine] || !shelfActs["lockmode:"+ModeMonthly] || shelfActs["frame:"+FramePoster] || shelfActs["qref:"+QuoteRefreshDaily] || shelfActs["heatkpi:toggle"] {
-		t.Fatalf("bookshelf poster settings mismatch: %v", shelfActs)
+	shelfActs := actionsFor(ContentBookshelf, DisplayFullscreen, 1072, 1448)
+	if !shelfActs["content:"+ContentBookshelf] || !shelfActs["display:"+DisplayFullscreen] ||
+		!shelfActs["shelfsrc:"+ShelfSourceMine] || !shelfActs["lockmode:"+ModeMonthly] ||
+		shelfActs["qref:"+QuoteRefreshDaily] || shelfActs["heatkpi:toggle"] {
+		t.Fatalf("bookshelf fullscreen settings mismatch: %v", shelfActs)
 	}
 
-	posterActs := actionsFor(TplDataPoster, 1072, 1448)
-	if !posterActs["lockmode:"+ModeMonthly] || posterActs["shelfsrc:"+ShelfSourceMine] || posterActs["frame:"+FramePoster] || posterActs["qref:"+QuoteRefreshDaily] {
-		t.Fatalf("data poster settings leaked irrelevant controls: %v", posterActs)
+	posterActs := actionsFor(ContentOverview, DisplayFullscreen, 1072, 1448)
+	if !posterActs["content:"+ContentOverview] || !posterActs["display:"+DisplayFullscreen] ||
+		!posterActs["lockmode:"+ModeMonthly] || posterActs["shelfsrc:"+ShelfSourceMine] ||
+		posterActs["qref:"+QuoteRefreshDaily] || posterActs["qsrc:"+QuoteSourceAll] {
+		t.Fatalf("overview fullscreen settings leaked irrelevant controls: %v", posterActs)
 	}
 
-	hmActs := actionsFor(TplOneHeatmap, 1072, 1448)
-	if !hmActs["heatkpi:toggle"] || !hmActs["heatbar:toggle"] || !hmActs["lockmode:"+ModeMonthly] || hmActs["shelfsrc:"+ShelfSourceMine] {
-		t.Fatalf("ONE heatmap settings mismatch: %v", hmActs)
+	hmActs := actionsFor(ContentHeatmap, DisplayOneCard, 1072, 1448)
+	if !hmActs["heatkpi:toggle"] || !hmActs["heatbar:toggle"] || !hmActs["lockmode:"+ModeMonthly] ||
+		!hmActs["qref:"+QuoteRefreshDaily] || !hmActs["qsrc:"+QuoteSourceAll] || hmActs["shelfsrc:"+ShelfSourceMine] {
+		t.Fatalf("ONE card heatmap settings mismatch: %v", hmActs)
 	}
 
-	oneShelfActs := actionsFor(TplOneBookshelf, 1072, 1448)
-	if !oneShelfActs["shelfsrc:"+ShelfSourceMine] || !oneShelfActs["lockmode:"+ModeMonthly] || oneShelfActs["heatkpi:toggle"] {
-		t.Fatalf("ONE bookshelf settings mismatch: %v", oneShelfActs)
+	// Fullscreen heatmap and clock are annual-only, so their period controls are hidden.
+	hmFullActs := actionsFor(ContentHeatmap, DisplayFullscreen, 1072, 1448)
+	if !hmFullActs["heatkpi:toggle"] || !hmFullActs["heatbar:toggle"] || hmFullActs["lockmode:"+ModeMonthly] ||
+		hmFullActs["qref:"+QuoteRefreshDaily] {
+		t.Fatalf("fullscreen heatmap settings mismatch: %v", hmFullActs)
+	}
+	clockFullActs := actionsFor(ContentClock, DisplayFullscreen, 1072, 1448)
+	if clockFullActs["lockmode:"+ModeMonthly] || clockFullActs["qref:"+QuoteRefreshDaily] {
+		t.Fatalf("fullscreen clock settings mismatch: %v", clockFullActs)
 	}
 
-	coverActs := actionsFor(TplBookCover, 1072, 1448)
-	if !coverActs["qref:"+QuoteRefreshDaily] || !coverActs["qsrc:"+QuoteSourceAll] || !coverActs["favscope:all"] || coverActs["heatkpi:toggle"] {
-		t.Fatalf("book cover settings mismatch: %v", coverActs)
+	oneShelfActs := actionsFor(ContentBookshelf, DisplayOneFullscreen, 1072, 1448)
+	if !oneShelfActs["shelfsrc:"+ShelfSourceMine] || !oneShelfActs["lockmode:"+ModeMonthly] ||
+		!oneShelfActs["qref:"+QuoteRefreshDaily] || oneShelfActs["heatkpi:toggle"] {
+		t.Fatalf("ONE fullscreen bookshelf settings mismatch: %v", oneShelfActs)
 	}
 
-	// Ensure all template types fit smaller Kindle screens too (including 10-row ONE sheets on 600x800).
-	for _, tpl := range []string{TplOneAuto, TplOneBar, TplOneHeatmap, TplOneBookshelf, TplBookshelfPoster, TplDataPoster, TplBookCover} {
-		for _, dim := range [][2]int{{758, 1024}, {600, 800}} {
-			actionsFor(tpl, dim[0], dim[1])
+	// Reading cover ONE puts book info in the quote slot, so quote controls are hidden;
+	// fullscreen cover still renders a quote and keeps those controls.
+	coverOneActs := actionsFor(ContentCover, DisplayOneCard, 1072, 1448)
+	if !coverOneActs["lockmode:"+ModeMonthly] || coverOneActs["qref:"+QuoteRefreshDaily] ||
+		coverOneActs["qsrc:"+QuoteSourceAll] || coverOneActs["favscope:all"] || coverOneActs["heatkpi:toggle"] {
+		t.Fatalf("ONE reading cover settings mismatch: %v", coverOneActs)
+	}
+	coverFullActs := actionsFor(ContentCover, DisplayFullscreen, 1072, 1448)
+	if !coverFullActs["qref:"+QuoteRefreshDaily] || !coverFullActs["qsrc:"+QuoteSourceAll] || !coverFullActs["favscope:all"] {
+		t.Fatalf("fullscreen reading cover settings mismatch: %v", coverFullActs)
+	}
+
+	// Ensure every content/mode combination fits smaller Kindle screens too.
+	for _, content := range []string{ContentAuto, ContentHeatmap, ContentBookshelf, ContentOverview, ContentCover} {
+		for _, mode := range []string{DisplayFullscreen, DisplayOneFullscreen, DisplayOneCard} {
+			for _, dim := range [][2]int{{758, 1024}, {600, 800}} {
+				actionsFor(content, mode, dim[0], dim[1])
+			}
 		}
 	}
 }

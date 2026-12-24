@@ -24,7 +24,7 @@ import (
 
 const (
 	appID   = "wereadhome"
-	appName = "WeRead Home"
+	appName = "微信读书"
 )
 
 // syncDaemonCache runs up to two short sync phases. If the first phase exhausts its
@@ -377,7 +377,7 @@ func main() {
 						if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 							st.Notice = err.Error()
 						} else {
-							st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+							st.Notice = "已开启" + appName + "锁屏，按电源键锁屏即可生效"
 						}
 						layout = redraw(true)
 					} else if res.failed {
@@ -409,8 +409,8 @@ func main() {
 						if ev.Kind == input.EventSwipeRight {
 							delta = -1
 						}
-						nextTpl := cyclePreviewTemplate(store.Config().Template, delta)
-						_ = store.UpdateConfig(func(c *AppConfig) { c.Template = nextTpl })
+						nextContent := cyclePreviewContent(store.Config().Content, delta)
+						_ = store.UpdateConfig(func(c *AppConfig) { c.Content = nextContent })
 						st.Notice = ""
 						layout = redraw(true)
 						continue
@@ -512,7 +512,7 @@ func main() {
 					if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 						st.Notice = err.Error()
 					} else {
-						st.Notice = "已开启 WeRead Home 锁屏，按电源键锁屏即可生效"
+						st.Notice = "已开启" + appName + "锁屏，按电源键锁屏即可生效"
 					}
 					layout = redraw(false)
 				case hit.Action == "ss:disable":
@@ -650,20 +650,14 @@ func main() {
 					if canSync {
 						startAsyncSync(false)
 					}
-				case strings.HasPrefix(hit.Action, "tpl:"):
-					v := strings.TrimPrefix(hit.Action, "tpl:")
-					if v == "one_group" {
-						if !isOneTemplate(store.Config().Template) {
-							_ = store.UpdateConfig(func(c *AppConfig) { c.Template = TplOneAuto })
-						}
-					} else {
-						_ = store.UpdateConfig(func(c *AppConfig) { c.Template = v })
-					}
+				case strings.HasPrefix(hit.Action, "content:"):
+					v := strings.TrimPrefix(hit.Action, "content:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.Content = v })
 					layout = redraw(true)
-				case strings.HasPrefix(hit.Action, "frame:"):
-					v := strings.TrimPrefix(hit.Action, "frame:")
-					_ = store.UpdateConfig(func(c *AppConfig) { c.Frame = v })
-					layout = redraw(false)
+				case strings.HasPrefix(hit.Action, "display:"):
+					v := strings.TrimPrefix(hit.Action, "display:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.DisplayMode = v })
+					layout = redraw(true)
 				case strings.HasPrefix(hit.Action, "corner:"):
 					v := strings.TrimPrefix(hit.Action, "corner:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.Corner = v })
@@ -778,9 +772,10 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		}
 	}
 
-	mkWP := func(tpl string) *image.Gray {
+	mkWP := func(content, mode string) *image.Gray {
 		cfg := store.Config()
-		cfg.Template = tpl
+		cfg.Content = content
+		cfg.DisplayMode = mode
 		return RenderWallpaper(fb, WallpaperData{
 			Now:         now,
 			Config:      cfg,
@@ -795,7 +790,8 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 	}
 	mkHeatmapWP := func(hideKPI, hideBar bool) *image.Gray {
 		cfg := store.Config()
-		cfg.Template = TplOneHeatmap
+		cfg.Content = ContentHeatmap
+		cfg.DisplayMode = DisplayOneCard
 		cfg.HeatmapHideKPI = hideKPI
 		cfg.HeatmapHideBar = hideBar
 		return RenderWallpaper(fb, WallpaperData{
@@ -810,7 +806,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 	}
 
 	shelfStore := buildSampleStore(now)
-	_ = shelfStore.UpdateConfig(func(c *AppConfig) { c.Template = TplBookshelfPoster })
+	_ = shelfStore.UpdateConfig(func(c *AppConfig) { c.Content = ContentBookshelf; c.DisplayMode = DisplayFullscreen })
 
 	stInactive := screensaver.Status{}
 	samples := []struct {
@@ -827,17 +823,22 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-lock-preview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Now: now}).Canvas.Img},
 		{"wereadhome-lock-preview-bookshelf.png", RenderDashboard(fb, w, h, shelfStore, stActive, UIState{Now: now}).Canvas.Img},
 		{"wereadhome-onboarding.png", RenderDashboard(fb, w, h, NewWeReadStore(""), stInactive, UIState{Now: now}).Canvas.Img},
-		{"wereadhome-lock-one-heatmap.png", mkWP(TplOneHeatmap)},
+		{"wereadhome-lock-one-heatmap.png", mkWP(ContentHeatmap, DisplayOneCard)},
 		{"wereadhome-lock-one-heatmap-no-bars.png", mkHeatmapWP(false, true)},
 		{"wereadhome-lock-one-heatmap-no-kpi.png", mkHeatmapWP(true, false)},
 		{"wereadhome-lock-one-heatmap-only.png", mkHeatmapWP(true, true)},
-		{"wereadhome-lock-one-bar.png", mkWP(TplOneBar)},
-		{"wereadhome-lock-one-clock.png", mkWP(TplOneClock)},
-		{"wereadhome-lock-one-author.png", mkWP(TplOneAuthor)},
-		{"wereadhome-lock-one-bookshelf.png", mkWP(TplOneBookshelf)},
-		{"wereadhome-lock-bookshelf-poster.png", mkWP(TplBookshelfPoster)},
-		{"wereadhome-lock-data-poster.png", mkWP(TplDataPoster)},
-		{"wereadhome-lock-book-cover.png", mkWP(TplBookCover)},
+		{"wereadhome-lock-one-bar.png", mkWP(ContentBar, DisplayOneCard)},
+		{"wereadhome-lock-one-clock.png", mkWP(ContentClock, DisplayOneCard)},
+		{"wereadhome-lock-one-author.png", mkWP(ContentAuthor, DisplayOneCard)},
+		{"wereadhome-lock-one-bookshelf.png", mkWP(ContentBookshelf, DisplayOneCard)},
+		{"wereadhome-lock-one-overview.png", mkWP(ContentOverview, DisplayOneCard)},
+		{"wereadhome-lock-one-cover.png", mkWP(ContentCover, DisplayOneCard)},
+		{"wereadhome-lock-heatmap-fullscreen.png", mkWP(ContentHeatmap, DisplayFullscreen)},
+		{"wereadhome-lock-one-heatmap-fullscreen.png", mkWP(ContentHeatmap, DisplayOneFullscreen)},
+		{"wereadhome-lock-one-cover-fullscreen.png", mkWP(ContentCover, DisplayOneFullscreen)},
+		{"wereadhome-lock-bookshelf-poster.png", mkWP(ContentBookshelf, DisplayFullscreen)},
+		{"wereadhome-lock-data-poster.png", mkWP(ContentOverview, DisplayFullscreen)},
+		{"wereadhome-lock-book-cover.png", mkWP(ContentCover, DisplayFullscreen)},
 		{"wereadhome-cover.png", RenderCoverIcon(fb, 600, 900).Img},
 	}
 
