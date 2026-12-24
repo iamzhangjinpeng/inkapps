@@ -751,37 +751,63 @@ func copyGrayAt(dst, src *image.Gray, dstX, dstY int) {
 }
 
 // RenderCoverIcon draws the 600x900 Kindle bookshelf cover icon for WeRead Home.
+// It follows the shared inkapps cover layout: light-paper canvas with a hairline border,
+// centered rounded-square icon in the upper area, then title and spaced caption below.
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
-	c := ui.NewCanvas(w, h, 0xFF)
-	c.StrokeRoundedRect(24, 24, w-48, h-48, 28, 3, 0x18, 0xFF)
+	const (
+		bgCanvas   uint8 = 0xF4
+		cardBorder uint8 = 0xC8
+		shadowGray uint8 = 0xCC
+		iconBlack  uint8 = 0x18
+		titleBlack uint8 = 0x11
+		subGray    uint8 = 0x66
+	)
 
-	// Mini stylized heatmap graphic in upper center
-	cols, rows := 12, 5
-	cell, gap := 26, 8
+	c := ui.NewCanvas(w, h, bgCanvas)
+	cx := w / 2
+	c.StrokeRoundedRect(14, 14, w-28, h-28, 12, 2, cardBorder, bgCanvas)
+
+	// Centerpiece: white rounded-square app tile with a compact reading heatmap.
+	iconSz := w * 54 / 100
+	iconX := cx - iconSz/2
+	iconY := h * 22 / 100
+	iconRad := iconSz * 20 / 100
+	c.FillRoundedRect(iconX, iconY+10, iconSz, iconSz, iconRad, shadowGray)
+	c.StrokeRoundedRect(iconX, iconY, iconSz, iconSz, iconRad, 4, iconBlack, 0xFF)
+
+	cols, rows := 7, 5
+	cell, gap := iconSz*8/100, iconSz*24/1000
 	gw := cols*cell + (cols-1)*gap
-	gx := (w - gw) / 2
-	gy := 140
-	shades := []uint8{0xE8, 0xC4, 0x88, 0x44, 0x11}
-	for col := 0; col < cols; col++ {
-		for row := 0; row < rows; row++ {
-			lv := (col*3 + row*2 + col*row) % 5
-			c.FillRoundedRect(gx+col*(cell+gap), gy+row*(cell+gap), cell, cell, 5, shades[lv])
+	gh := rows*cell + (rows-1)*gap
+	gx := iconX + (iconSz-gw)/2
+	gy := iconY + (iconSz-gh)/2
+	shades := []uint8{0xE6, 0xC4, 0x96, 0x5A, 0x18}
+	pattern := [5][7]int{
+		{0, 1, 2, 1, 0, 3, 1},
+		{1, 3, 4, 2, 1, 2, 0},
+		{2, 4, 3, 1, 2, 4, 3},
+		{0, 2, 1, 4, 3, 1, 2},
+		{1, 0, 2, 2, 4, 3, 1},
+	}
+	cellRad := maxInt(2, cell/5)
+	for row := 0; row < rows; row++ {
+		for col := 0; col < cols; col++ {
+			c.FillRoundedRect(gx+col*(cell+gap), gy+row*(cell+gap), cell, cell, cellRad, shades[pattern[row][col]])
 		}
 	}
 
-	// Dark accent bar
-	barY := gy + rows*(cell+gap) + 46
-	c.FillRect(72, barY, w-144, 4, 0x18)
+	// Bold title below icon, matching the shared horizontal/vertical rhythm.
+	titleFace := mustFace(fb, ui.FontSans, w*104/1000)
+	title := "WeRead Home"
+	tw := ui.MeasureString(titleFace, title)
+	titleY := iconY + iconSz + h*8/100
+	c.DrawText(titleFace, title, cx-tw/2, titleY, titleBlack, 2)
 
-	// Title
-	titleFace := mustFace(fb, ui.FontSans, 54)
-	subFace := mustFace(fb, ui.FontSerif, 30)
-	t1 := "WeRead"
-	t2 := "Home"
-	c.DrawText(titleFace, t1, (w-ui.MeasureString(titleFace, t1))/2, barY+54, 0x08, 2)
-	c.DrawText(titleFace, t2, (w-ui.MeasureString(titleFace, t2))/2, barY+122, 0x08, 2)
-
-	sub := "微信读书统计 · 锁屏"
-	c.DrawText(subFace, sub, (w-ui.MeasureString(subFace, sub))/2, h-156, 0x44, 0)
+	// Spaced caption directly under the title.
+	subFace := mustFace(fb, ui.FontSans, w*34/1000)
+	sub := "微 信 读 书 统 计 · 锁 屏"
+	sw := ui.MeasureString(subFace, sub)
+	subY := titleY + titleFace.Metrics().Height.Ceil() + h*2/100
+	c.DrawText(subFace, sub, cx-sw/2, subY, subGray, 0)
 	return c
 }
