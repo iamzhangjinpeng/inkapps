@@ -151,13 +151,13 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 			renderTabHeatmap(c, fb, contentRect, annualStat, st.Now)
 		case TabRhythm:
 			stat := curStat
-			if stat == nil || len(stat.PreferTime) < 24 {
+			if st.BaseTime == 0 && (stat == nil || len(stat.PreferTime) < 24) {
 				stat = annualStat
 			}
 			renderTabRhythm(c, fb, contentRect, stat)
 		case TabRanking:
 			stat := curStat
-			if stat == nil {
+			if st.BaseTime == 0 && stat == nil {
 				stat = annualStat
 			}
 			renderTabRanking(c, fb, contentRect, stat)

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -174,6 +175,26 @@ func (s *WeReadStore) SetClient(c *GatewayClient) {
 	if c != nil {
 		s.client = c
 	}
+}
+
+// ValidateAPIKey validates a candidate API Key using the store's configured GatewayClient safely.
+func (s *WeReadStore) ValidateAPIKey(ctx context.Context, key string) (*ReadDataDetail, error) {
+	s.mu.RLock()
+	client := s.client
+	s.mu.RUnlock()
+	return client.ValidateAPIKey(ctx, key)
+}
+
+// Reload refreshes config.json, cached period stats, and quotes_cache.json from disk.
+// Used by the long-running screensaver daemon before each lockscreen render so edits
+// made in the interactive UI take effect immediately without overwriting user settings.
+func (s *WeReadStore) Reload() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dir == "" {
+		return
+	}
+	s.loadAll()
 }
 
 func (s *WeReadStore) configPath() string {
@@ -360,6 +381,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	s.mu.RLock()
 	apiKey := strings.TrimSpace(s.cfg.APIKey)
 	lastSync := s.cfg.LastSyncAt
+	lockMode := s.cfg.LockMode
 	client := s.client
 	s.mu.RUnlock()
 
@@ -370,10 +392,25 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		return "已是最新缓存", nil
 	}
 
-	modes := []string{ModeWeekly, ModeMonthly, ModeAnnually, ModeOverall}
+	// Prioritize active lockMode and annually first so short-timeout daemon syncs
+	// always refresh the primary lockscreen charts even on slow Wi-Fi.
+	ordered := []string{lockMode, ModeAnnually, ModeMonthly, ModeWeekly, ModeOverall}
+	seen := make(map[string]bool, len(ordered))
+	var modes []string
+	for _, m := range ordered {
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		modes = append(modes, m)
+	}
+
 	var firstErr error
 	synced := 0
 	for _, m := range modes {
+		if ctx.Err() != nil {
+			break
+		}
 		d, err := client.FetchReadData(ctx, apiKey, m, 0)
 		if err != nil {
 			if firstErr == nil {
@@ -388,15 +425,17 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		}
 		s.PutStat(m, 0, d)
 		synced++
-		// Cache top book cover for lockscreen book_cover mode.
-		if len(d.ReadLongest) > 0 && m == ModeMonthly {
+		// Cache top book cover for the active lockscreen period.
+		if len(d.ReadLongest) > 0 && m == lockMode {
 			s.ensureCoverCached(ctx, client, d.ReadLongest[0])
 		}
 	}
 
 	// Incrementally sync personal highlights & thoughts from top updated notebooks.
 	if synced > 0 {
-		_ = s.syncQuotesIncremental(ctx, client, apiKey)
+		if ctx.Err() == nil {
+			_ = s.syncQuotesIncremental(ctx, client, apiKey)
+		}
 		_ = s.UpdateConfig(func(c *AppConfig) {
 			c.LastSyncAt = time.Now().Unix()
 		})
@@ -426,7 +465,8 @@ func (s *WeReadStore) SyncPeriod(ctx context.Context, mode string, baseTime int6
 }
 
 func isAuthError(err error, target **APIError) bool {
-	if ae, ok := err.(*APIError); ok {
+	var ae *APIError
+	if errors.As(err, &ae) {
 		*target = ae
 		return ae.Code == -2010 || ae.Code == -2012 || ae.Code == 401
 	}
@@ -454,6 +494,9 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 	var merged []QuoteEntry
 
 	for _, b := range nb.Books {
+		if ctx.Err() != nil {
+			break
+		}
 		if b.BookID == "" {
 			continue
 		}

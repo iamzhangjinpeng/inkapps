@@ -73,7 +73,7 @@ func (ws *ConfigWebServer) handler() http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
-		detail, err := ws.store.client.ValidateAPIKey(ctx, key)
+		detail, err := ws.store.ValidateAPIKey(ctx, key)
 		if err != nil {
 			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("API Key 校验失败："+err.Error()), http.StatusSeeOther)
 			return

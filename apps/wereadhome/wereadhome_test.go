@@ -262,3 +262,29 @@ func TestParseDurationCNAndAuthorWeights(t *testing.T) {
 		t.Fatalf("unexpected author ranking/cleanup: %+v", weights)
 	}
 }
+
+func TestStoreReloadPreservesInteractiveEdits(t *testing.T) {
+	dir := t.TempDir()
+	daemonStore := NewWeReadStore(dir)
+	uiStore := NewWeReadStore(dir)
+
+	// Interactive UI updates template, lock_mode, and API key on disk.
+	if err := uiStore.UpdateConfig(func(c *AppConfig) {
+		c.APIKey = "wrk-updated-key"
+		c.Template = TplOneAuthor
+		c.LockMode = ModeAnnually
+	}); err != nil {
+		t.Fatalf("uiStore.UpdateConfig: %v", err)
+	}
+
+	// Daemon reloads before advancing sleep seq and must see & preserve UI changes.
+	daemonStore.Reload()
+	seq := daemonStore.NextSleepSeq()
+	if seq != 1 {
+		t.Fatalf("expected sleep seq 1, got %d", seq)
+	}
+	cfg := daemonStore.Config()
+	if cfg.Template != TplOneAuthor || cfg.LockMode != ModeAnnually || cfg.APIKey != "wrk-updated-key" {
+		t.Fatalf("daemon lost UI config after Reload+NextSleepSeq: %+v", cfg)
+	}
+}

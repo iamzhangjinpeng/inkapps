@@ -505,9 +505,8 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 	coverX := cx - coverW/2
 	c.FillRect(coverX+8, curY+8, coverW, coverH, 0xC8)
 	if data.TopCover != nil {
-		grayCover := screensaver.RenderImageToGray(data.TopCover, coverW, coverH, screensaver.FitFill, true)
-		copyGrayAt(c.Img, grayCover, coverX, curY)
 		c.StrokeRoundedRect(coverX, curY, coverW, coverH, 0, 2, 0x22, 0xFF)
+		grayCover := screensaver.RenderImageToGray(data.TopCover, coverW-4, coverH-4, screensaver.FitFill, true)
 		copyGrayAt(c.Img, grayCover, coverX+2, curY+2)
 	} else {
 		c.StrokeRoundedRect(coverX, curY, coverW, coverH, 8, 2, 0x22, 0xF4)

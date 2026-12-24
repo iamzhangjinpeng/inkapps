@@ -43,6 +43,9 @@ func main() {
 	if *daemonMode {
 		// Load fonts on-demand per sleep draw so the idle daemon stays at ~4MB RAM on KPW4.
 		renderForDaemon := func(w, h int) (*image.Gray, error) {
+			// Always reload config & caches from disk so interactive UI edits take effect immediately
+			// and NextSleepSeq never overwrites newly saved settings with stale in-memory config.
+			store.Reload()
 			if store.HasAPIKey() {
 				ctx, cancel := context.WithTimeout(context.Background(), daemonTimeout)
 				_, _ = store.SyncAll(ctx, false)
@@ -135,7 +138,13 @@ func main() {
 		notice string
 		full   bool
 	}
-	syncCh := make(chan syncMsg, 2)
+	syncCh := make(chan syncMsg, 8)
+	sendSync := func(m syncMsg) {
+		select {
+		case syncCh <- m:
+		default:
+		}
+	}
 
 	startAsyncSync := func(force bool) {
 		if st.Syncing {
@@ -146,7 +155,7 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			msg, _ := store.SyncAll(ctx, force)
-			syncCh <- syncMsg{notice: msg, full: true}
+			sendSync(syncMsg{notice: msg, full: true})
 		}()
 	}
 
@@ -160,10 +169,10 @@ func main() {
 			defer cancel()
 			_, err := store.SyncPeriod(ctx, mode, baseTime)
 			if err != nil {
-				syncCh <- syncMsg{notice: "拉取历史周期失败：" + err.Error(), full: false}
+				sendSync(syncMsg{notice: "拉取历史周期失败：" + err.Error(), full: false})
 				return
 			}
-			syncCh <- syncMsg{notice: "", full: false}
+			sendSync(syncMsg{notice: "", full: false})
 		}()
 	}
 
@@ -283,13 +292,13 @@ func main() {
 				case hit.Action == "open_qr":
 					st.ShowMenu = false
 					ws, err := StartConfigWebServer(store, func(msg string) {
-						syncCh <- syncMsg{notice: msg, full: false}
+						sendSync(syncMsg{notice: msg, full: false})
 						if store.HasAPIKey() {
 							go func() {
 								ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 								defer cancel()
 								m, _ := store.SyncAll(ctx, true)
-								syncCh <- syncMsg{notice: m, full: true}
+								sendSync(syncMsg{notice: m, full: true})
 							}()
 						}
 					})
