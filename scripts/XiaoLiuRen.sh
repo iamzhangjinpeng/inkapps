@@ -79,7 +79,7 @@ if [ ! -f "$BIN_SRC" ]; then
 fi
 
 # /mnt/us is mounted noexec on Kindle; reclaim unused /tmp binaries before staging
-for _b in /tmp/inkapps-xiaoliuren /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-*.tmp; do
+for _b in /tmp/inkapps-xiaoliuren /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-wereadhome /tmp/inkapps-*.tmp; do
     [ -f "$_b" ] || continue
     [ "$_b" = "$BIN_RUN" ] && continue
     _inuse=0
