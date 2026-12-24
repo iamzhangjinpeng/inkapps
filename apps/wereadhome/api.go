@@ -601,12 +601,11 @@ type RecommendResp struct {
 }
 
 type RecommendBook struct {
-	BookID    string     `json:"bookId"`
-	Title     string     `json:"title"`
-	Author    string     `json:"author"`
-	Category  string     `json:"category,omitempty"`
-	SearchIdx int        `json:"searchIdx,omitempty"`
-	BookInfo  *BookBrief `json:"bookInfo,omitempty"`
+	BookID   string     `json:"bookId"`
+	Title    string     `json:"title"`
+	Author   string     `json:"author"`
+	Category string     `json:"category,omitempty"`
+	BookInfo *BookBrief `json:"bookInfo,omitempty"`
 }
 
 func (b RecommendBook) ResolvedID() string {

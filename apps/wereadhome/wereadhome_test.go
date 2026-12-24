@@ -1434,15 +1434,18 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 				maxIdx = int(v)
 			}
 			recMaxIdx = append(recMaxIdx, maxIdx)
+			// Real /book/recommend items have no searchIdx; maxIdx is an item offset.
 			if maxIdx == 0 {
 				_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
-					`{"bookId":"r1","title":"悉达多","author":"黑塞","searchIdx":10},` +
-					`{"bookId":"r2","title":"Sapiens","author":"Yuval Noah Harari","searchIdx":20}]}`))
-			} else if maxIdx == 20 {
+					`{"bookId":"r1","title":"悉达多","author":"黑塞"},` +
+					`{"bookId":"r2","title":"Sapiens","author":"Yuval Noah Harari"}]}`))
+			} else if maxIdx == 2 {
 				_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
-					`{"bookId":"r3","title":"人类简史","author":"赫拉利","searchIdx":0}]}`))
+					`{"bookId":"r3","title":"人类简史","author":"赫拉利"}]}`))
+			} else if maxIdx == 3 {
+				_, _ = w.Write([]byte(`{"errcode":0,"books":[]}`))
 			} else {
-				t.Fatalf("unexpected recommend maxIdx=%d (expected last searchIdx 20)", maxIdx)
+				t.Fatalf("unexpected recommend maxIdx=%d (expected item offset 0, 2, 3)", maxIdx)
 			}
 		default:
 			_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":3600,"readDays":2}`))
@@ -1459,8 +1462,8 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 	if !sawRecommendContext {
 		t.Fatalf("expected /book/recommend to send required top-level context")
 	}
-	if len(recMaxIdx) != 2 || recMaxIdx[0] != 0 || recMaxIdx[1] != 20 {
-		t.Fatalf("recommend pagination should send maxIdx = previous last searchIdx, got %v", recMaxIdx)
+	if len(recMaxIdx) != 3 || recMaxIdx[0] != 0 || recMaxIdx[1] != 2 || recMaxIdx[2] != 3 {
+		t.Fatalf("recommend pagination should advance maxIdx by items consumed (0, 2, 3), got %v", recMaxIdx)
 	}
 	mine := store.BookshelfBooks(ShelfSourceMine)
 	if len(mine) != 3 {
@@ -2399,11 +2402,11 @@ func TestRecommendFetchesMultiplePagesToFillBookshelf(t *testing.T) {
 		var items []map[string]any
 		for i := 1; i <= 12; i++ {
 			idx := start + i
+			// Real /book/recommend responses carry no searchIdx; paging must work without it.
 			items = append(items, map[string]any{
-				"bookId":    "r-" + jsonNumber(int64(idx)),
-				"title":     "推荐书" + jsonNumber(int64(idx)),
-				"author":    "作者",
-				"searchIdx": idx,
+				"bookId": "r-" + jsonNumber(int64(idx)),
+				"title":  "推荐书" + jsonNumber(int64(idx)),
+				"author": "作者",
 			})
 		}
 		raw, _ := json.Marshal(map[string]any{"errcode": 0, "books": items})
@@ -2422,5 +2425,61 @@ func TestRecommendFetchesMultiplePagesToFillBookshelf(t *testing.T) {
 	}
 	if pages > 6 {
 		t.Fatalf("expected recommend pagination capped at 6 pages, got %d", pages)
+	}
+}
+
+// The real gateway honors count up to at least 100, so the whole target should
+// arrive in a single request rather than needing a second page.
+func TestRecommendHonorsLargeCountInOneRequest(t *testing.T) {
+	store := NewWeReadStore(t.TempDir())
+	if err := store.SetAPIKey("wrk-rec-count"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var requests, askedCount int
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] != "/book/recommend" {
+			_, _ = w.Write([]byte(`{"errcode":0}`))
+			return
+		}
+		requests++
+		count := 24
+		if v, ok := body["count"].(float64); ok {
+			count = int(v)
+		}
+		askedCount = count
+		start := 0
+		if v, ok := body["maxIdx"].(float64); ok {
+			start = int(v)
+		}
+		var items []map[string]any
+		for i := 1; i <= count; i++ {
+			idx := start + i
+			items = append(items, map[string]any{
+				"bookId": "c-" + jsonNumber(int64(idx)),
+				"title":  "推荐书" + jsonNumber(int64(idx)),
+				"author": "作者",
+			})
+		}
+		raw, _ := json.Marshal(map[string]any{"errcode": 0, "books": items})
+		_, _ = w.Write(raw)
+	}))
+
+	store.mu.RLock()
+	gen := store.clearGen
+	store.mu.RUnlock()
+	if _, err := store.syncBookshelf(context.Background(), store.client, "wrk-rec-count", gen, false, true); err != nil {
+		t.Fatalf("syncBookshelf: %v", err)
+	}
+	recs := store.BookshelfBooks(ShelfSourceRecommend)
+	if len(recs) < 60 {
+		t.Fatalf("expected >=60 recommended books from one large-count request, got %d", len(recs))
+	}
+	if requests != 1 {
+		t.Fatalf("expected a single recommend request, got %d", requests)
+	}
+	if askedCount < 60 {
+		t.Fatalf("expected count >= 60, asked %d", askedCount)
 	}
 }

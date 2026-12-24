@@ -1536,11 +1536,13 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 		var recs []BookshelfBook
 		seen := make(map[string]bool)
 		recOK := false
-		maxIdx := 0
-		// Fetch up to 6 pages (target ~60 books) so the "为你推荐" bookshelf stays
-		// richly populated even when the gateway returns ~10-12 items per page.
-		for page := 0; page < 6 && len(recs) < 64 && ctx.Err() == nil; page++ {
-			resp, err := client.FetchRecommend(ctx, apiKey, 24, maxIdx)
+		cursor := 0
+		// Ask for the whole target in one request; the gateway honors count >= 64.
+		// /book/recommend books carry no searchIdx, so fall back to paging with
+		// maxIdx as an item offset (advance by the number of items consumed).
+		const recTarget = 64
+		for page := 0; page < 6 && len(recs) < recTarget && ctx.Err() == nil; page++ {
+			resp, err := client.FetchRecommend(ctx, apiKey, recTarget, cursor)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -1555,13 +1557,7 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 				break
 			}
 			added := 0
-			lastIdx := maxIdx
 			for _, b := range resp.Books {
-				// Official discover.md: next maxIdx is the last item's searchIdx.
-				// Take the page maximum instead, so an out-of-order response still advances past it.
-				if b.SearchIdx > lastIdx {
-					lastIdx = b.SearchIdx
-				}
 				title := strings.TrimSpace(b.ResolvedTitle())
 				if title == "" {
 					continue
@@ -1581,10 +1577,10 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 				})
 				added++
 			}
-			if added == 0 || lastIdx <= maxIdx {
+			if added == 0 {
 				break
 			}
-			maxIdx = lastIdx
+			cursor += len(resp.Books)
 		}
 		if recOK {
 			// A successful empty recommendation response also clears stale recommendations.
