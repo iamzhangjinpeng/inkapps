@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -178,8 +179,12 @@ type BookBrief struct {
 }
 
 type AlbumBrief struct {
-	Title string `json:"title"`
-	Cover string `json:"cover"`
+	AlbumID    string `json:"albumId"`
+	Name       string `json:"name"`
+	Title      string `json:"title"`
+	AuthorName string `json:"authorName"`
+	Author     string `json:"author"`
+	Cover      string `json:"cover"`
 }
 
 type ReadLongestItem struct {
@@ -193,8 +198,13 @@ func (item ReadLongestItem) DisplayTitle() string {
 	if item.Book != nil && item.Book.Title != "" {
 		return item.Book.Title
 	}
-	if item.AlbumInfo != nil && item.AlbumInfo.Title != "" {
-		return item.AlbumInfo.Title
+	if item.AlbumInfo != nil {
+		if item.AlbumInfo.Title != "" {
+			return item.AlbumInfo.Title
+		}
+		if item.AlbumInfo.Name != "" {
+			return item.AlbumInfo.Name
+		}
 	}
 	return "未命名书籍"
 }
@@ -202,6 +212,12 @@ func (item ReadLongestItem) DisplayTitle() string {
 func (item ReadLongestItem) DisplayAuthor() string {
 	if item.Book != nil {
 		return item.Book.Author
+	}
+	if item.AlbumInfo != nil {
+		if item.AlbumInfo.AuthorName != "" {
+			return item.AlbumInfo.AuthorName
+		}
+		return item.AlbumInfo.Author
 	}
 	return ""
 }
@@ -221,6 +237,40 @@ func (item ReadLongestItem) BookID() string {
 		return item.Book.BookID
 	}
 	return ""
+}
+
+// CoverKey returns a stable local cache key for either an ebook or an audiobook.
+// Ebooks keep their raw bookId for backward compatibility with existing cover files;
+// audiobooks use albumId, falling back to a hash of cover URL/title when the API omits it.
+func (item ReadLongestItem) CoverKey() string {
+	if id := strings.TrimSpace(item.BookID()); id != "" {
+		return id
+	}
+	if item.AlbumInfo != nil {
+		if id := strings.TrimSpace(item.AlbumInfo.AlbumID); id != "" {
+			return "album_" + id
+		}
+		if cover := strings.TrimSpace(item.AlbumInfo.Cover); cover != "" {
+			return "album_cover_" + shortStableKey(cover)
+		}
+		if title := strings.TrimSpace(item.DisplayTitle()); title != "" && title != "未命名书籍" {
+			return "album_title_" + shortStableKey(title)
+		}
+	}
+	if item.Book != nil {
+		if cover := strings.TrimSpace(item.Book.Cover); cover != "" {
+			return "book_cover_" + shortStableKey(cover)
+		}
+		if title := strings.TrimSpace(item.Book.Title); title != "" {
+			return "book_title_" + shortStableKey(title)
+		}
+	}
+	return ""
+}
+
+func shortStableKey(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return fmt.Sprintf("%x", sum[:6])
 }
 
 type ReadStatItem struct {

@@ -330,13 +330,14 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 
 	// 3. Render Main Page Content
 	curStat := store.GetStat(st.Mode, st.BaseTime)
-	annualStat := store.GetStat(ModeAnnually, 0)
+	heatYear, heatBase := dashboardHeatmapPeriod(st)
+	annualStat := store.GetStat(ModeAnnually, heatBase)
 	if !store.HasAPIKey() && curStat == nil && annualStat == nil {
 		renderOnboardingEmpty(c, fb, contentRect, layout)
 	} else {
 		switch st.Tab {
 		case TabHeatmap:
-			renderTabHeatmap(c, fb, contentRect, annualStat, st.Now)
+			renderTabHeatmap(c, fb, contentRect, annualStat, heatYear, st.Now)
 		case TabRhythm:
 			// Keep the selected period honest: do not silently render annual data under
 			// a weekly/monthly header when that period has no rhythm data.
@@ -574,7 +575,15 @@ func renderTabOverview(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *R
 	}
 }
 
-func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, now time.Time) {
+func dashboardHeatmapPeriod(st UIState) (year int, baseTime int64) {
+	if st.Mode == ModeAnnually && st.BaseTime > 0 {
+		t := time.Unix(st.BaseTime, 0).In(st.Now.Location())
+		return t.Year(), st.BaseTime
+	}
+	return st.Now.Year(), 0
+}
+
+func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, year int, now time.Time) {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 	cy := y0
 
@@ -589,19 +598,25 @@ func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annua
 		avgSec = annual.DayAverageReadTime
 		readDays = annual.ReadDays
 	}
-	curStreak, maxStreak := ComputeStreaks(daily, now)
+	streakAnchor := now
+	currentStreakLabel := "当前连续阅读"
+	if year != now.Year() {
+		streakAnchor = time.Date(year, 12, 31, 0, 0, 0, 0, now.Location())
+		currentStreakLabel = "年末连续阅读"
+	}
+	curStreak, maxStreak := ComputeStreaks(daily, streakAnchor)
 
 	// Top summary row
 	tFace := mustFace(fb, ui.FontSans, 26)
 	sFace := mustFace(fb, ui.FontSans, 20)
-	c.DrawText(tFace, fmt.Sprintf("%d 年度阅读热力图", now.Year()), x0, cy, 0x08, 1)
+	c.DrawText(tFace, fmt.Sprintf("%d 年度阅读热力图", year), x0, cy, 0x08, 1)
 	right := fmt.Sprintf("%s · %d天", FormatDurationCN(totalSec), readDays)
 	c.DrawText(sFace, right, x0+w-ui.MeasureString(sFace, right), cy+4, 0x44, 0)
 	cy += 48
 
 	// Annual 53x7 heatmap
 	hmH := 260
-	DrawAnnualHeatmap(c, fb, image.Rect(x0, cy, x0+w, cy+hmH), now.Year(), daily, gears, now.Location())
+	DrawAnnualHeatmap(c, fb, image.Rect(x0, cy, x0+w, cy+hmH), year, daily, gears, now.Location())
 	cy += hmH + 26
 
 	// 3 Streak & Average cards
@@ -609,7 +624,7 @@ func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annua
 	gap := 14
 	cardW := (w - 2*gap) / 3
 	kpis := [3]struct{ lbl, val string }{
-		{"当前连续阅读", fmt.Sprintf("%d 天", curStreak)},
+		{currentStreakLabel, fmt.Sprintf("%d 天", curStreak)},
 		{"年内最长连续", fmt.Sprintf("%d 天", maxStreak)},
 		{"年度自然日均", FormatDurationShort(avgSec)},
 	}

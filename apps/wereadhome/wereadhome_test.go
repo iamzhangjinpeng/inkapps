@@ -1457,17 +1457,17 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 		t.Fatalf("recommend pagination should send maxIdx = previous last searchIdx, got %v", recMaxIdx)
 	}
 	mine := store.BookshelfBooks(ShelfSourceMine)
-	if len(mine) != 4 {
-		t.Fatalf("expected 4 visible shelf entries (2 books + 1 album + mp), got %+v", mine)
+	if len(mine) != 3 {
+		t.Fatalf("expected 3 visible shelf entries (2 books + 1 album, no private mp), got %+v", mine)
 	}
 	gotTitles := map[string]bool{}
 	for _, b := range mine {
 		gotTitles[b.Title] = true
-		if b.Title == "私密日记" || b.Title == "私密专辑" {
+		if b.Title == "私密日记" || b.Title == "私密专辑" || b.Title == "文章收藏" {
 			t.Fatalf("private shelf entry leaked into bookshelf cache: %+v", b)
 		}
 	}
-	for _, want := range []string{"三体", "百年孤独", "三体有声剧", "文章收藏"} {
+	for _, want := range []string{"三体", "百年孤独", "三体有声剧"} {
 		if !gotTitles[want] {
 			t.Fatalf("missing shelf entry %q in %+v", want, mine)
 		}
@@ -1479,7 +1479,7 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 
 	// Reload from disk preserves bookshelf_cache.json; ClearCredentialsAndCache removes it.
 	reloaded := NewWeReadStore(dir)
-	if len(reloaded.BookshelfBooks(ShelfSourceMine)) != 4 {
+	if len(reloaded.BookshelfBooks(ShelfSourceMine)) != 3 {
 		t.Fatalf("bookshelf_cache.json not reloaded from disk")
 	}
 	if err := store.ClearCredentialsAndCache(); err != nil {
@@ -2056,5 +2056,152 @@ func TestQROverlayResponsiveBounds(t *testing.T) {
 		if !acts["close_qr"] || acts["exit"] || acts["open_menu"] {
 			t.Fatalf("QR overlay should only expose close_qr on %dx%d, got %v", dim[0], dim[1], acts)
 		}
+	}
+}
+
+func TestCoverFallbackAndAudiobookCoverCache(t *testing.T) {
+	annual := &ReadDataDetail{ReadLongest: []ReadLongestItem{{
+		Book:     &BookBrief{BookID: "b-annual", Title: "年度之书", Author: "作者"},
+		ReadTime: 3600,
+	}}}
+	monthlyEmpty := &ReadDataDetail{TotalReadTime: 120}
+	title, author, readTime, mode, ok := coverTopBook(WallpaperData{
+		Config:     AppConfig{LockMode: ModeMonthly},
+		PeriodStat: monthlyEmpty,
+		AnnualStat: annual,
+	})
+	if !ok || title != "年度之书" || author != "作者" || readTime != 3600 || mode != ModeAnnually {
+		t.Fatalf("cover fallback mismatch: title=%q author=%q read=%d mode=%q ok=%v", title, author, readTime, mode, ok)
+	}
+
+	monthlyBook := &ReadDataDetail{ReadLongest: []ReadLongestItem{{
+		Book:     &BookBrief{BookID: "b-month", Title: "本月之书", Author: "本月作者"},
+		ReadTime: 1800,
+	}}}
+	title, _, _, mode, ok = coverTopBook(WallpaperData{
+		Config:     AppConfig{LockMode: ModeMonthly},
+		PeriodStat: monthlyBook,
+		AnnualStat: annual,
+	})
+	if !ok || title != "本月之书" || mode != ModeMonthly {
+		t.Fatalf("selected period should win over annual fallback: title=%q mode=%q ok=%v", title, mode, ok)
+	}
+
+	// Audiobook entries have no bookId; cover cache must still work via albumId.
+	var encoded ReadDataDetail
+	if err := json.Unmarshal([]byte(`{"readLongest":[{"albumInfo":{"albumId":"alb1","name":"三体广播剧","authorName":"演播组","cover":"https://mock.weread.com/cover/album.png"},"readTime":5400}]}`), &encoded); err != nil {
+		t.Fatalf("unmarshal album readLongest: %v", err)
+	}
+	if len(encoded.ReadLongest) != 1 {
+		t.Fatalf("expected one album item, got %+v", encoded.ReadLongest)
+	}
+	item := encoded.ReadLongest[0]
+	if item.DisplayTitle() != "三体广播剧" || item.DisplayAuthor() != "演播组" || item.CoverKey() != "album_alb1" {
+		t.Fatalf("unexpected audiobook metadata: title=%q author=%q key=%q", item.DisplayTitle(), item.DisplayAuthor(), item.CoverKey())
+	}
+
+	var buf bytes.Buffer
+	pngImg := image.NewGray(image.Rect(0, 0, 4, 4))
+	if err := png.Encode(&buf, pngImg); err != nil {
+		t.Fatalf("png encode: %v", err)
+	}
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	if err := store.SetAPIKey("wrk-cover-key"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(buf.Bytes())
+	}))
+	store.mu.RLock()
+	gen := store.clearGen
+	store.mu.RUnlock()
+	store.ensureCoverCached(context.Background(), store.client, gen, "wrk-cover-key", item)
+	if got := store.LoadBookCover(item.CoverKey()); got == nil {
+		t.Fatalf("audiobook cover was not cached under %q", item.CoverKey())
+	}
+}
+
+func TestQuoteCachePrioritizesPinnedAndFavorites(t *testing.T) {
+	in := []QuoteEntry{
+		{ID: "q-old-pin", Text: "旧置顶", CreateTime: 100},
+		{ID: "q-old-fav", Text: "旧收藏", CreateTime: 200},
+		{ID: "q-new-1", Text: "最新1", CreateTime: 500},
+		{ID: "q-new-2", Text: "最新2", CreateTime: 400},
+		{ID: "q-new-3", Text: "最新3", CreateTime: 300},
+	}
+	out := deduplicateAndLimitQuotes(in, 3, "q-old-pin", []string{"q-old-fav"})
+	if len(out) != 3 {
+		t.Fatalf("expected 3 quotes after limit, got %d: %+v", len(out), out)
+	}
+	got := map[string]bool{}
+	for _, q := range out {
+		got[q.ID] = true
+	}
+	for _, want := range []string{"q-old-pin", "q-old-fav", "q-new-1"} {
+		if !got[want] {
+			t.Fatalf("expected %q to survive quote limit, got %+v", want, out)
+		}
+	}
+}
+
+func TestSyncQuotesPreservesBooksOutsideTopNotebooks(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	if err := store.SetAPIKey("wrk-quote-key"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	if err := store.UpdateConfig(func(c *AppConfig) {
+		c.PinnedQuoteID = "bm:oldpin"
+		c.FavoriteQuoteIDs = []string{"rv:oldfav"}
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	store.mu.Lock()
+	store.qcache = QuoteCache{
+		Quotes: []QuoteEntry{
+			{ID: "bm:oldpin", BookID: "old-book", BookTitle: "旧书", Text: "置顶金句", Kind: "highlight", CreateTime: 100},
+			{ID: "rv:oldfav", BookID: "old-book", BookTitle: "旧书", Text: "收藏想法", Thought: "收藏想法", Kind: "thought", CreateTime: 200},
+		},
+		BookSortMap: map[string]int64{"old-book": 5},
+		UpdatedAt:   100,
+	}
+	gen := store.clearGen
+	store.mu.Unlock()
+
+	client := newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] != "/user/notebooks" {
+			t.Fatalf("unexpected api call in quote sync: %v", body["api_name"])
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"totalBookCount":1,"totalNoteCount":0,"hasMore":0,"books":[{"bookId":"new-book","book":{"bookId":"new-book","title":"新书"},"reviewCount":0,"noteCount":0,"bookmarkCount":0,"sort":10}]}`))
+	})
+	if err := store.syncQuotesIncremental(context.Background(), client, "wrk-quote-key", gen); err != nil {
+		t.Fatalf("syncQuotesIncremental: %v", err)
+	}
+	visible := store.VisibleQuotes()
+	got := map[string]bool{}
+	for _, q := range visible {
+		got[q.ID] = true
+	}
+	if !got["bm:oldpin"] || !got["rv:oldfav"] {
+		t.Fatalf("quotes from book outside top notebooks were dropped: %+v", visible)
+	}
+	if q := store.SelectQuote(time.Unix(1700000000, 0), 0); q == nil || q.ID != "bm:oldpin" {
+		t.Fatalf("pinned quote no longer selected after sync: %+v", q)
+	}
+}
+
+func TestDashboardHeatmapPeriodFollowsHistoricalAnnualSelection(t *testing.T) {
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.Local).Unix()
+	year, gotBase := dashboardHeatmapPeriod(UIState{Mode: ModeAnnually, BaseTime: base, Now: now})
+	if year != 2025 || gotBase != base {
+		t.Fatalf("expected historical annual heatmap period 2025/%d, got %d/%d", base, year, gotBase)
+	}
+	year, gotBase = dashboardHeatmapPeriod(UIState{Mode: ModeMonthly, BaseTime: base, Now: now})
+	if year != 2026 || gotBase != 0 {
+		t.Fatalf("non-annual mode should keep current-year heatmap, got %d/%d", year, gotBase)
 	}
 }

@@ -1121,6 +1121,8 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 	for _, q := range s.qcache.Quotes {
 		existingByBook[q.BookID] = append(existingByBook[q.BookID], q)
 	}
+	pinnedID := strings.TrimSpace(s.cfg.PinnedQuoteID)
+	favoriteIDs := append([]string(nil), s.cfg.FavoriteQuoteIDs...)
 	s.mu.RUnlock()
 
 	newSort := make(map[string]int64, len(nb.Books))
@@ -1216,14 +1218,18 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 		merged = append(merged, bookQuotes...)
 	}
 
-	// If the context expires partway through, preserve all untouched books instead of
-	// overwriting the cache with a partial subset.
-	if ctx.Err() != nil {
-		for bookID, old := range existingByBook {
-			if !handled[bookID] {
-				merged = append(merged, old...)
-			}
+	// Preserve cached quotes for books outside the current top notebooks. A book can
+	// fall out of the top N list while its cached quote is still pinned, favorited or
+	// useful for rotation; the global cap below keeps the cache bounded.
+	for bookID, old := range existingByBook {
+		if !handled[bookID] {
+			merged = append(merged, old...)
 		}
+	}
+
+	// If the context expires partway through, preserve old sort markers for untouched
+	// books so the next sync retries them instead of treating a partial result as done.
+	if ctx.Err() != nil {
 		for bookID, prev := range oldSort {
 			if _, ok := newSort[bookID]; !ok {
 				newSort[bookID] = prev
@@ -1231,7 +1237,7 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 		}
 	}
 
-	merged = deduplicateAndLimitQuotes(merged, maxCachedQuotes)
+	merged = deduplicateAndLimitQuotes(merged, maxCachedQuotes, pinnedID, favoriteIDs)
 
 	// If the context expired midway, keep the preserved cache but do not advance
 	// UpdatedAt; otherwise the aborted sync would look fresh for a full TTL.
@@ -1276,7 +1282,7 @@ func isGoodQuoteLength(s string) bool {
 	return n >= minQuoteRunes && n <= maxQuoteRunes
 }
 
-func deduplicateAndLimitQuotes(in []QuoteEntry, limit int) []QuoteEntry {
+func deduplicateAndLimitQuotes(in []QuoteEntry, limit int, pinnedID string, favoriteIDs []string) []QuoteEntry {
 	seen := make(map[string]struct{}, len(in))
 	var out []QuoteEntry
 	for _, q := range in {
@@ -1290,8 +1296,31 @@ func deduplicateAndLimitQuotes(in []QuoteEntry, limit int) []QuoteEntry {
 		seen[key] = struct{}{}
 		out = append(out, q)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreateTime > out[j].CreateTime
+	pinnedID = strings.TrimSpace(pinnedID)
+	favorite := make(map[string]bool, len(favoriteIDs))
+	for _, id := range favoriteIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			favorite[id] = true
+		}
+	}
+	quotePriority := func(q QuoteEntry) int {
+		if pinnedID != "" && q.ID == pinnedID {
+			return 0
+		}
+		if favorite[q.ID] {
+			return 1
+		}
+		return 2
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		pi, pj := quotePriority(out[i]), quotePriority(out[j])
+		if pi != pj {
+			return pi < pj
+		}
+		if out[i].CreateTime != out[j].CreateTime {
+			return out[i].CreateTime > out[j].CreateTime
+		}
+		return out[i].ID < out[j].ID
 	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
@@ -1484,14 +1513,8 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 					Pinned:     a.IsPinned(),
 				})
 			}
-			// mp is the special "文章收藏" shelf entry; count it as one visible shelf item.
-			if resp.HasMP() {
-				books = append(books, BookshelfBook{
-					BookID: "mp:articles",
-					Title:  "文章收藏",
-					Author: "微信读书",
-				})
-			}
+			// Official shelf.md treats a non-empty mp ("文章收藏") as a fixed private
+			// shelf entry, so never expose it on the lockscreen's public bookshelf view.
 			sort.SliceStable(books, func(i, j int) bool {
 				if books[i].Pinned != books[j].Pinned {
 					return books[i].Pinned
@@ -1692,10 +1715,11 @@ func (s *WeReadStore) NextSleepSeq() int {
 }
 
 func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClient, gen uint64, apiKey string, item ReadLongestItem) {
-	if s.dir == "" || item.BookID() == "" || item.CoverURL() == "" || s.isStaleSyncFor(gen, apiKey) {
+	key := item.CoverKey()
+	if s.dir == "" || key == "" || item.CoverURL() == "" || s.isStaleSyncFor(gen, apiKey) {
 		return
 	}
-	dst := s.coverFilePath(item.BookID())
+	dst := s.coverFilePath(key)
 	if _, err := os.Stat(dst); err == nil {
 		return
 	}

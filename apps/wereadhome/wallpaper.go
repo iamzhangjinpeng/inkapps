@@ -575,12 +575,28 @@ func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, aut
 	DrawAuthorWordCloud(c, fb, image.Rect(x0, curY, x0+w, y0+h), authors, "")
 }
 
-func coverTopBook(data WallpaperData) (title, author string, readTime int64, ok bool) {
+// effectiveCoverData picks the period data used by reading-cover views. If the
+// requested period has no "read longest" entries, fall back to annual data and
+// return the matching mode so every label stays consistent with the shown book.
+func effectiveCoverData(data WallpaperData) (*ReadDataDetail, string) {
+	requested := data.Config.LockMode
 	if data.PeriodStat != nil && len(data.PeriodStat.ReadLongest) > 0 {
-		top := data.PeriodStat.ReadLongest[0]
-		return top.DisplayTitle(), top.DisplayAuthor(), top.ReadTime, true
+		return data.PeriodStat, requested
 	}
-	return "", "", 0, false
+	if data.AnnualStat != nil && len(data.AnnualStat.ReadLongest) > 0 {
+		return data.AnnualStat, ModeAnnually
+	}
+	stat, mode := effectivePeriodData(data)
+	return stat, mode
+}
+
+func coverTopBook(data WallpaperData) (title, author string, readTime int64, mode string, ok bool) {
+	stat, mode := effectiveCoverData(data)
+	if stat != nil && len(stat.ReadLongest) > 0 {
+		top := stat.ReadLongest[0]
+		return top.DisplayTitle(), top.DisplayAuthor(), top.ReadTime, mode, true
+	}
+	return "", "", 0, mode, false
 }
 
 // effectivePeriodData returns the data and the matching period label. When a
@@ -598,7 +614,7 @@ func effectivePeriodData(data WallpaperData) (*ReadDataDetail, string) {
 
 func drawOneCoverPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, data WallpaperData) string {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
-	title, _, _, ok := coverTopBook(data)
+	title, _, _, _, ok := coverTopBook(data)
 	heading := ""
 	if ok && strings.TrimSpace(title) != "" {
 		heading = "《" + title + "》"
@@ -636,17 +652,16 @@ func drawCoverInfoBlock(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, dat
 	if w < 80 || h < 40 {
 		return
 	}
-	title, author, readTime, ok := coverTopBook(data)
+	title, author, readTime, mode, ok := coverTopBook(data)
 	meta := "本周期暂无阅读记录"
+	titleText := "最久阅读"
 	if ok && strings.TrimSpace(title) != "" {
-		meta = ModeLabelCN(data.Config.LockMode) + "已读 " + FormatDurationCN(readTime)
+		meta = ModeLabelCN(mode) + "已读 " + FormatDurationCN(readTime)
 		if strings.TrimSpace(author) != "" {
 			meta = author + " · " + meta
 		}
-	} else {
-		title = "最久阅读"
+		titleText = "《" + title + "》"
 	}
-	titleText := "《" + title + "》"
 
 	metaFace := mustFace(fb, ui.FontSans, clampInt(w/38, 14, 20))
 	meta = truncateToWidth(metaFace, meta, w)
@@ -893,6 +908,7 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 	curY := cardRect.Min.Y + 48
 
 	// Book cover frame centered
+	coverStat, coverMode := effectiveCoverData(data)
 	coverW := roundInt(float64(cw) * 0.50)
 	coverH := roundInt(float64(coverW) * 1.38)
 	coverX := cx - coverW/2
@@ -905,8 +921,8 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 		c.StrokeRoundedRect(coverX, curY, coverW, coverH, 8, 2, 0x22, 0xF4)
 		f := mustFace(fb, ui.FontSerif, 28)
 		lbl := "微信读书"
-		if data.PeriodStat != nil && len(data.PeriodStat.ReadLongest) > 0 {
-			lbl = data.PeriodStat.ReadLongest[0].DisplayTitle()
+		if coverStat != nil && len(coverStat.ReadLongest) > 0 {
+			lbl = coverStat.ReadLongest[0].DisplayTitle()
 		}
 		lns := ui.WrapText(f, lbl, coverW-36)
 		th := ui.MeasureWrappedHeight(f, lns, 1.35)
@@ -919,14 +935,14 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 	metaFace := mustFace(fb, ui.FontSans, 19)
 	bookTitle := "最久阅读"
 	bookSub := fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
-	if data.PeriodStat != nil && len(data.PeriodStat.ReadLongest) > 0 {
-		top := data.PeriodStat.ReadLongest[0]
+	if coverStat != nil && len(coverStat.ReadLongest) > 0 {
+		top := coverStat.ReadLongest[0]
 		bookTitle = "《" + top.DisplayTitle() + "》"
 		var parts []string
 		if top.DisplayAuthor() != "" {
 			parts = append(parts, top.DisplayAuthor())
 		}
-		parts = append(parts, ModeLabelCN(data.Config.LockMode)+"已读 "+FormatDurationCN(top.ReadTime))
+		parts = append(parts, ModeLabelCN(coverMode)+"已读 "+FormatDurationCN(top.ReadTime))
 		bookSub = strings.Join(parts, "  ·  ")
 	}
 	bookTitle = truncateToWidth(titleFace, bookTitle, cw-80)

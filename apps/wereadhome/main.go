@@ -754,8 +754,13 @@ func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData 
 	annualStat := store.GetStat(ModeAnnually, 0)
 	overallStat := store.GetStat(ModeOverall, 0)
 	var topCover image.Image
-	if periodStat != nil && len(periodStat.ReadLongest) > 0 {
-		topCover = store.LoadBookCover(periodStat.ReadLongest[0].BookID())
+	coverStat, _ := effectiveCoverData(WallpaperData{
+		Config:     cfg,
+		PeriodStat: periodStat,
+		AnnualStat: annualStat,
+	})
+	if coverStat != nil && len(coverStat.ReadLongest) > 0 {
+		topCover = store.LoadBookCover(coverStat.ReadLongest[0].CoverKey())
 	}
 	emptySummary := ""
 	if store.HasAPIKey() && !store.HasCachedData() {
