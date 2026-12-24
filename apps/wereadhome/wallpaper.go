@@ -109,7 +109,7 @@ func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, conte
 		if stat == nil || len(BuildAuthorWeights(stat)) == 0 {
 			stat, mode = data.AnnualStat, ModeAnnually
 		}
-		drawOneAuthorPanel(c, fb, rect, BuildAuthorWeights(stat), mode)
+		drawOneAuthorPanel(c, fb, rect, BuildAuthorWeights(stat), mode, true, false)
 	default: // ContentHeatmap
 		drawOneHeatmapPanel(c, fb, rect, data.AnnualStat, data.Now, data.Config.HeatmapHideKPI, data.Config.HeatmapHideBar)
 	}
@@ -205,7 +205,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 			stat, mode = data.AnnualStat, ModeAnnually
 		}
 		authors := BuildAuthorWeights(stat)
-		drawOneAuthorPanel(content, fb, chartRect, authors, mode)
+		drawOneAuthorPanel(content, fb, chartRect, authors, mode, !isCard, true)
 		catLabel = fmt.Sprintf("偏好作者 · %s阅读词云", ModeLabelCN(mode))
 		if len(authors) > 0 {
 			catLabel += " · 最常读 " + authors[0].Name
@@ -558,21 +558,31 @@ func clockScopeLabel(requested, mode string, fallback bool) string {
 	return ModeLabelCN(mode)
 }
 
-func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, mode string) {
+func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, mode string, fullscreen, showHeader bool) {
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
-	titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
-	statFace := mustFace(fb, ui.FontSans, clampInt(w/40, 16, 23))
-	title := ModeLabelCN(mode) + "偏好作者"
-	c.DrawText(titleFace, title, x0, y0, 0x11, 1)
+	cloudRect := image.Rect(x0, y0, x0+w, y0+h)
+	if showHeader {
+		titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
+		statFace := mustFace(fb, ui.FontSans, clampInt(w/40, 16, 23))
+		title := ModeLabelCN(mode) + "偏好作者"
+		c.DrawText(titleFace, title, x0, y0, 0x11, 1)
 
-	if len(authors) > 0 {
-		right := fmt.Sprintf("共 %d 位作者", len(authors))
-		rw := ui.MeasureString(statFace, right)
-		c.DrawText(statFace, right, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-statFace.Metrics().Height.Ceil())/2, 0x55, 0)
+		if len(authors) > 0 {
+			right := fmt.Sprintf("共 %d 位作者", len(authors))
+			rw := ui.MeasureString(statFace, right)
+			c.DrawText(statFace, right, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-statFace.Metrics().Height.Ceil())/2, 0x55, 0)
+		}
+		curY := y0 + titleFace.Metrics().Height.Ceil() + 12
+		cloudRect = image.Rect(x0, curY, x0+w, y0+h)
 	}
 
-	curY := y0 + titleFace.Metrics().Height.Ceil() + 12
-	DrawAuthorWordCloud(c, fb, image.Rect(x0, curY, x0+w, y0+h), authors, "")
+	scale := 1.0
+	if fullscreen {
+		// Fullscreen and ONE-fullscreen author panels have much more room than
+		// the ONE card chart slot; enlarge the word cloud so it fills the hero.
+		scale = 1.35
+	}
+	drawAuthorWordCloud(c, fb, cloudRect, authors, "", scale)
 }
 
 // effectiveCoverData picks the period data used by reading-cover views. If the

@@ -838,8 +838,18 @@ func cleanAuthorName(s string) string {
 // Uses deterministic Archimedean spiral collision packing with weight-mapped font sizes,
 // 16-level e-ink ink depth, and a soft outer-rim echo halo so the cloud forms an organic oval.
 func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, title string) {
+	drawAuthorWordCloud(c, fb, rect, authors, title, 1.0)
+}
+
+// drawAuthorWordCloud is the size-scale-aware implementation behind DrawAuthorWordCloud.
+// Fullscreen lockscreen panels pass scale > 1 so the cloud fills the taller hero area
+// instead of looking cramped at card-sized font limits.
+func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, title string, scale float64) {
 	if rect.Dx() < 160 || rect.Dy() < 120 {
 		return
+	}
+	if scale <= 0 {
+		scale = 1.0
 	}
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 	cloudTop := y0
@@ -869,8 +879,8 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 	}
 
 	baseDim := minInt(cloudRect.Dx(), int(float64(cloudRect.Dy())*1.25))
-	maxPx := clampInt(baseDim/10, 42, 74)
-	minPx := clampInt(baseDim/28, 18, 28)
+	maxPx := clampInt(roundInt(float64(baseDim)/10*scale), roundInt(42*scale), roundInt(96*scale))
+	minPx := clampInt(roundInt(float64(baseDim)/28*scale), roundInt(18*scale), roundInt(28*scale))
 
 	type cloudWord struct {
 		text  string
@@ -898,6 +908,12 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			px = roundInt(float64(px) * 0.88)
 		}
 		px = clampInt(px, minPx, maxPx)
+		// Guard against overly long names: shrink further so the text width stays inside the box.
+		// Only overly long names are shrunk; short names keep the enlarged size.
+		maxTextW := cloudRect.Dx() - 32
+		for px > minPx && ui.MeasureString(mustFace(fb, ui.FontSerif, px), a.Name) > maxTextW {
+			px -= 2
+		}
 
 		gray := uint8(0x68)
 		bold := 0
@@ -925,11 +941,11 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 	}
 
 	// Soft outer-rim echo halo (smaller, lighter repeats) matching WeRead's organic oval silhouette.
-	echoLimit := minInt(len(primary), 12)
+	echoLimit := minInt(len(primary), roundInt(12*scale))
 	for pass := 0; pass < 2; pass++ {
 		for i := 0; i < echoLimit; i++ {
 			a := primary[i]
-			px := clampInt(minPx-2-pass*4, 13, 20)
+			px := clampInt(minPx-2-pass*4, roundInt(13*scale), roundInt(20*scale))
 			gray := uint8(0xA4)
 			if pass == 1 {
 				gray = 0xC2
@@ -958,7 +974,7 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 	var placed []image.Rectangle
 	placedByText := make(map[string][]image.Point, len(primary))
 	minSameDist := float64(minInt(cloudRect.Dx(), cloudRect.Dy())) * 0.28
-	padX, padY := 10, 6
+	padX, padY := roundInt(10*scale), roundInt(6*scale)
 	innerBounds := image.Rect(cloudRect.Min.X+8, cloudRect.Min.Y+6, cloudRect.Max.X-8, cloudRect.Max.Y-6)
 
 	overlaps := func(r image.Rectangle) bool {
@@ -993,7 +1009,7 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			startStep = 12
 		}
 
-		const maxSteps = 560
+		maxSteps := roundInt(560 * scale * scale)
 		for step := startStep; step < maxSteps; step++ {
 			t := float64(step) * 0.22
 			r := 2.4 * t

@@ -27,6 +27,13 @@ const (
 	appName = "微信读书"
 )
 
+// syncNeedsFullRedraw decides whether a completed sync should use a flashing full
+// refresh. The startup background sync only updates an already-rendered cached frame,
+// so it uses a partial refresh to avoid a second wave of screen flashes on entry.
+func syncNeedsFullRedraw(isFull, isStartup, menuOpen, qrOpen bool) bool {
+	return isFull && !isStartup && !menuOpen && !qrOpen
+}
+
 // syncDaemonCache runs up to two short sync phases. If the first phase exhausts its
 // budget (for example during long notebook scrolling), the second resumes from the
 // remaining stale sources instead of starving bookshelf/recommend until the next sleep.
@@ -167,6 +174,11 @@ func main() {
 
 	var syncCancel context.CancelFunc
 	var syncSeq, activeSyncID uint64
+	// startupSyncPending marks the first background sync after launch. Its
+	// completion only updates the already-rendered cached frame, so it must not
+	// trigger a second flashing full refresh. Any other sync (manual, period
+	// prefetch, or a later one) clears the mark and keeps the normal policy.
+	startupSyncPending := false
 	cancelActiveSync := func() {
 		if syncCancel != nil {
 			syncCancel()
@@ -288,9 +300,12 @@ func main() {
 	}
 
 	// Render cached first frame immediately, then async sync if API key exists.
+	// Remember this background sync so its completion can update the cached frame
+	// with a partial refresh instead of triggering another flashing full refresh.
 	if store.HasAPIKey() {
 		st.Notice = "正在后台同步微信读书数据..."
 		startAsyncSync(false)
+		startupSyncPending = true
 	}
 	layout := redraw(true)
 
@@ -374,6 +389,8 @@ func main() {
 				continue
 			}
 			activeSyncID = 0
+			startupSync := startupSyncPending && res.id == syncSeq
+			startupSyncPending = false
 			st.Syncing = false
 			st.Notice = res.notice
 			if !res.optional {
@@ -384,7 +401,7 @@ func main() {
 				// but an auth failure (or a later success) still updates that badge.
 				st.AuthFailed = res.authFailed
 			}
-			layout = redraw(res.full && !st.ShowMenu && !st.ShowQR)
+			layout = redraw(syncNeedsFullRedraw(res.full, startupSync, st.ShowMenu, st.ShowQR))
 			if pendingForce {
 				pendingForce = false
 				pendingQueuedSync = false
@@ -897,6 +914,8 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 
 	shelfStore := buildSampleStore(now)
 	_ = shelfStore.UpdateConfig(func(c *AppConfig) { c.Content = ContentBookshelf; c.DisplayMode = DisplayFullscreen })
+	authorStore := buildSampleStore(now)
+	_ = authorStore.UpdateConfig(func(c *AppConfig) { c.Content = ContentAuthor; c.DisplayMode = DisplayFullscreen })
 
 	stInactive := screensaver.Status{}
 	samples := []struct {
@@ -910,6 +929,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-ui-notes.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowDashboard: true, Tab: TabNotes, Mode: ModeMonthly, Now: now}).Canvas.Img},
 		{"wereadhome-ui-settings.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
 		{"wereadhome-ui-settings-bookshelf.png", RenderDashboard(fb, w, h, shelfStore, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
+		{"wereadhome-ui-settings-author-fullscreen.png", RenderDashboard(fb, w, h, authorStore, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
 		{"wereadhome-lock-preview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Now: now}).Canvas.Img},
 		{"wereadhome-lock-preview-bookshelf.png", RenderDashboard(fb, w, h, shelfStore, stActive, UIState{Now: now}).Canvas.Img},
 		{"wereadhome-onboarding.png", RenderDashboard(fb, w, h, NewWeReadStore(""), stInactive, UIState{Now: now}).Canvas.Img},
@@ -922,6 +942,8 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-lock-one-clock-fallback.png", mkClockFallbackWP(DisplayOneCard)},
 		{"wereadhome-lock-clock-fullscreen-fallback.png", mkClockFallbackWP(DisplayFullscreen)},
 		{"wereadhome-lock-one-author.png", mkWP(ContentAuthor, DisplayOneCard)},
+		{"wereadhome-lock-one-author-fullscreen.png", mkWP(ContentAuthor, DisplayOneFullscreen)},
+		{"wereadhome-lock-author-fullscreen.png", mkWP(ContentAuthor, DisplayFullscreen)},
 		{"wereadhome-lock-one-bookshelf.png", mkWP(ContentBookshelf, DisplayOneCard)},
 		{"wereadhome-lock-one-overview.png", mkWP(ContentOverview, DisplayOneCard)},
 		{"wereadhome-lock-one-cover.png", mkWP(ContentCover, DisplayOneCard)},

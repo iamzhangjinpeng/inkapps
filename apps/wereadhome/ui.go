@@ -1107,16 +1107,16 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	// Choose generous touch button sizing that adapts smoothly to both KPW4 (1072x1448)
 	// and smaller Kindles (758x1024 / 600x800).
 	mw := minInt(w-56, 920)
-	pad := 34
-	topPad := 28
-	hdrStep := 58
-	bannerH := 48
-	bannerStep := 62
-	labelGap := 32
-	bh := 62
-	rowGap := 20
+	pad := 36
+	topPad := 32
+	hdrStep := 64
+	bannerH := 52
+	bannerStep := 68
+	labelGap := 34
+	bh := 74
+	rowGap := 22
 	subGap := 8
-	tPx, sPx, bPx := 28, 20, 22
+	tPx, sPx, bPx := 30, 21, 23
 
 	calcHeight := func(topP, hdrS, banS, lblG, btnH, rowG, subG int) int {
 		total := topP + hdrS + banS + topP - 8
@@ -1175,6 +1175,26 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		subGap = 4
 		tPx, sPx, bPx = 20, 15, 15
 		mh = calcHeight(topPad, hdrStep, bannerStep, labelGap, bh, rowGap, subGap)
+	}
+	// On tall screens (KPW4), short option lists leave a large empty letterbox.
+	// Grow the buttons (up to a comfortable e-ink touch height) so the sheet fills
+	// the same visual area regardless of how many rows the current content exposes.
+	if mh < maxMH && h >= 1100 && len(rows) > 0 {
+		targetMH := minInt(maxMH, roundInt(float64(h)*0.90))
+		const maxBH = 94
+		if bh < maxBH && mh < targetMH {
+			add := (targetMH - mh) / len(rows)
+			if add < 1 {
+				add = 1
+			}
+			if bh+add > maxBH {
+				add = maxBH - bh
+			}
+			if add > 0 {
+				bh += add
+				mh = calcHeight(topPad, hdrStep, bannerStep, labelGap, bh, rowGap, subGap)
+			}
+		}
 	}
 	if mh > maxMH {
 		mh = maxMH

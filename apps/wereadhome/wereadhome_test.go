@@ -2205,3 +2205,97 @@ func TestDashboardHeatmapPeriodFollowsHistoricalAnnualSelection(t *testing.T) {
 		t.Fatalf("non-annual mode should keep current-year heatmap, got %d/%d", year, gotBase)
 	}
 }
+
+func TestSyncNeedsFullRedrawPolicy(t *testing.T) {
+	if syncNeedsFullRedraw(true, true, false, false) {
+		t.Fatalf("startup background sync should update cached frame partially")
+	}
+	if !syncNeedsFullRedraw(true, false, false, false) {
+		t.Fatalf("explicit full sync should keep its full refresh")
+	}
+	if syncNeedsFullRedraw(true, false, true, false) || syncNeedsFullRedraw(true, false, false, true) {
+		t.Fatalf("sync completed under an overlay should stay partial")
+	}
+	if syncNeedsFullRedraw(false, false, false, false) {
+		t.Fatalf("period prefetch should stay partial")
+	}
+}
+
+func TestSettingsSheetAndButtonsAreTallOnKPW4(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	contents := []string{
+		ContentAuto, ContentHeatmap, ContentBar, ContentClock,
+		ContentAuthor, ContentBookshelf, ContentOverview, ContentCover,
+	}
+	modes := []string{DisplayFullscreen, DisplayOneFullscreen, DisplayOneCard}
+	for _, content := range contents {
+		for _, mode := range modes {
+			store := NewWeReadStore("")
+			_ = store.UpdateConfig(func(c *AppConfig) {
+				c.Content = content
+				c.DisplayMode = mode
+			})
+			const w, h = 1072, 1448
+			layout := RenderDashboard(fb, w, h, store, screensaver.Status{}, UIState{
+				ShowMenu: true, Now: time.Now(),
+			})
+			minY, maxY := h, 0
+			for _, hit := range layout.Hits {
+				if hit.Rect.Min.Y < minY {
+					minY = hit.Rect.Min.Y
+				}
+				if hit.Rect.Max.Y > maxY {
+					maxY = hit.Rect.Max.Y
+				}
+				if hit.Action == "close_menu" {
+					continue
+				}
+				if hit.Rect.Dy() < 60 {
+					t.Fatalf("%s/%s button %q height %d is too short on KPW4", content, mode, hit.Action, hit.Rect.Dy())
+				}
+			}
+			if span := maxY - minY; span < h*3/4 {
+				t.Fatalf("%s/%s settings sheet span %d too small on %dx%d", content, mode, span, w, h)
+			}
+		}
+	}
+}
+
+func TestAuthorWordCloudKeepsLongNamesAtFullscreenScale(t *testing.T) {
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	authors := []AuthorWeight{
+		{Name: "陀思妥耶夫斯基", Weight: 90},
+		{Name: "加西亚·马尔克斯", Weight: 80},
+		{Name: "马伯庸", Weight: 70},
+		{Name: "余华", Weight: 60},
+	}
+	// Draw at fullscreen scale (1.35) in a KPW4-sized hero and make sure the
+	// longest names still render instead of being dropped as too wide.
+	c := ui.NewCanvas(1072, 1448, 0xFF)
+	drawAuthorWordCloud(c, fb, image.Rect(0, 0, 1072, 1300), authors, "", 1.35)
+
+	ink := 0
+	for _, v := range c.Img.Pix {
+		if v < 0xF0 {
+			ink++
+		}
+	}
+	if ink == 0 {
+		t.Fatal("word cloud rendered nothing at fullscreen scale")
+	}
+	// The widest author name must not be dropped: it alone contributes a few
+	// thousand dark pixels even at the smallest allowed size.
+	if ink < 3000 {
+		t.Fatalf("long author names appear to have been dropped: only %d ink pixels", ink)
+	}
+}
