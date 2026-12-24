@@ -914,7 +914,7 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 		// extra font size to the FontBook cache instead of one per 2px step.
 		maxTextW := cloudRect.Dx() - 32
 		if w := ui.MeasureString(mustFace(fb, ui.FontSerif, px), a.Name); w > maxTextW && w > 0 {
-			px = clampInt(px*maxTextW/w, minPx, px)
+			px = clampInt(roundInt(float64(px)*float64(maxTextW)/float64(w)), minPx, px)
 		}
 
 		gray := uint8(0x68)
