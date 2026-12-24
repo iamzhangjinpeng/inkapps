@@ -386,7 +386,9 @@ func (c *GatewayClient) ValidateAPIKey(ctx context.Context, apiKey string) (*Rea
 // --- /shelf/sync (official shelf.md) ---
 
 type ShelfResp struct {
-	Books []ShelfBook `json:"books"`
+	Books  []ShelfBook     `json:"books"`
+	Albums []ShelfAlbum    `json:"albums,omitempty"`
+	MP     json.RawMessage `json:"mp,omitempty"`
 }
 
 type ShelfBook struct {
@@ -399,6 +401,105 @@ type ShelfBook struct {
 	FinishReading  int    `json:"finishReading,omitempty"`
 	IsTop          int    `json:"isTop,omitempty"`
 	Secret         int    `json:"secret,omitempty"` // 1 = private book, excluded from lockscreen
+}
+
+// ShelfAlbum mirrors the official shelf.md albums[] entry (audiobooks are managed as shelf books).
+type ShelfAlbum struct {
+	AlbumID        string           `json:"albumId,omitempty"`
+	Name           string           `json:"name,omitempty"`
+	AuthorName     string           `json:"authorName,omitempty"`
+	UpdateTime     int64            `json:"updateTime,omitempty"`
+	Finish         int              `json:"finish,omitempty"`
+	Secret         int              `json:"secret,omitempty"`
+	IsTop          int              `json:"isTop,omitempty"`
+	ReadUpdateTime int64            `json:"lectureReadUpdateTime,omitempty"`
+	AlbumInfo      *ShelfAlbumInfo  `json:"albumInfo,omitempty"`
+	AlbumInfoExtra *ShelfAlbumExtra `json:"albumInfoExtra,omitempty"`
+}
+
+type ShelfAlbumInfo struct {
+	AlbumID    string `json:"albumId"`
+	Name       string `json:"name"`
+	AuthorName string `json:"authorName"`
+	UpdateTime int64  `json:"updateTime,omitempty"`
+	Finish     int    `json:"finish,omitempty"`
+}
+
+type ShelfAlbumExtra struct {
+	Secret                int   `json:"secret,omitempty"`
+	LectureReadUpdateTime int64 `json:"lectureReadUpdateTime,omitempty"`
+	IsTop                 int   `json:"isTop,omitempty"`
+}
+
+func (a ShelfAlbum) ResolvedID() string {
+	if a.AlbumInfo != nil && a.AlbumInfo.AlbumID != "" {
+		return a.AlbumInfo.AlbumID
+	}
+	return a.AlbumID
+}
+
+func (a ShelfAlbum) ResolvedTitle() string {
+	if a.AlbumInfo != nil && a.AlbumInfo.Name != "" {
+		return a.AlbumInfo.Name
+	}
+	return a.Name
+}
+
+func (a ShelfAlbum) ResolvedAuthor() string {
+	if a.AlbumInfo != nil && a.AlbumInfo.AuthorName != "" {
+		return a.AlbumInfo.AuthorName
+	}
+	return a.AuthorName
+}
+
+func (a ShelfAlbum) ResolvedUpdateTime() int64 {
+	if a.AlbumInfoExtra != nil && a.AlbumInfoExtra.LectureReadUpdateTime > 0 {
+		return a.AlbumInfoExtra.LectureReadUpdateTime
+	}
+	if a.ReadUpdateTime > 0 {
+		return a.ReadUpdateTime
+	}
+	if a.AlbumInfo != nil && a.AlbumInfo.UpdateTime > 0 {
+		return a.AlbumInfo.UpdateTime
+	}
+	return a.UpdateTime
+}
+
+func (a ShelfAlbum) IsPrivate() bool {
+	if a.AlbumInfoExtra != nil {
+		return a.AlbumInfoExtra.Secret == 1
+	}
+	return a.Secret == 1
+}
+
+func (a ShelfAlbum) IsPinned() bool {
+	if a.AlbumInfoExtra != nil {
+		return a.AlbumInfoExtra.IsTop == 1
+	}
+	return a.IsTop == 1
+}
+
+func (a ShelfAlbum) IsFinished() bool {
+	if a.AlbumInfo != nil && a.AlbumInfo.Finish == 1 {
+		return true
+	}
+	return a.Finish == 1
+}
+
+// HasMP reports whether the shelf has the special "文章收藏" entry (mp non-empty per shelf.md).
+func (r *ShelfResp) HasMP() bool {
+	if r == nil {
+		return false
+	}
+	b := bytes.TrimSpace(r.MP)
+	if len(b) == 0 {
+		return false
+	}
+	switch string(b) {
+	case "null", "{}", "[]", `""`:
+		return false
+	}
+	return true
 }
 
 func (c *GatewayClient) FetchShelf(ctx context.Context, apiKey string) (*ShelfResp, error) {
@@ -419,11 +520,12 @@ type RecommendResp struct {
 }
 
 type RecommendBook struct {
-	BookID   string     `json:"bookId"`
-	Title    string     `json:"title"`
-	Author   string     `json:"author"`
-	Category string     `json:"category,omitempty"`
-	BookInfo *BookBrief `json:"bookInfo,omitempty"`
+	BookID    string     `json:"bookId"`
+	Title     string     `json:"title"`
+	Author    string     `json:"author"`
+	Category  string     `json:"category,omitempty"`
+	SearchIdx int        `json:"searchIdx,omitempty"`
+	BookInfo  *BookBrief `json:"bookInfo,omitempty"`
 }
 
 func (b RecommendBook) ResolvedID() string {

@@ -971,7 +971,7 @@ func TestPreviewTemplateCyclingAndToolbar(t *testing.T) {
 	}
 
 	// Browsing a different template -> preview:apply appears too, and all hits stay in bounds.
-	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}} {
+	for _, dim := range [][2]int{{1072, 1448}, {758, 1024}, {600, 800}} {
 		layoutDiff := RenderDashboard(fb, dim[0], dim[1], store, screensaver.Status{}, UIState{
 			ShowPreview: true,
 			PreviewTpl:  TplDataPoster,
@@ -997,6 +997,7 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 		t.Fatalf("SetAPIKey: %v", err)
 	}
 	var sawRecommendContext bool
+	var recMaxIdx []int
 	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -1005,14 +1006,30 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 			_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
 				`{"bookId":"s1","title":"三体","author":"刘慈欣","readUpdateTime":200,"isTop":1,"secret":0},` +
 				`{"bookId":"s2","title":"私密日记","author":"匿名","readUpdateTime":300,"secret":1},` +
-				`{"bookId":"s3","title":"百年孤独","author":"马尔克斯","readUpdateTime":150,"secret":0}]}`))
+				`{"bookId":"s3","title":"百年孤独","author":"马尔克斯","readUpdateTime":150,"secret":0}],` +
+				`"albums":[` +
+				`{"albumInfo":{"albumId":"a1","name":"三体有声剧","authorName":"演播者","finish":1},"albumInfoExtra":{"secret":0,"lectureReadUpdateTime":120,"isTop":0}},` +
+				`{"albumInfo":{"albumId":"a2","name":"私密专辑","authorName":"匿名"},"albumInfoExtra":{"secret":1}}],` +
+				`"mp":{"enabled":true}}`))
 		case "/book/recommend":
 			if ctxStr, _ := body["context"].(string); strings.TrimSpace(ctxStr) != "" {
 				sawRecommendContext = true
 			}
-			_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
-				`{"bookId":"r1","title":"悉达多","author":"黑塞"},` +
-				`{"bookId":"r2","title":"Sapiens","author":"Yuval Noah Harari"}]}`))
+			maxIdx := 0
+			if v, ok := body["maxIdx"].(float64); ok {
+				maxIdx = int(v)
+			}
+			recMaxIdx = append(recMaxIdx, maxIdx)
+			if maxIdx == 0 {
+				_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
+					`{"bookId":"r1","title":"悉达多","author":"黑塞","searchIdx":10},` +
+					`{"bookId":"r2","title":"Sapiens","author":"Yuval Noah Harari","searchIdx":20}]}`))
+			} else if maxIdx == 20 {
+				_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
+					`{"bookId":"r3","title":"人类简史","author":"赫拉利","searchIdx":0}]}`))
+			} else {
+				t.Fatalf("unexpected recommend maxIdx=%d (expected last searchIdx 20)", maxIdx)
+			}
 		default:
 			_, _ = w.Write([]byte(`{"errcode":0,"totalReadTime":3600,"readDays":2}`))
 		}
@@ -1021,28 +1038,40 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 	store.mu.RLock()
 	gen := store.clearGen
 	store.mu.RUnlock()
-	store.syncBookshelf(context.Background(), store.client, "wrk-shelf-key", gen, true)
+	if ok := store.syncBookshelf(context.Background(), store.client, "wrk-shelf-key", gen, true, true); !ok {
+		t.Fatalf("syncBookshelf reported no update on successful response")
+	}
 
 	if !sawRecommendContext {
 		t.Fatalf("expected /book/recommend to send required top-level context")
 	}
-	mine := store.BookshelfBooks(ShelfSourceMine)
-	if len(mine) != 2 {
-		t.Fatalf("expected 2 non-secret shelf books, got %+v", mine)
+	if len(recMaxIdx) != 2 || recMaxIdx[0] != 0 || recMaxIdx[1] != 20 {
+		t.Fatalf("recommend pagination should send maxIdx = previous last searchIdx, got %v", recMaxIdx)
 	}
+	mine := store.BookshelfBooks(ShelfSourceMine)
+	if len(mine) != 4 {
+		t.Fatalf("expected 4 visible shelf entries (2 books + 1 album + mp), got %+v", mine)
+	}
+	gotTitles := map[string]bool{}
 	for _, b := range mine {
-		if b.Title == "私密日记" {
-			t.Fatalf("secret==1 private book leaked into bookshelf cache")
+		gotTitles[b.Title] = true
+		if b.Title == "私密日记" || b.Title == "私密专辑" {
+			t.Fatalf("private shelf entry leaked into bookshelf cache: %+v", b)
+		}
+	}
+	for _, want := range []string{"三体", "百年孤独", "三体有声剧", "文章收藏"} {
+		if !gotTitles[want] {
+			t.Fatalf("missing shelf entry %q in %+v", want, mine)
 		}
 	}
 	recs := store.BookshelfBooks(ShelfSourceRecommend)
-	if len(recs) != 2 || recs[0].Title != "悉达多" {
+	if len(recs) != 3 || recs[0].Title != "悉达多" || recs[2].Title != "人类简史" {
 		t.Fatalf("unexpected recommend books: %+v", recs)
 	}
 
 	// Reload from disk preserves bookshelf_cache.json; ClearCredentialsAndCache removes it.
 	reloaded := NewWeReadStore(dir)
-	if len(reloaded.BookshelfBooks(ShelfSourceMine)) != 2 {
+	if len(reloaded.BookshelfBooks(ShelfSourceMine)) != 4 {
 		t.Fatalf("bookshelf_cache.json not reloaded from disk")
 	}
 	if err := store.ClearCredentialsAndCache(); err != nil {
@@ -1074,5 +1103,102 @@ func TestBookshelfAPIPrivacyAndRendering(t *testing.T) {
 		if img == nil || img.Bounds().Dx() != 1072 || img.Bounds().Dy() != 1448 {
 			t.Fatalf("unexpected render result for %s", tpl)
 		}
+	}
+}
+
+func TestBookshelfSyncEmptyResultClearsStaleCache(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	if err := store.SetAPIKey("wrk-empty-key"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	empty := false
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] == "/shelf/sync" {
+			if empty {
+				_, _ = w.Write([]byte(`{"errcode":0,"books":[],"albums":[]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookId":"s1","title":"三体","secret":0}]}`))
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"books":[]}`))
+	}))
+	store.mu.RLock()
+	gen := store.clearGen
+	store.mu.RUnlock()
+	ctx := context.Background()
+	if ok := store.syncBookshelf(ctx, store.client, "wrk-empty-key", gen, true, false); !ok {
+		t.Fatalf("initial shelf sync failed")
+	}
+	if len(store.BookshelfBooks(ShelfSourceMine)) != 1 {
+		t.Fatalf("expected 1 cached book before empty sync")
+	}
+	empty = true
+	if ok := store.syncBookshelf(ctx, store.client, "wrk-empty-key", gen, true, false); !ok {
+		t.Fatalf("empty shelf sync should still update cache")
+	}
+	if got := store.BookshelfBooks(ShelfSourceMine); len(got) != 0 {
+		t.Fatalf("empty shelf response must clear stale cache, got %+v", got)
+	}
+	if got := NewWeReadStore(dir).BookshelfBooks(ShelfSourceMine); len(got) != 0 {
+		t.Fatalf("empty shelf cache not persisted, got %+v", got)
+	}
+}
+
+func TestSyncAllFetchesShelfDespiteFreshStats(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	if err := store.SetAPIKey("wrk-fresh-key"); err != nil {
+		t.Fatalf("SetAPIKey: %v", err)
+	}
+	var shelfCalls int
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["api_name"] {
+		case "/shelf/sync":
+			shelfCalls++
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookId":"s1","title":"三体","secret":0}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"errcode":0}`))
+		}
+	}))
+	now := time.Now().Unix()
+	store.mu.Lock()
+	for _, m := range []string{ModeMonthly, ModeAnnually, ModeWeekly, ModeOverall} {
+		store.stats[m] = &ReadDataDetail{FetchedAt: now}
+	}
+	store.qcache = QuoteCache{UpdatedAt: now, BookSortMap: map[string]int64{}}
+	store.mu.Unlock()
+
+	msg, err := store.SyncAll(context.Background(), false)
+	if err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if shelfCalls == 0 {
+		t.Fatalf("SyncAll returned %q without fetching missing shelf cache", msg)
+	}
+	if len(store.BookshelfBooks(ShelfSourceMine)) != 1 {
+		t.Fatalf("shelf cache was not populated after SyncAll")
+	}
+	if !strings.Contains(msg, "同步完成") {
+		t.Fatalf("expected shelf-only sync to report success, got %q", msg)
+	}
+}
+
+func TestBookshelfSourceDoesNotCrossFallback(t *testing.T) {
+	store := NewWeReadStore("")
+	store.SetBookshelfCache(BookshelfCache{
+		ShelfBooks: []BookshelfBook{{BookID: "s1", Title: "我的书"}},
+		UpdatedAt:  time.Now().Unix(),
+	})
+	if got := store.BookshelfBooks(ShelfSourceRecommend); len(got) != 0 {
+		t.Fatalf("recommend source must not fall back to personal shelf: %+v", got)
+	}
+	if got := store.BookshelfBooks(ShelfSourceMine); len(got) != 1 {
+		t.Fatalf("mine source should keep own books: %+v", got)
 	}
 }

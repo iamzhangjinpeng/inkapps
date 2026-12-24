@@ -133,14 +133,14 @@ func DrawOrganicBookshelf(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, b
 }
 
 type placedSpine struct {
-	book   BookshelfBook
-	x      int
-	w, h   int
-	depth  int // -1 pushed back, 0 normal, +1 pulled forward over plank
-	style  int
-	lean   float64 // radians; 0 = upright, <0 = lean left, >0 = lean right
-	flat   bool
-	flatY  int
+	book  BookshelfBook
+	x     int
+	w, h  int
+	depth int // -1 pushed back, 0 normal, +1 pulled forward over plank
+	style int
+	lean  float64 // radians; 0 = upright, <0 = lean left, >0 = lean right
+	flat  bool
+	flatY int
 }
 
 func drawOneShelfRow(
@@ -399,7 +399,8 @@ func drawUprightSpine(c *ui.Canvas, fb *ui.FontBook, sp placedSpine, baseY int) 
 }
 
 func drawLeaningSpine(c *ui.Canvas, fb *ui.FontBook, sp placedSpine, plankY int) {
-	spine := renderMinimalSpineCanvas(fb, sp.w, sp.h, sp.book.Title, sp.style, 0)
+	// Slightly thicker border keeps rotated spines continuous instead of looking dashed.
+	spine := renderMinimalSpineCanvasWithBorder(fb, sp.w, sp.h, sp.book.Title, sp.style, 0, 2)
 	// sp.lean < 0 means top leans left by alpha = -sp.lean; bottom-left foot rests on plankY
 	// shifted right by h*sin(alpha) so top-left just kisses sp.x.
 	alpha := -sp.lean
@@ -461,6 +462,10 @@ func spinePalette(style, depth int) (bg, fg, border, rule, band uint8) {
 }
 
 func renderMinimalSpineCanvas(fb *ui.FontBook, w, h int, rawTitle string, style, depth int) *ui.Canvas {
+	return renderMinimalSpineCanvasWithBorder(fb, w, h, rawTitle, style, depth, 0)
+}
+
+func renderMinimalSpineCanvasWithBorder(fb *ui.FontBook, w, h int, rawTitle string, style, depth, minBorder int) *ui.Canvas {
 	bg, fg, border, rule, band := spinePalette(style, depth)
 	sp := ui.NewCanvas(w, h, bg)
 
@@ -468,6 +473,9 @@ func renderMinimalSpineCanvas(fb *ui.FontBook, w, h int, rawTitle string, style,
 	bw := 1
 	if depth == 1 && style != 0 {
 		bw = 2
+	}
+	if minBorder > bw {
+		bw = minBorder
 	}
 	sp.DrawHLine(0, 0, w, bw, border)
 	sp.DrawHLine(0, h-bw, w, bw, border)
@@ -711,11 +719,15 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 	footH := metaFace.Metrics().Height.Ceil() + roundInt(float64(h)*0.028)
 	shelfBot := h - footH - 12
 
-	rows := 5
-	if len(data.ShelfBooks) > 0 && len(data.ShelfBooks) <= 22 {
-		rows = 3
-	} else if h < 1100 || (len(data.ShelfBooks) > 0 && len(data.ShelfBooks) <= 36) {
-		rows = 4
+	rows := 3
+	if len(data.ShelfBooks) > 0 {
+		// Pick the fewest shelves (3..5) that can hold the collection at this width so
+		// poster shelves stay visually filled instead of leaving huge middle gaps.
+		postW := clampInt(cw/80, 8, 13)
+		innerW := maxInt(120, cw-2*postW)
+		perRow := maxInt(4, innerW/46)
+		needRows := (len(data.ShelfBooks) + perRow - 1) / perRow
+		rows = clampInt(needRows, 3, 5)
 	}
 	seed := bookshelfSeed(data)
 	DrawOrganicBookshelf(c, fb, image.Rect(pad, shelfTop, pad+cw, shelfBot), data.ShelfBooks, rows, seed, data.Config.Contrast)

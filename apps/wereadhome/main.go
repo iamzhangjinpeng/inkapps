@@ -623,11 +623,14 @@ func main() {
 					v := strings.TrimPrefix(hit.Action, "shelfsrc:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.BookshelfSource = v })
 					if v == ShelfSourceRecommend {
-						st.Notice = "书架来源已切为「为你推荐」（刷新可拉取最新推荐）"
+						st.Notice = "书架来源已切为「为你推荐」，正在刷新推荐..."
 					} else {
 						st.Notice = "书架来源已切为「我的书架」"
 					}
 					layout = redraw(false)
+					if store.HasAPIKey() {
+						startAsyncSync(false)
+					}
 				case strings.HasPrefix(hit.Action, "tpl:"):
 					v := strings.TrimPrefix(hit.Action, "tpl:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.Template = v })

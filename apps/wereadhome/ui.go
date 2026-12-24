@@ -967,17 +967,17 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 			lbl, act string
 			sel      bool
 		}{
-			{"ONE·自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
-			{"ONE·年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
-			{"ONE·周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
-			{"ONE·24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
+			{"自动轮换", "tpl:" + TplOneAuto, cfg.Template == TplOneAuto},
+			{"年度热力", "tpl:" + TplOneHeatmap, cfg.Template == TplOneHeatmap},
+			{"周期柱图", "tpl:" + TplOneBar, cfg.Template == TplOneBar},
+			{"24h时钟", "tpl:" + TplOneClock, cfg.Template == TplOneClock},
 		})
 		drawRow("", []struct {
 			lbl, act string
 			sel      bool
 		}{
-			{"ONE·作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
-			{"ONE·书架", "tpl:" + TplOneBookshelf, cfg.Template == TplOneBookshelf},
+			{"作者词云", "tpl:" + TplOneAuthor, cfg.Template == TplOneAuthor},
+			{"ONE书架", "tpl:" + TplOneBookshelf, cfg.Template == TplOneBookshelf},
 			{"满屏书架", "tpl:" + TplBookshelfPoster, cfg.Template == TplBookshelfPoster},
 			{"数据海报", "tpl:" + TplDataPoster, cfg.Template == TplDataPoster},
 			{"阅读封面", "tpl:" + TplBookCover, cfg.Template == TplBookCover},

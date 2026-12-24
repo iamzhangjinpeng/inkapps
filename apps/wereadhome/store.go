@@ -220,21 +220,33 @@ type BookshelfBook struct {
 
 // BookshelfCache caches books fetched from /shelf/sync and /book/recommend.
 type BookshelfCache struct {
-	ShelfBooks     []BookshelfBook `json:"shelf_books,omitempty"`
-	RecommendBooks []BookshelfBook `json:"recommend_books,omitempty"`
-	UpdatedAt      int64           `json:"updated_at"`
+	ShelfBooks         []BookshelfBook `json:"shelf_books,omitempty"`
+	RecommendBooks     []BookshelfBook `json:"recommend_books,omitempty"`
+	UpdatedAt          int64           `json:"updated_at"`
+	ShelfUpdatedAt     int64           `json:"shelf_updated_at,omitempty"`
+	RecommendUpdatedAt int64           `json:"recommend_updated_at,omitempty"`
+}
+
+// normalizeTimestamps migrates caches written by earlier builds that only had UpdatedAt.
+func (c *BookshelfCache) normalizeTimestamps() {
+	if c.ShelfUpdatedAt == 0 && len(c.ShelfBooks) > 0 && c.UpdatedAt > 0 {
+		c.ShelfUpdatedAt = c.UpdatedAt
+	}
+	if c.RecommendUpdatedAt == 0 && len(c.RecommendBooks) > 0 && c.UpdatedAt > 0 {
+		c.RecommendUpdatedAt = c.UpdatedAt
+	}
 }
 
 // WeReadStore manages local configuration, cached reading stats, quotes, and cover thumbnails.
 type WeReadStore struct {
-	mu        sync.RWMutex
-	dir       string
-	cfg       AppConfig
-	stats     map[string]*ReadDataDetail // key: mode or mode_baseTime
-	qcache    QuoteCache
-	shelf     BookshelfCache
-	client    *GatewayClient
-	clearGen  uint64
+	mu       sync.RWMutex
+	dir      string
+	cfg      AppConfig
+	stats    map[string]*ReadDataDetail // key: mode or mode_baseTime
+	qcache   QuoteCache
+	shelf    BookshelfCache
+	client   *GatewayClient
+	clearGen uint64
 }
 
 func NewWeReadStore(dir string) *WeReadStore {
@@ -351,6 +363,7 @@ func (s *WeReadStore) loadAll() {
 	if data, err := os.ReadFile(s.bookshelfCachePath()); err == nil {
 		var sc BookshelfCache
 		if json.Unmarshal(data, &sc) == nil {
+			sc.normalizeTimestamps()
 			s.shelf = sc
 		}
 	}
@@ -757,8 +770,12 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	s.mu.RLock()
 	apiKey := strings.TrimSpace(s.cfg.APIKey)
 	lockMode := s.cfg.LockMode
+	shelfSource := s.cfg.BookshelfSource
 	client := s.client
 	qUpdated := s.qcache.UpdatedAt
+	shelfUpdated := s.shelf.ShelfUpdatedAt
+	recUpdated := s.shelf.RecommendUpdatedAt
+	hasRec := len(s.shelf.RecommendBooks) > 0
 	gen := s.clearGen
 	s.mu.RUnlock()
 
@@ -780,6 +797,8 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	}
 
 	now := time.Now()
+	needShelf := force || shelfUpdated == 0 || now.Sub(time.Unix(shelfUpdated, 0)) >= defaultSyncTTL
+	needRecommend := force || (shelfSource == ShelfSourceRecommend && (recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= defaultSyncTTL || !hasRec))
 	if !force {
 		allFresh := true
 		for _, m := range modes {
@@ -789,7 +808,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 			}
 		}
 		quotesFresh := qUpdated > 0 && now.Sub(time.Unix(qUpdated, 0)) < defaultSyncTTL
-		if allFresh && quotesFresh {
+		if allFresh && quotesFresh && !needShelf && !needRecommend {
 			return "已是最新缓存", nil
 		}
 	}
@@ -839,21 +858,16 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	}
 
 	// Best-effort sync of personal bookshelf (/shelf/sync) and recommendations (/book/recommend).
-	s.mu.RLock()
-	shelfUpdated := s.shelf.UpdatedAt
-	shelfSource := s.cfg.BookshelfSource
-	hasRec := len(s.shelf.RecommendBooks) > 0
-	s.mu.RUnlock()
-	needShelf := force || shelfUpdated == 0 || now.Sub(time.Unix(shelfUpdated, 0)) >= defaultSyncTTL || (shelfSource == ShelfSourceRecommend && !hasRec)
-	if needShelf && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
-		s.syncBookshelf(ctx, client, apiKey, gen, force || shelfSource == ShelfSourceRecommend || !hasRec)
+	shelfSynced := false
+	if (needShelf || needRecommend) && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
+		shelfSynced = s.syncBookshelf(ctx, client, apiKey, gen, needShelf, needRecommend)
 	}
 
 	if s.isStaleSyncFor(gen, apiKey) {
 		return "已取消同步", nil
 	}
 
-	if synced > 0 || quotesSynced {
+	if synced > 0 || quotesSynced || shelfSynced {
 		_ = s.UpdateConfig(func(c *AppConfig) {
 			if strings.TrimSpace(c.APIKey) == apiKey {
 				c.LastSyncAt = now.Unix()
@@ -1184,60 +1198,105 @@ func ResolveOneChartVariant(tpl, quoteRefresh string, now time.Time, seq int) st
 	}
 }
 
-// syncBookshelf fetches /shelf/sync (excluding private secret==1 books) and optionally /book/recommend.
-func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, apiKey string, gen uint64, wantRecommend bool) {
+// syncBookshelf fetches /shelf/sync (filtering private entries) and optionally /book/recommend.
+// It returns true when at least one requested source succeeded and the cache was updated.
+func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, apiKey string, gen uint64, wantShelf, wantRecommend bool) bool {
+	if !wantShelf && !wantRecommend {
+		return false
+	}
 	s.mu.RLock()
 	next := BookshelfCache{
-		ShelfBooks:     append([]BookshelfBook(nil), s.shelf.ShelfBooks...),
-		RecommendBooks: append([]BookshelfBook(nil), s.shelf.RecommendBooks...),
-		UpdatedAt:      s.shelf.UpdatedAt,
+		ShelfBooks:         append([]BookshelfBook(nil), s.shelf.ShelfBooks...),
+		RecommendBooks:     append([]BookshelfBook(nil), s.shelf.RecommendBooks...),
+		UpdatedAt:          s.shelf.UpdatedAt,
+		ShelfUpdatedAt:     s.shelf.ShelfUpdatedAt,
+		RecommendUpdatedAt: s.shelf.RecommendUpdatedAt,
 	}
 	s.mu.RUnlock()
+	next.normalizeTimestamps()
 
 	updated := false
-	if resp, err := client.FetchShelf(ctx, apiKey); err == nil && resp != nil {
-		books := make([]BookshelfBook, 0, len(resp.Books))
-		seen := make(map[string]bool, len(resp.Books))
-		for _, b := range resp.Books {
-			if b.Secret == 1 {
-				continue // Never display private/hidden shelf books on lockscreen.
+	nowUnix := time.Now().Unix()
+
+	if wantShelf {
+		if resp, err := client.FetchShelf(ctx, apiKey); err == nil && resp != nil {
+			books := make([]BookshelfBook, 0, len(resp.Books)+len(resp.Albums)+1)
+			seen := make(map[string]bool, len(resp.Books)+len(resp.Albums))
+			for _, b := range resp.Books {
+				if b.Secret == 1 {
+					continue // Never display private/hidden shelf books on lockscreen.
+				}
+				title := strings.TrimSpace(b.Title)
+				if title == "" {
+					continue
+				}
+				key := b.BookID
+				if key == "" {
+					key = title
+				}
+				key = "book:" + key
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				rt := b.ReadUpdateTime
+				if rt == 0 {
+					rt = b.UpdateTime
+				}
+				books = append(books, BookshelfBook{
+					BookID:     b.BookID,
+					Title:      title,
+					Author:     strings.TrimSpace(b.Author),
+					RecentTime: rt,
+					Finished:   b.FinishReading == 1,
+					Pinned:     b.IsTop == 1,
+				})
 			}
-			title := strings.TrimSpace(b.Title)
-			if title == "" {
-				continue
+			// Official shelf.md counts albums/audiobooks as shelf books too.
+			for _, a := range resp.Albums {
+				if a.IsPrivate() {
+					continue
+				}
+				title := strings.TrimSpace(a.ResolvedTitle())
+				if title == "" {
+					continue
+				}
+				key := a.ResolvedID()
+				if key == "" {
+					key = title
+				}
+				key = "album:" + key
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				books = append(books, BookshelfBook{
+					BookID:     a.ResolvedID(),
+					Title:      title,
+					Author:     strings.TrimSpace(a.ResolvedAuthor()),
+					RecentTime: a.ResolvedUpdateTime(),
+					Finished:   a.IsFinished(),
+					Pinned:     a.IsPinned(),
+				})
 			}
-			key := b.BookID
-			if key == "" {
-				key = title
+			// mp is the special "文章收藏" shelf entry; count it as one visible shelf item.
+			if resp.HasMP() && !seen["mp:articles"] {
+				books = append(books, BookshelfBook{
+					BookID: "mp:articles",
+					Title:  "文章收藏",
+					Author: "微信读书",
+				})
 			}
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			rt := b.ReadUpdateTime
-			if rt == 0 {
-				rt = b.UpdateTime
-			}
-			books = append(books, BookshelfBook{
-				BookID:     b.BookID,
-				Title:      title,
-				Author:     strings.TrimSpace(b.Author),
-				RecentTime: rt,
-				Finished:   b.FinishReading == 1,
-				Pinned:     b.IsTop == 1,
+			sort.SliceStable(books, func(i, j int) bool {
+				if books[i].Pinned != books[j].Pinned {
+					return books[i].Pinned
+				}
+				return books[i].RecentTime > books[j].RecentTime
 			})
-		}
-		sort.SliceStable(books, func(i, j int) bool {
-			if books[i].Pinned != books[j].Pinned {
-				return books[i].Pinned
-			}
-			return books[i].RecentTime > books[j].RecentTime
-		})
-		if len(books) > 80 {
-			books = books[:80]
-		}
-		if len(books) > 0 {
+			// A successful empty shelf must clear stale cached books (e.g. all made private).
 			next.ShelfBooks = books
+			next.ShelfUpdatedAt = nowUnix
+			next.UpdatedAt = nowUnix
 			updated = true
 		}
 	}
@@ -1245,13 +1304,22 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 	if wantRecommend && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
 		var recs []BookshelfBook
 		seen := make(map[string]bool)
+		recOK := false
+		maxIdx := 0
 		for page := 0; page < 2 && len(recs) < 40 && ctx.Err() == nil; page++ {
-			resp, err := client.FetchRecommend(ctx, apiKey, 24, page*24)
-			if err != nil || resp == nil || len(resp.Books) == 0 {
+			resp, err := client.FetchRecommend(ctx, apiKey, 24, maxIdx)
+			if err != nil || resp == nil {
+				break
+			}
+			recOK = true
+			if len(resp.Books) == 0 {
 				break
 			}
 			added := 0
+			lastIdx := 0
 			for _, b := range resp.Books {
+				// Official discover.md: next maxIdx is the last item's searchIdx.
+				lastIdx = b.SearchIdx
 				title := strings.TrimSpace(b.ResolvedTitle())
 				if title == "" {
 					continue
@@ -1271,49 +1339,61 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 				})
 				added++
 			}
-			if added == 0 {
+			if added == 0 || lastIdx <= maxIdx {
 				break
 			}
+			maxIdx = lastIdx
 		}
-		if len(recs) > 0 {
+		if recOK {
+			// A successful empty recommendation response also clears stale recommendations.
 			next.RecommendBooks = recs
+			next.RecommendUpdatedAt = nowUnix
+			next.UpdatedAt = nowUnix
 			updated = true
 		}
 	}
 
 	if !updated || s.isStaleSyncFor(gen, apiKey) {
-		return
+		return false
 	}
-	next.UpdatedAt = time.Now().Unix()
 	s.mu.Lock()
 	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) != apiKey {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.shelf = next
 	if s.dir != "" {
 		_ = writeJSONAtomic(s.bookshelfCachePath(), s.shelf, 0600)
 	}
 	s.mu.Unlock()
+	return true
 }
 
 // SetBookshelfCache replaces the in-memory bookshelf cache (used by sample preview & tests).
 func (s *WeReadStore) SetBookshelfCache(sc BookshelfCache) {
+	sc.normalizeTimestamps()
+	if sc.UpdatedAt == 0 {
+		sc.UpdatedAt = time.Now().Unix()
+	}
+	if sc.ShelfUpdatedAt == 0 && len(sc.ShelfBooks) > 0 {
+		sc.ShelfUpdatedAt = sc.UpdatedAt
+	}
+	if sc.RecommendUpdatedAt == 0 && len(sc.RecommendBooks) > 0 {
+		sc.RecommendUpdatedAt = sc.UpdatedAt
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.shelf = sc
 }
 
-// BookshelfBooks returns the ordered list of books for the requested bookshelf source,
-// enriching ReadTime from cached stats and falling back cleanly when a source has no cache yet.
+// BookshelfBooks returns the books for the requested source only, enriching ReadTime from
+// cached stats. Missing sources stay empty instead of falling back to another source's list.
 func (s *WeReadStore) BookshelfBooks(source string) []BookshelfBook {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	readTimeByID := make(map[string]int64)
 	readTimeByTitle := make(map[string]int64)
-	var fallback []BookshelfBook
-	fbSeen := make(map[string]bool)
 	for _, m := range []string{ModeOverall, ModeAnnually, ModeMonthly, ModeWeekly} {
 		d := s.stats[m]
 		if d == nil {
@@ -1330,47 +1410,13 @@ func (s *WeReadStore) BookshelfBooks(source string) []BookshelfBook {
 			if item.ReadTime > readTimeByTitle[t] {
 				readTimeByTitle[t] = item.ReadTime
 			}
-			if !fbSeen[t] {
-				fbSeen[t] = true
-				fallback = append(fallback, BookshelfBook{
-					BookID:   item.BookID(),
-					Title:    t,
-					Author:   item.DisplayAuthor(),
-					ReadTime: item.ReadTime,
-				})
-			}
 		}
-	}
-	for _, q := range s.qcache.Quotes {
-		t := strings.TrimSpace(q.BookTitle)
-		if t == "" || fbSeen[t] {
-			continue
-		}
-		fbSeen[t] = true
-		fallback = append(fallback, BookshelfBook{
-			BookID:     q.BookID,
-			Title:      t,
-			Author:     q.Author,
-			RecentTime: q.CreateTime,
-		})
 	}
 
-	var primary []BookshelfBook
+	primary := s.shelf.ShelfBooks
 	if source == ShelfSourceRecommend {
 		primary = s.shelf.RecommendBooks
-		if len(primary) == 0 {
-			primary = s.shelf.ShelfBooks
-		}
-	} else {
-		primary = s.shelf.ShelfBooks
-		if len(primary) == 0 {
-			primary = s.shelf.RecommendBooks
-		}
 	}
-	if len(primary) == 0 {
-		primary = fallback
-	}
-
 	out := make([]BookshelfBook, 0, len(primary))
 	for _, b := range primary {
 		if b.ReadTime == 0 {
