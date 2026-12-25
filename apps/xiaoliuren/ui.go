@@ -142,8 +142,8 @@ func (p *painter) addHit(layout *ScreenLayout, action string, r image.Rectangle)
 func (p *painter) drawPixelBox(x, y, w, h, border, shadow int, fill, stroke uint8, ditherShadow bool) {
 	if shadow > 0 {
 		if ditherShadow {
-			step := maxInt(2, p.d(2.4))
-			dot := maxInt(1, step/2)
+			step := max(2, p.d(2.4))
+			dot := max(1, step/2)
 			for sy := y + shadow; sy < y+h+shadow; sy += step {
 				for sx := x + shadow; sx < x+w+shadow; sx += step {
 					if sx >= x+w || sy >= y+h {
@@ -162,7 +162,7 @@ func (p *painter) drawPixelBox(x, y, w, h, border, shadow int, fill, stroke uint
 }
 
 func (p *painter) drawCornerOrnament(x, y, sz int, flipX, flipY bool) {
-	t := maxInt(2, p.d(2))
+	t := max(2, p.d(2))
 	type seg struct{ sx, sy, w, h int }
 	segs := []seg{
 		{0, 0, sz, t},
@@ -184,7 +184,7 @@ func (p *painter) drawCornerOrnament(x, y, sz int, flipX, flipY bool) {
 }
 
 func (p *painter) drawDitherHLine(x, y, w int) {
-	dot := maxInt(2, p.d(2.2))
+	dot := max(2, p.d(2.2))
 	for cx := x; cx < x+w; cx += dot * 2 {
 		dw := dot
 		if cx+dw > x+w {
@@ -195,7 +195,7 @@ func (p *painter) drawDitherHLine(x, y, w int) {
 }
 
 func (p *painter) drawDitherVLine(x, y, h int) {
-	dot := maxInt(2, p.d(2.2))
+	dot := max(2, p.d(2.2))
 	for cy := y; cy < y+h; cy += dot * 2 {
 		dh := dot
 		if cy+dh > y+h {
@@ -206,10 +206,10 @@ func (p *painter) drawDitherVLine(x, y, h int) {
 }
 
 func (p *painter) drawPixelMenuIcon(x, y, size int) {
-	b := maxInt(2, p.d(1.6))
+	b := max(2, p.d(1.6))
 	p.drawPixelBox(x, y, size, size, b, 0, grayPaper, grayInk, false)
 	barW := size * 56 / 100
-	barH := maxInt(2, size/12)
+	barH := max(2, size/12)
 	bx := x + (size-barW)/2
 	for _, frac := range []int{30, 50, 70} {
 		by := y + size*frac/100 - barH/2
@@ -236,7 +236,7 @@ func (p *painter) renderPortrait(v *ViewState, layout *ScreenLayout) {
 	p.drawCornerOrnament(p.w-margin-ornSz, ornBot-ornSz, ornSz, true, true)
 
 	// 星露谷/开罗风像素手掌居中
-	cell := minInt((p.w-2*p.d(48))/handCols, p.d(296)/handRows)
+	cell := min((p.w-2*p.d(48))/handCols, p.d(296)/handRows)
 	if cell < 1 {
 		cell = 1
 	}
@@ -279,7 +279,7 @@ func (p *painter) renderLandscape(v *ViewState, layout *ScreenLayout) {
 	sub := p.face(ui.FontSans, 10)
 	tw := ui.MeasureString(title, "小六壬")
 	p.c.DrawText(sub, "掌上起卦 · 落子无悔", margin+tw+p.d(10), ty+(title.Metrics().Height.Ceil()-sub.Metrics().Height.Ceil())/2+p.d(2), grayMuted, 0)
-	p.c.FillRect(margin, p.d(46), leftW-margin-p.d(12), maxInt(2, p.d(1.6)), grayInk)
+	p.c.FillRect(margin, p.d(46), leftW-margin-p.d(12), max(2, p.d(1.6)), grayInk)
 
 	// 手掌区四角回纹装饰
 	ornSz := p.d(19)
@@ -291,7 +291,7 @@ func (p *painter) renderLandscape(v *ViewState, layout *ScreenLayout) {
 	p.drawCornerOrnament(leftW-p.d(14)-ornSz, ornBot-ornSz, ornSz, true, true)
 
 	// 像素手掌居中
-	cell := minInt((leftW-margin-p.d(28))/handCols, (ornBot-ornTop-p.d(18))/handRows)
+	cell := min((leftW-margin-p.d(28))/handCols, (ornBot-ornTop-p.d(18))/handRows)
 	if cell < 1 {
 		cell = 1
 	}
@@ -351,7 +351,7 @@ func (p *painter) drawTopBar(layout *ScreenLayout, x, y, w int, titleDP, subDP f
 	layout.MenuRect = image.Rect(mx-p.d(8), my-p.d(8), mx+size+p.d(8), my+size+p.d(8))
 
 	lineY := y + title.Metrics().Height.Ceil() + p.d(6)
-	p.c.FillRect(x, lineY, w, maxInt(2, p.d(1.5)), grayInk)
+	p.c.FillRect(x, lineY, w, max(2, p.d(1.5)), grayInk)
 }
 
 func (p *painter) drawStatus(v *ViewState, cx, y, maxW int) {
@@ -436,7 +436,7 @@ const (
 	nodeBoxH = 7.4
 )
 
-func handNodeHiPad(cell int) int { return maxInt(1, cell/4) }
+func handNodeHiPad(cell int) int { return max(1, cell/4) }
 
 func (p *painter) drawHandNode(hex Hexagram, cx, cy float64, cell int, state nodeState) {
 	p.drawHandNodeBorder(hex, cx, cy, cell, state, grayInk)
@@ -447,8 +447,8 @@ func (p *painter) drawHandNodeBorder(hex Hexagram, cx, cy float64, cell int, sta
 	h := int(math.Round(nodeBoxH * float64(cell)))
 	x := int(math.Round(cx)) - w/2
 	y := int(math.Round(cy)) - h/2
-	border := maxInt(1, cell/4)
-	shadow := maxInt(1, cell/4)
+	border := max(1, cell/4)
+	shadow := max(1, cell/4)
 
 	good := hex.Tone == ToneGood
 	fill := grayInk
@@ -510,7 +510,7 @@ func (p *painter) drawHandNodeBorder(hex Hexagram, cx, cy float64, cell int, sta
 			face = p.facePx(ui.FontSerif, fontPx)
 			chH = face.Metrics().Height.Ceil()
 		}
-		gap := maxInt(0, (innerH-2*chH)/3)
+		gap := max(0, (innerH-2*chH)/3)
 		topY := y + border + (innerH-(2*chH+gap))/2
 		for i, r := range runes {
 			s := string(r)
@@ -533,8 +533,8 @@ func (p *painter) drawResultChips(v *ViewState, x, y, w, h int) {
 	labelFace := p.face(ui.FontSans, labelDP)
 	nameFace := p.face(ui.FontSerif, nameDP)
 	emptyFace := p.face(ui.FontSans, emptyDP)
-	border := maxInt(2, p.d(1.8))
-	shadow := maxInt(3, p.d(3.5))
+	border := max(2, p.d(1.8))
+	shadow := max(3, p.d(3.5))
 
 	for i := 0; i < 3; i++ {
 		cx := x + i*(colW+gap)
@@ -557,7 +557,7 @@ func (p *painter) drawResultChips(v *ViewState, x, y, w, h int) {
 		}
 		tx := cx + (colW-tagSize)/2
 		ty := y + p.d(7)
-		p.drawPixelBox(tx, ty, tagSize, tagSize, maxInt(1, p.d(1.2)), 0, grayPaper, stroke, false)
+		p.drawPixelBox(tx, ty, tagSize, tagSize, max(1, p.d(1.2)), 0, grayPaper, stroke, false)
 		lw := ui.MeasureString(labelFace, slotLabels[i])
 		lh := labelFace.Metrics().Height.Ceil()
 		lGray := grayInk
@@ -573,13 +573,13 @@ func (p *painter) drawResultChips(v *ViewState, x, y, w, h int) {
 
 			// 底部吉凶小横条：吉实心黑，凶空心黑框
 			barW := p.d(24)
-			barH := maxInt(3, p.d(3.2))
+			barH := max(3, p.d(3.2))
 			bx := cx + (colW-barW)/2
 			by := y + h - p.d(11)
 			if good {
 				p.c.FillRect(bx, by, barW, barH, grayInk)
 			} else {
-				p.drawPixelBox(bx, by, barW, barH, maxInt(1, p.d(1)), 0, grayPaper, grayInk, false)
+				p.drawPixelBox(bx, by, barW, barH, max(1, p.d(1)), 0, grayPaper, grayInk, false)
 			}
 		} else {
 			ew := ui.MeasureString(emptyFace, "—")
@@ -599,8 +599,8 @@ func (p *painter) drawInputFieldsWithLabels(v *ViewState, layout *ScreenLayout, 
 		valDP = 24
 	}
 	valFace := p.face(ui.FontSans, valDP)
-	border := maxInt(2, p.d(1.6))
-	shadow := maxInt(2, p.d(2.5))
+	border := max(2, p.d(1.6))
+	shadow := max(2, p.d(2.5))
 
 	for i := 0; i < 3; i++ {
 		bx := x + i*(colW+gap)
@@ -614,7 +614,7 @@ func (p *painter) drawInputFieldsWithLabels(v *ViewState, layout *ScreenLayout, 
 		bw := border
 		if active {
 			fill = graySoft
-			bw = maxInt(3, p.d(2.2))
+			bw = max(3, p.d(2.2))
 		}
 		p.drawPixelBox(bx, by, colW, h, bw, shadow, fill, stroke, false)
 
@@ -681,7 +681,7 @@ func (p *painter) drawTimeButtons(v *ViewState, layout *ScreenLayout, x, y, w, h
 		labelDP = 11.5
 	}
 	face := p.face(ui.FontSans, labelDP)
-	border := maxInt(2, p.d(1.4))
+	border := max(2, p.d(1.4))
 	for i, it := range items {
 		bx := x + i*(bw+gap)
 		labelGray := grayInk
@@ -716,8 +716,8 @@ func (p *painter) drawActions(v *ViewState, layout *ScreenLayout, x, y, w, h int
 	}
 	face := p.face(ui.FontSans, castDP)
 	ghostFace := p.face(ui.FontSans, ghostDP)
-	border := maxInt(2, p.d(1.8))
-	shadow := maxInt(2, p.d(3))
+	border := max(2, p.d(1.8))
+	shadow := max(2, p.d(3))
 
 	// 起卦主按钮
 	castLabel := "起卦！落子无悔！"
@@ -760,7 +760,7 @@ func (p *painter) drawEditSheet(v *ViewState, layout *ScreenLayout) []HitRegion 
 	sheetTop := p.h - p.d(268)
 	sheetBottom := p.h - p.d(10)
 
-	p.drawPixelBox(dx, sheetTop, sheetW, sheetBottom-sheetTop, maxInt(3, p.d(2)), maxInt(4, p.d(4)), grayPaper, grayInk, false)
+	p.drawPixelBox(dx, sheetTop, sheetW, sheetBottom-sheetTop, max(3, p.d(2)), max(4, p.d(4)), grayPaper, grayInk, false)
 
 	pad := p.d(14)
 	innerX := dx + pad
@@ -782,7 +782,7 @@ func (p *painter) drawEditSheet(v *ViewState, layout *ScreenLayout) []HitRegion 
 	cy += titleFace.Metrics().Height.Ceil() + p.d(4)
 
 	valH := p.d(40)
-	p.drawPixelBox(innerX, cy, innerW, valH, maxInt(2, p.d(1.4)), 0, graySoft, grayInk, false)
+	p.drawPixelBox(innerX, cy, innerW, valH, max(2, p.d(1.4)), 0, graySoft, grayInk, false)
 	valFace := p.face(ui.FontSans, 22)
 	valText := v.EditText
 	if valText == "" {
@@ -797,7 +797,7 @@ func (p *painter) drawEditSheet(v *ViewState, layout *ScreenLayout) []HitRegion 
 	keyH := (sheetBottom - cy - pad - 3*gap) / 4
 	keyFace := p.face(ui.FontSans, 18)
 	fnFace := p.face(ui.FontSans, 13)
-	kb := maxInt(2, p.d(1.4))
+	kb := max(2, p.d(1.4))
 
 	type keyDef struct {
 		label  string
@@ -851,31 +851,45 @@ func (p *painter) drawEditSheet(v *ViewState, layout *ScreenLayout) []HitRegion 
 func (p *painter) drawSettings(v *ViewState, layout *ScreenLayout) []HitRegion {
 	var hits []HitRegion
 	panelW := p.d(340)
-	panelH := p.d(236)
+	pad := p.d(18)
+	titleFace := p.face(ui.FontSans, 17)
+	secFace := p.face(ui.FontSans, 11)
+	btnFace := p.face(ui.FontSans, 13)
+	noteFace := p.face(ui.FontSans, 10)
+	btnH := p.d(38)
+	gap := p.d(10)
+	bw := max(2, p.d(1.6))
+
+	titleH := titleFace.Metrics().Height.Ceil()
+	secH := secFace.Metrics().Height.Ceil()
+	noteH := noteFace.Metrics().Height.Ceil()
+
+	panelH := pad +
+		titleH + p.d(8) +
+		p.d(12) +
+		secH + p.d(8) +
+		btnH + p.d(16) +
+		noteH + p.d(2) +
+		noteH + p.d(16) +
+		btnH +
+		pad
+
 	px := (p.w - panelW) / 2
 	py := (p.h - panelH) / 2
 	layout.PanelRect = image.Rect(px, py, px+panelW, py+panelH)
-	p.drawPixelBox(px, py, panelW, panelH, maxInt(3, p.d(2)), maxInt(5, p.d(5)), grayPaper, grayInk, false)
+	p.drawPixelBox(px, py, panelW, panelH, max(3, p.d(2)), max(5, p.d(5)), grayPaper, grayInk, false)
 
-	pad := p.d(18)
 	cx := px + pad
 	cw := panelW - 2*pad
 	cy := py + pad
 
-	titleFace := p.face(ui.FontSans, 17)
 	p.c.DrawText(titleFace, "小六壬 · 设置", cx, cy, grayInk, 2)
-	cy += titleFace.Metrics().Height.Ceil() + p.d(8)
+	cy += titleH + p.d(8)
 	p.c.DrawHLine(cx, cy, cw, 2, grayLine)
 	cy += p.d(12)
 
-	secFace := p.face(ui.FontSans, 11)
-	btnFace := p.face(ui.FontSans, 13)
-	btnH := p.d(38)
-	gap := p.d(10)
-	bw := maxInt(2, p.d(1.6))
-
 	p.c.DrawText(secFace, "屏幕方向（全屏铺满 · 旋转 90°）", cx, cy, grayMuted, 1)
-	cy += secFace.Metrics().Height.Ceil() + p.d(8)
+	cy += secH + p.d(8)
 	colW := (cw - gap) / 2
 	opts := []struct {
 		label  string
@@ -898,11 +912,12 @@ func (p *painter) drawSettings(v *ViewState, layout *ScreenLayout) []HitRegion {
 	}
 	cy += btnH + p.d(16)
 
-	noteFace := p.face(ui.FontSans, 10)
-	p.c.DrawText(noteFace, "起卦算法与 cyber_taoist 一致：月上起日，日上起时。", cx, cy, grayMuted, 0)
-	cy += noteFace.Metrics().Height.Ceil() + p.d(2)
-	p.c.DrawText(noteFace, "农历换算支持 1900–2100 年，按设备本地时间计算。", cx, cy, grayMuted, 0)
-	cy += noteFace.Metrics().Height.Ceil() + p.d(16)
+	note1 := fitTextWidth(noteFace, "起卦算法与 cyber_taoist 一致：月上起日，日上起时。", cw)
+	note2 := fitTextWidth(noteFace, "农历换算支持 1900–2100 年，按设备本地时间计算。", cw)
+	p.c.DrawText(noteFace, note1, cx, cy, grayMuted, 0)
+	cy += noteH + p.d(2)
+	p.c.DrawText(noteFace, note2, cx, cy, grayMuted, 0)
+	cy += noteH + p.d(16)
 
 	actW := (cw - gap) / 2
 	actions := []struct {
@@ -943,8 +958,8 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	c := ui.NewCanvas(w, h, bgCanvas)
 
 	// 统一浅纸色卡片圆角细边框
-	margin := maxInt(6, w*14/600)
-	c.StrokeRoundedRect(margin, margin, w-2*margin, h-2*margin, w*12/600, maxInt(1, w/300), cardBorder, bgCanvas)
+	margin := max(6, w*14/600)
+	c.StrokeRoundedRect(margin, margin, w-2*margin, h-2*margin, w*12/600, max(1, w/300), cardBorder, bgCanvas)
 
 	// 像素手掌（深色描边，与主界面一致）
 	cell := w / 66
@@ -959,7 +974,13 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	DrawPixelHand(c, ox, oy, cell, handArt)
 
 	// 与主界面一致，在手指对应位置叠加六个掌诀标签
-	coverPainter := &painter{fb: fb, c: c, w: w, h: h}
+	coverPainter := &painter{
+		fb: fb,
+		c:  c,
+		w:  w,
+		h:  h,
+		s:  math.Min(float64(w)/480.0, float64(h)/648.0),
+	}
 	for i, hex := range Hexagrams {
 		anchor := handArt.Nodes[i]
 		coverPainter.drawHandNode(hex, float64(ox)+anchor.X*float64(cell), float64(oy)+anchor.Y*float64(cell), cell, nodeNormal)
@@ -987,42 +1008,6 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	return c
 }
 
-func drawPixelHandCover(c *ui.Canvas, ox, oy, cell int, h *PixelHand, fill, outline, crease, highlight uint8) {
-	for y := 0; y < h.Rows; y++ {
-		for x := 0; x < h.Cols; x++ {
-			v := h.Cells[y*h.Cols+x]
-			if v == pxEmpty {
-				continue
-			}
-			if v != pxOutline {
-				touchesEmpty := false
-				for _, d := range [4][2]int{{0, -1}, {0, 1}, {-1, 0}, {1, 0}} {
-					nx, ny := x+d[0], y+d[1]
-					if nx < 0 || nx >= h.Cols || ny < 0 || ny >= h.Rows || h.Cells[ny*h.Cols+nx] == pxEmpty {
-						touchesEmpty = true
-						break
-					}
-				}
-				if touchesEmpty {
-					continue
-				}
-			}
-			var g uint8
-			switch v {
-			case pxFill:
-				g = fill
-			case pxOutline:
-				g = outline
-			case pxCrease:
-				g = crease
-			case pxHighlight:
-				g = highlight
-			}
-			c.FillRect(ox+x*cell, oy+y*cell, cell, cell, g)
-		}
-	}
-}
-
 func drawPixelHandColorsEx(c *ui.Canvas, ox, oy, cell int, h *PixelHand, fill, outline, crease, highlight uint8) {
 	for y := 0; y < h.Rows; y++ {
 		for x := 0; x < h.Cols; x++ {
@@ -1042,18 +1027,4 @@ func drawPixelHandColorsEx(c *ui.Canvas, ox, oy, cell int, h *PixelHand, fill, o
 			c.FillRect(ox+x*cell, oy+y*cell, cell, cell, g)
 		}
 	}
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

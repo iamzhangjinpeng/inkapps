@@ -15,13 +15,12 @@ LOG_FILE="$DATA_DIR/run.log"
 
 mkdir -p "$DATA_DIR" 2>/dev/null || true
 
-# 判断 pid 是否真的是本应用的运行实例：先校验 /proc/<pid>/exe，再兼容启动拷贝窗口期的壳脚本 cmdline，避免 PID 复用误判。
+# Verify PID belongs to this app (or its shell launcher) to prevent stale-lock PID reuse.
 is_app_process() {
     _pid="$1"
     [ -n "$_pid" ] || return 1
     kill -0 "$_pid" 2>/dev/null || return 1
     _exe=$(readlink "/proc/$_pid/exe" 2>/dev/null || true)
-    # 无法读取 exe 时保守视为仍在运行，避免双开。
     [ -z "$_exe" ] && return 0
     case "$_exe" in
         "$BIN_RUN"|"$BIN_RUN (deleted)") return 0 ;;
@@ -33,7 +32,7 @@ is_app_process() {
     return 1
 }
 
-# Single-instance guard
+# Single-instance guard for interactive UI
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     _old=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
     if [ -z "$_old" ]; then
@@ -49,7 +48,26 @@ fi
 echo $$ > "$LOCK_DIR/pid"
 
 CHILD_PID=""
+EXIT_CODE=0
 CLEANED=0
+
+prune_unused_tmp_bins() {
+    _skip="${1:-}"
+    for _b in /tmp/inkapps-bookofanswers /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-xiaoliuren /tmp/inkapps-wereadhome /tmp/inkapps-*.tmp; do
+        [ -f "$_b" ] || continue
+        [ -n "$_skip" ] && [ "$_b" = "$_skip" ] && continue
+        _inuse=0
+        for _p in /proc/[0-9]*/exe; do
+            _t=$(readlink "$_p" 2>/dev/null || true)
+            if [ "$_t" = "$_b" ]; then
+                _inuse=1
+                break
+            fi
+        done
+        [ "$_inuse" = "0" ] && rm -f "$_b" 2>/dev/null || true
+    done
+}
+
 cleanup() {
     [ "$CLEANED" = "1" ] && return
     CLEANED=1
@@ -59,17 +77,20 @@ cleanup() {
     fi
     rm -f "$BIN_RUN" "$BIN_RUN.tmp" 2>/dev/null || true
     rm -rf "$LOCK_DIR" 2>/dev/null || true
-    # Repaint Kindle native bookshelf immediately upon exit
-    if command -v xrefresh >/dev/null 2>&1; then
-        DISPLAY=:0 xrefresh 2>/dev/null || true
-    elif [ -x /usr/bin/xrefresh ]; then
-        DISPLAY=:0 /usr/bin/xrefresh 2>/dev/null || true
-    fi
-    if command -v eips >/dev/null 2>&1; then
-        eips "" 2>/dev/null || true
+    # Exit code 2 means power key was pressed; skip bookshelf refresh so sleep transition stays clean.
+    if [ "$EXIT_CODE" -ne 2 ]; then
+        if command -v xrefresh >/dev/null 2>&1; then
+            DISPLAY=:0 xrefresh 2>/dev/null || true
+        elif [ -x /usr/bin/xrefresh ]; then
+            DISPLAY=:0 /usr/bin/xrefresh 2>/dev/null || true
+        fi
+        if command -v eips >/dev/null 2>&1; then
+            eips "" 2>/dev/null || true
+        fi
     fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -79,19 +100,7 @@ if [ ! -f "$BIN_SRC" ]; then
 fi
 
 # /mnt/us is mounted noexec on Kindle; reclaim unused /tmp binaries before staging
-for _b in /tmp/inkapps-xiaoliuren /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-wereadhome /tmp/inkapps-*.tmp; do
-    [ -f "$_b" ] || continue
-    [ "$_b" = "$BIN_RUN" ] && continue
-    _inuse=0
-    for _p in /proc/[0-9]*/exe; do
-        _t=$(readlink "$_p" 2>/dev/null || true)
-        if [ "$_t" = "$_b" ]; then
-            _inuse=1
-            break
-        fi
-    done
-    [ "$_inuse" = "0" ] && rm -f "$_b" 2>/dev/null || true
-done
+prune_unused_tmp_bins "$BIN_RUN"
 
 if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
     rm -f "$BIN_RUN" "$BIN_RUN.tmp" 2>/dev/null || true
@@ -107,3 +116,4 @@ export GOGC=50 GOMEMLIMIT=64MiB
 CHILD_PID=$!
 echo "$CHILD_PID" > "$LOCK_DIR/pid"
 wait "$CHILD_PID"
+EXIT_CODE=$?

@@ -17,6 +17,10 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	dataDir := flag.String("data-dir", "/mnt/us/inkapps/bookofanswers", "directory for state and custom_quotes.txt")
 	fbDev := flag.String("fb", "/dev/fb0", "Linux framebuffer device")
 	touchDev := flag.String("touch", "", "Linux evdev touchscreen device (auto-detect if empty)")
@@ -30,7 +34,7 @@ func main() {
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bookofanswers: font init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer fb.Close()
 	fmt.Fprintf(os.Stderr, "bookofanswers: serif=%s sans=%s\n", fb.SerifPath(), fb.SansPath())
@@ -38,9 +42,9 @@ func main() {
 	if *previewDir != "" {
 		if err := runPreview(fb, *previewDir, *previewW, *previewH); err != nil {
 			fmt.Fprintf(os.Stderr, "bookofanswers: preview failed: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	eng := NewQuoteEngine(*dataDir)
@@ -49,14 +53,14 @@ func main() {
 	disp, err := epd.Open(*fbDev)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bookofanswers: display init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer disp.Close()
 
 	touch, err := input.OpenTouch(*touchDev, disp.Width(), disp.Height())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bookofanswers: touch init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer touch.Close()
 
@@ -72,22 +76,22 @@ func main() {
 
 	current := eng.DrawNext()
 	showMenu := false
-	refreshMode := func(isFlip bool) epd.RefreshMode {
-		if isFlip && eng.FullRefresh() {
+	refreshMode := func(isFlip, forceFull bool) epd.RefreshMode {
+		if forceFull || (isFlip && eng.FullRefresh()) {
 			return epd.RefreshFull
 		}
 		return epd.RefreshPartial
 	}
 
-	redraw := func(isFlip bool) *CardLayout {
+	redraw := func(isFlip, forceFull bool) *CardLayout {
 		layout := RenderCard(fb, disp.Width(), disp.Height(), current, eng.CardStyle(), time.Now(), showMenu, eng)
-		if err := disp.Blit(layout.Canvas.Img, image.Rectangle{}, refreshMode(isFlip)); err != nil {
+		if err := disp.Blit(layout.Canvas.Img, image.Rectangle{}, refreshMode(isFlip, forceFull)); err != nil {
 			fmt.Fprintf(os.Stderr, "bookofanswers: blit error: %v\n", err)
 		}
 		return layout
 	}
 
-	layout := redraw(true)
+	layout := redraw(false, true)
 
 	// Drain any stale taps buffered during the bookshelf launch animation.
 drainInit:
@@ -126,16 +130,16 @@ drainInit:
 	for {
 		select {
 		case <-sigCh:
-			return
+			return 0
 		case <-powerCh:
 			fmt.Fprintln(os.Stderr, "bookofanswers: power key pressed, exiting cleanly")
-			return
+			return 2
 		case <-idleCh:
 			fmt.Fprintln(os.Stderr, "bookofanswers: idle timeout reached, exiting cleanly")
-			return
+			return 0
 		case ev, ok := <-touch.Events():
 			if !ok {
-				return
+				return 0
 			}
 			resetIdle()
 			pt := image.Pt(ev.X, ev.Y)
@@ -148,37 +152,46 @@ drainInit:
 				for _, hit := range layout.SettingsHits {
 					if pt.In(hit.Rect) {
 						handled = true
+						forceFull := false
 						switch hit.Action {
 						case "style:calendar":
+							prev := eng.CardStyle()
 							eng.SetCardStyle(StyleCalendar)
+							forceFull = prev != eng.CardStyle()
 						case "style:dark":
+							prev := eng.CardStyle()
 							eng.SetCardStyle(StyleDark)
+							forceFull = prev != eng.CardStyle()
 						case "mode:mixed":
-							eng.SetMode(ModeMixed)
-							current = eng.DrawNext()
+							if eng.SetMode(ModeMixed) {
+								current = eng.DrawNext()
+							}
 						case "mode:classic":
-							eng.SetMode(ModeClassic)
-							current = eng.DrawNext()
+							if eng.SetMode(ModeClassic) {
+								current = eng.DrawNext()
+							}
 						case "mode:rock":
-							eng.SetMode(ModeRock)
-							current = eng.DrawNext()
+							if eng.SetMode(ModeRock) {
+								current = eng.DrawNext()
+							}
 						case "full:on":
 							eng.SetFullRefresh(true)
 						case "full:off":
 							eng.SetFullRefresh(false)
 						case "close_menu":
 							showMenu = false
+							forceFull = true
 						case "exit":
-							return
+							return 0
 						}
-						layout = redraw(!showMenu)
+						layout = redraw(false, forceFull)
 						break
 					}
 				}
-				if !handled {
+				if !handled && !pt.In(layout.PanelRect) {
 					// Tapping outside settings panel closes menu back to card with full refresh to clear ghosting.
 					showMenu = false
-					layout = redraw(true)
+					layout = redraw(false, true)
 				}
 				continue
 			}
@@ -186,17 +199,17 @@ drainInit:
 			switch ev.Kind {
 			case input.EventSwipeLeft, input.EventSwipeRight:
 				current = eng.DrawNext()
-				layout = redraw(true)
+				layout = redraw(true, false)
 			case input.EventTap:
 				if pt.In(layout.EmblemRect) {
 					showMenu = true
-					layout = redraw(false)
+					layout = redraw(false, false)
 				} else if pt.In(layout.CardRect) {
 					current = eng.DrawNext()
-					layout = redraw(true)
+					layout = redraw(true, false)
 				} else {
 					// Tap outside card: exit immediately back to Kindle bookshelf.
-					return
+					return 0
 				}
 			}
 		}

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
 )
 
 const (
@@ -57,8 +59,12 @@ func NewClockStore(dataDir string) *ClockStore {
 	return s
 }
 
+func dateStrFor(t time.Time) string {
+	return t.In(beijingLoc).Format("20060102")
+}
+
 func todayDateStr() string {
-	return time.Now().In(beijingLoc).Format("20060102")
+	return dateStrFor(time.Now())
 }
 
 func (s *ClockStore) configPath() string {
@@ -90,10 +96,10 @@ func (s *ClockStore) Load() {
 	if c.Orientation != OrientPortrait {
 		c.Orientation = OrientLandscape
 	}
-	if c.WorkMins != 45 {
+	if c.WorkMins == 45 && c.BreakMins == 10 {
+		// valid 45/10 preset
+	} else {
 		c.WorkMins = 25
-	}
-	if c.BreakMins != 10 {
 		c.BreakMins = 5
 	}
 	if c.RingStyle != RingDrain {
@@ -112,41 +118,8 @@ func (s *ClockStore) Save() {
 	if p == "" {
 		return
 	}
-	if err := os.MkdirAll(s.dataDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "inkclock: mkdir config dir failed: %v\n", err)
-		return
-	}
-	b, err := json.MarshalIndent(s.cfg, "", "  ")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "inkclock: marshal config failed: %v\n", err)
-		return
-	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "inkclock: create config tmp failed: %v\n", err)
-		return
-	}
-	if _, err := f.Write(b); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		fmt.Fprintf(os.Stderr, "inkclock: write config failed: %v\n", err)
-		return
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		fmt.Fprintf(os.Stderr, "inkclock: sync config failed: %v\n", err)
-		return
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		fmt.Fprintf(os.Stderr, "inkclock: close config failed: %v\n", err)
-		return
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
-		fmt.Fprintf(os.Stderr, "inkclock: rename config failed: %v\n", err)
+	if err := fsutil.AtomicWriteJSON(p, s.cfg, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "inkclock: save config failed: %v\n", err)
 	}
 }
 
@@ -163,13 +136,22 @@ func (s *ClockStore) RingStyle() string {
 }
 
 func (s *ClockStore) CompletedToday() int {
-	today := todayDateStr()
-	if s.cfg.StatsDate != today {
-		s.cfg.StatsDate = today
-		s.cfg.CompletedToday = 0
-		s.Save()
+	if s.cfg.StatsDate != todayDateStr() {
+		return 0
 	}
 	return s.cfg.CompletedToday
+}
+
+// RolloverDaily resets the daily completed counter when the calendar date changes.
+func (s *ClockStore) RolloverDaily(now time.Time) bool {
+	today := dateStrFor(now)
+	if s.cfg.StatsDate == today {
+		return false
+	}
+	s.cfg.StatsDate = today
+	s.cfg.CompletedToday = 0
+	s.Save()
+	return true
 }
 
 func (s *ClockStore) IncrementCompleted() {
@@ -186,6 +168,9 @@ func (s *ClockStore) SetMode(m string) {
 	if m != ModePomodoro {
 		m = ModeClock
 	}
+	if s.cfg.Mode == m {
+		return
+	}
 	s.cfg.Mode = m
 	s.Save()
 }
@@ -193,6 +178,9 @@ func (s *ClockStore) SetMode(m string) {
 func (s *ClockStore) SetTheme(t string) {
 	if t != ThemeDark {
 		t = ThemeLight
+	}
+	if s.cfg.Theme == t {
+		return
 	}
 	s.cfg.Theme = t
 	s.Save()
@@ -202,6 +190,9 @@ func (s *ClockStore) SetRingStyle(r string) {
 	if r != RingDrain {
 		r = RingFill
 	}
+	if s.cfg.RingStyle == r {
+		return
+	}
 	s.cfg.RingStyle = r
 	s.Save()
 }
@@ -210,20 +201,27 @@ func (s *ClockStore) SetOrientation(o string) {
 	if o != OrientPortrait {
 		o = OrientLandscape
 	}
+	if s.cfg.Orientation == o {
+		return
+	}
 	s.cfg.Orientation = o
 	s.Save()
 }
 
-func (s *ClockStore) SetPreset(work, brk int) {
+func (s *ClockStore) SetPreset(work, brk int) bool {
 	if work != 45 {
 		work = 25
 		brk = 5
 	} else {
 		brk = 10
 	}
+	if s.cfg.WorkMins == work && s.cfg.BreakMins == brk {
+		return false
+	}
 	s.cfg.WorkMins = work
 	s.cfg.BreakMins = brk
 	s.Save()
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -309,9 +307,26 @@ func (p *PomodoroState) Tick(now time.Time, workMins, breakMins int) (completedW
 	return false, true
 }
 
+// EffectiveRemaining returns the up-to-date remaining duration at now without mutating state.
+func (p *PomodoroState) EffectiveRemaining(now time.Time) time.Duration {
+	if !p.Running || p.EndAt.IsZero() {
+		if p.Remaining < 0 {
+			return 0
+		}
+		return p.Remaining
+	}
+	rem := p.EndAt.Sub(now)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 // NextTickDelay chooses an e-ink-friendly refresh interval:
 // every 10s during normal countdown (low flash / high battery), and every 1s in the final 10s.
+// A small positive bias (+30ms) prevents early timer wakeups from repeating the same second via math.Ceil.
 func (p *PomodoroState) NextTickDelay(now time.Time) time.Duration {
+	const tickBias = 30 * time.Millisecond
 	if !p.Running {
 		return 0
 	}
@@ -320,27 +335,21 @@ func (p *PomodoroState) NextTickDelay(now time.Time) time.Duration {
 		return 50 * time.Millisecond
 	}
 	if rem <= 10*time.Second {
-		if rem < time.Second {
-			if rem < 50*time.Millisecond {
-				return 50 * time.Millisecond
-			}
-			return rem
+		if rem <= time.Second {
+			return max(50*time.Millisecond, rem+tickBias)
 		}
 		step := rem % time.Second
 		if step < 80*time.Millisecond {
-			return time.Second
+			step = time.Second
 		}
-		return step
+		return step + tickBias
 	}
 	step := rem % (10 * time.Second)
 	if step < 150*time.Millisecond {
 		step = 10 * time.Second
 	}
 	if toFinalTen := rem - 10*time.Second; step > toFinalTen {
-		if toFinalTen < 50*time.Millisecond {
-			return 50 * time.Millisecond
-		}
-		return toFinalTen
+		return max(50*time.Millisecond, toFinalTen+tickBias)
 	}
-	return step
+	return step + tickBias
 }

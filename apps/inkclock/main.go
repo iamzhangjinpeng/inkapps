@@ -47,6 +47,26 @@ func nextMinuteDelay(now time.Time) time.Duration {
 	return d
 }
 
+func isLowBattery(pct, threshold int) bool {
+	return threshold > 0 && pct >= 0 && pct <= threshold
+}
+
+// pausePomodoro flushes any already-elapsed completion before pausing an active Pomodoro,
+// so switching modes or tapping pause right at expiry records the tomato instead of dropping it.
+func pausePomodoro(now time.Time, pomo *PomodoroState, store *ClockStore) (completedWork bool) {
+	if !pomo.Running {
+		return false
+	}
+	completedWork, completedPhase := pomo.Tick(now, store.WorkMins(), store.BreakMins())
+	if completedWork {
+		store.IncrementCompleted()
+	}
+	if !completedPhase {
+		pomo.Toggle(now)
+	}
+	return completedWork
+}
+
 func main() {
 	os.Exit(run())
 }
@@ -55,6 +75,7 @@ func run() int {
 	dataDir := flag.String("data-dir", "/mnt/us/inkapps/inkclock", "directory for config.json")
 	fbDev := flag.String("fb", "/dev/fb0", "Linux framebuffer device")
 	touchDev := flag.String("touch", "", "Linux evdev touchscreen device (auto-detect if empty)")
+	minBattery := flag.Int("min-battery", 5, "auto-exit when battery percentage is at or below this threshold (0 disables)")
 	startDelay := flag.Duration("start-delay", 450*time.Millisecond, "delay before first frame so Kindle bookshelf tap animation finishes")
 	previewDir := flag.String("preview-dir", "", "render sample PNGs to this directory and exit")
 	previewW := flag.Int("w", 1072, "preview portrait width (KPW4 default: 1072)")
@@ -75,6 +96,11 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "inkclock: preview failed: %v\n", err)
 			return 1
 		}
+		return 0
+	}
+
+	if batt := screensaver.ReadBatteryPercent(); isLowBattery(batt, *minBattery) {
+		fmt.Fprintf(os.Stderr, "inkclock: battery %d%% <= %d%%, exiting cleanly\n", batt, *minBattery)
 		return 0
 	}
 
@@ -111,28 +137,7 @@ func run() int {
 	partialTicks := 0
 
 	redraw := func(full bool) *ScreenLayout {
-		physW, physH := disp.Width(), disp.Height()
-		needRotate := (store.Orientation() == OrientLandscape) != (physW > physH)
-		logW, logH := physW, physH
-		if needRotate {
-			logW, logH = physH, physW
-		}
-		layout := RenderClockScreen(fb, logW, logH, time.Now(), store, pomo, screensaver.ReadBatteryPercent(), showMenu)
-		img := layout.Canvas.Img
-		if needRotate {
-			img = screensaver.Rotate90CW(img)
-		}
-		mode := epd.RefreshPartial
-		if full {
-			mode = epd.RefreshFull
-			partialTicks = 0
-		} else {
-			partialTicks++
-		}
-		if err := disp.Blit(img, image.Rectangle{}, mode); err != nil {
-			fmt.Fprintf(os.Stderr, "inkclock: blit error: %v\n", err)
-		}
-		return layout
+		return redrawWithBattery(fb, disp, store, pomo, screensaver.ReadBatteryPercent(), showMenu, full, &partialTicks)
 	}
 
 	layout := redraw(true)
@@ -145,6 +150,13 @@ drainInit:
 		default:
 			break drainInit
 		}
+	}
+
+	var battCh <-chan time.Time
+	if *minBattery > 0 {
+		battTicker := time.NewTicker(5 * time.Minute)
+		defer battTicker.Stop()
+		battCh = battTicker.C
 	}
 
 	var tickTimer *time.Timer
@@ -189,8 +201,19 @@ drainInit:
 		case <-powerCh:
 			fmt.Fprintln(os.Stderr, "inkclock: power key pressed, exiting cleanly")
 			return 2
+		case <-battCh:
+			if batt := screensaver.ReadBatteryPercent(); isLowBattery(batt, *minBattery) {
+				fmt.Fprintf(os.Stderr, "inkclock: battery %d%% <= %d%%, exiting cleanly\n", batt, *minBattery)
+				return 0
+			}
 		case <-tickCh:
 			now := time.Now()
+			batt := screensaver.ReadBatteryPercent()
+			if isLowBattery(batt, *minBattery) {
+				fmt.Fprintf(os.Stderr, "inkclock: battery %d%% <= %d%%, exiting cleanly\n", batt, *minBattery)
+				return 0
+			}
+			store.RolloverDaily(now)
 			full := false
 			if store.Mode() == ModePomodoro {
 				completedWork, completedPhase := pomo.Tick(now, store.WorkMins(), store.BreakMins())
@@ -200,11 +223,13 @@ drainInit:
 				if completedPhase || (partialTicks >= 30 && pomo.Remaining > 10*time.Second) {
 					full = true
 				}
-			} else if now.Minute() == 0 || partialTicks >= 30 {
+			} else if now.In(beijingLoc).Minute() == 0 || partialTicks >= 30 {
 				// Full refresh on the hour (or every 30 partial updates) to clear any e-ink ghosting.
 				full = true
 			}
-			layout = redraw(full)
+			if !showMenu {
+				layout = redrawWithBattery(fb, disp, store, pomo, batt, showMenu, full, &partialTicks)
+			}
 			scheduleTick()
 		case ev, ok := <-touch.Events():
 			if !ok {
@@ -224,9 +249,7 @@ drainInit:
 						handled = true
 						switch hit.Action {
 						case "mode:clock":
-							if pomo.Running {
-								pomo.Toggle(time.Now())
-							}
+							pausePomodoro(time.Now(), pomo, store)
 							store.SetMode(ModeClock)
 						case "mode:pomodoro":
 							store.SetMode(ModePomodoro)
@@ -239,11 +262,13 @@ drainInit:
 						case "theme:dark":
 							store.SetTheme(ThemeDark)
 						case "preset:25":
-							store.SetPreset(25, 5)
-							pomo.Reset(PhaseWork, 25)
+							if store.SetPreset(25, 5) {
+								pomo.Reset(PhaseWork, 25)
+							}
 						case "preset:45":
-							store.SetPreset(45, 10)
-							pomo.Reset(PhaseWork, 45)
+							if store.SetPreset(45, 10) {
+								pomo.Reset(PhaseWork, 45)
+							}
 						case "ring:fill":
 							store.SetRingStyle(RingFill)
 						case "ring:drain":
@@ -275,9 +300,7 @@ drainInit:
 					switch hit.Action {
 					case "mode:clock":
 						if store.Mode() != ModeClock {
-							if pomo.Running {
-								pomo.Toggle(time.Now())
-							}
+							pausePomodoro(time.Now(), pomo, store)
 							store.SetMode(ModeClock)
 							layout = redraw(true)
 							scheduleTick()
@@ -289,8 +312,14 @@ drainInit:
 							scheduleTick()
 						}
 					case "pomo:toggle":
-						pomo.Toggle(time.Now())
-						layout = redraw(false)
+						now := time.Now()
+						full := false
+						if pomo.Running {
+							full = pausePomodoro(now, pomo, store)
+						} else {
+							pomo.Toggle(now)
+						}
+						layout = redraw(full)
 						scheduleTick()
 					case "pomo:reset":
 						if pomo.Phase == PhaseBreak {
@@ -306,6 +335,40 @@ drainInit:
 			}
 		}
 	}
+}
+
+func redrawWithBattery(
+	fb *ui.FontBook,
+	disp epd.Display,
+	store *ClockStore,
+	pomo *PomodoroState,
+	batteryPct int,
+	showMenu bool,
+	full bool,
+	partialTicks *int,
+) *ScreenLayout {
+	physW, physH := disp.Width(), disp.Height()
+	needRotate := (store.Orientation() == OrientLandscape) != (physW > physH)
+	logW, logH := physW, physH
+	if needRotate {
+		logW, logH = physH, physW
+	}
+	layout := RenderClockScreen(fb, logW, logH, time.Now(), store, pomo, batteryPct, showMenu)
+	img := layout.Canvas.Img
+	if needRotate {
+		img = screensaver.Rotate90CW(img)
+	}
+	mode := epd.RefreshPartial
+	if full {
+		mode = epd.RefreshFull
+		*partialTicks = 0
+	} else {
+		*partialTicks++
+	}
+	if err := disp.Blit(img, image.Rectangle{}, mode); err != nil {
+		fmt.Fprintf(os.Stderr, "inkclock: blit error: %v\n", err)
+	}
+	return layout
 }
 
 func runPreview(fb *ui.FontBook, outDir string, w, h int) error {

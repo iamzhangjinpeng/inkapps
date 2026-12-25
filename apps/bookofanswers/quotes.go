@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
 )
 
 //go:embed data/default_answers.json
@@ -140,16 +142,8 @@ func (e *QuoteEngine) SaveState() {
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(e.dataDir, 0755)
-	b, err := json.MarshalIndent(e.state, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	if os.WriteFile(tmp, b, 0644) == nil {
-		if os.Rename(tmp, p) != nil {
-			_ = os.Remove(tmp)
-		}
+	if err := fsutil.AtomicWriteJSON(p, e.state, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "bookofanswers: save state failed: %v\n", err)
 	}
 }
 
@@ -214,6 +208,9 @@ func parseCustomFile(path, kind, defaultSource string) []Quote {
 		}
 		out = append(out, q)
 	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "bookofanswers: read %s failed: %v\n", path, err)
+	}
 	return out
 }
 
@@ -230,26 +227,33 @@ func (e *QuoteEngine) Mode() string      { return e.state.Mode }
 func (e *QuoteEngine) CardStyle() string { return e.state.CardStyle }
 func (e *QuoteEngine) FullRefresh() bool { return e.state.FullRefresh }
 
-func (e *QuoteEngine) SetMode(mode string) {
+func (e *QuoteEngine) SetMode(mode string) bool {
 	if !isValidMode(mode) || e.state.Mode == mode {
-		return
+		return false
 	}
 	e.state.Mode = mode
 	e.state.Queue = nil
 	e.state.DeckMode = ""
 	e.state.PoolSize = 0
 	e.SaveState()
+	return true
 }
 
 func (e *QuoteEngine) SetCardStyle(style string) {
 	if style != StyleDark {
 		style = StyleCalendar
 	}
+	if e.state.CardStyle == style {
+		return
+	}
 	e.state.CardStyle = style
 	e.SaveState()
 }
 
 func (e *QuoteEngine) SetFullRefresh(v bool) {
+	if e.state.FullRefresh == v {
+		return
+	}
 	e.state.FullRefresh = v
 	e.SaveState()
 }

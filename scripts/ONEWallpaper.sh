@@ -15,6 +15,23 @@ LOG_FILE="$DATA_DIR/run.log"
 
 mkdir -p "$DATA_DIR" 2>/dev/null || true
 
+# Verify PID belongs to this app (or its shell launcher) to prevent stale-lock PID reuse.
+is_app_process() {
+    _pid="$1"
+    [ -n "$_pid" ] || return 1
+    kill -0 "$_pid" 2>/dev/null || return 1
+    _exe=$(readlink "/proc/$_pid/exe" 2>/dev/null || true)
+    [ -z "$_exe" ] && return 0
+    case "$_exe" in
+        "$BIN_RUN"|"$BIN_RUN (deleted)") return 0 ;;
+    esac
+    _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null || true)
+    case "$_cmd" in
+        *ONEWallpaper.sh*) return 0 ;;
+    esac
+    return 1
+}
+
 # Single-instance guard for interactive UI
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     _old=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
@@ -22,7 +39,7 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         sleep 1
         _old=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
     fi
-    if [ -n "$_old" ] && kill -0 "$_old" 2>/dev/null; then
+    if is_app_process "$_old"; then
         exit 0
     fi
     rm -rf "$LOCK_DIR"
@@ -30,7 +47,10 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 echo $$ > "$LOCK_DIR/pid"
 
+CHILD_PID=""
+EXIT_CODE=0
 CLEANED=0
+
 prune_unused_tmp_bins() {
     _skip="${1:-}"
     for _b in /tmp/inkapps-bookofanswers /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-xiaoliuren /tmp/inkapps-wereadhome /tmp/inkapps-*.tmp; do
@@ -51,18 +71,26 @@ prune_unused_tmp_bins() {
 cleanup() {
     [ "$CLEANED" = "1" ] && return
     CLEANED=1
+    if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+    fi
     prune_unused_tmp_bins ""
     rm -rf "$LOCK_DIR" 2>/dev/null || true
-    if command -v xrefresh >/dev/null 2>&1; then
-        DISPLAY=:0 xrefresh 2>/dev/null || true
-    elif [ -x /usr/bin/xrefresh ]; then
-        DISPLAY=:0 /usr/bin/xrefresh 2>/dev/null || true
-    fi
-    if command -v eips >/dev/null 2>&1; then
-        eips "" 2>/dev/null || true
+    # Exit code 2 means power key was pressed; skip bookshelf refresh so sleep transition stays clean.
+    if [ "$EXIT_CODE" -ne 2 ]; then
+        if command -v xrefresh >/dev/null 2>&1; then
+            DISPLAY=:0 xrefresh 2>/dev/null || true
+        elif [ -x /usr/bin/xrefresh ]; then
+            DISPLAY=:0 /usr/bin/xrefresh 2>/dev/null || true
+        fi
+        if command -v eips >/dev/null 2>&1; then
+            eips "" 2>/dev/null || true
+        fi
     fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -84,4 +112,8 @@ if [ ! -x "$BIN_RUN" ] || ! cmp -s "$BIN_SRC" "$BIN_RUN" 2>/dev/null; then
 fi
 
 export GOGC=50 GOMEMLIMIT=64MiB
-"$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1
+"$BIN_RUN" -data-dir "$DATA_DIR" > "$LOG_FILE" 2>&1 &
+CHILD_PID=$!
+echo "$CHILD_PID" > "$LOCK_DIR/pid"
+wait "$CHILD_PID"
+EXIT_CODE=$?

@@ -8,8 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/image/font"
-
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
 
@@ -46,6 +44,7 @@ type CardLayout struct {
 	Canvas       *ui.Canvas
 	CardRect     image.Rectangle
 	EmblemRect   image.Rectangle
+	PanelRect    image.Rectangle
 	SettingsHits []HitRegion
 }
 
@@ -53,9 +52,10 @@ type CardLayout struct {
 // optionally with the minimalist settings drawer overlaid.
 func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.Time, showMenu bool, eng *QuoteEngine) *CardLayout {
 	isDark := style == StyleDark
+	scaleFactor := min(float64(w)/480.0, float64(h)/648.0)
 	scale := func(dp int) int {
-		// Base reference: KPW4 1072px width (KOReader Screen:scaleBySize is ~2.2x on 300dpi)
-		v := int(math.Round(float64(dp) * float64(w) / 480.0))
+		// Base reference: KPW4 1072x1448 (480x648 logical dp)
+		v := int(math.Round(float64(dp) * scaleFactor))
 		if v < 1 && dp > 0 {
 			return 1
 		}
@@ -153,11 +153,11 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 			m.srcPx = scale(13)
 		}
 
-		bodyFace := mustFace(fb, ui.FontSerif, m.bodyPx)
-		subFace := mustFace(fb, ui.FontSerif, m.subPx)
-		attrFace := mustFace(fb, ui.FontSans, m.attrPx)
-		srcFace := mustFace(fb, ui.FontSans, m.srcPx)
-		hintFace := mustFace(fb, ui.FontSans, m.hintPx)
+		bodyFace := ui.MustFace(fb, ui.FontSerif, m.bodyPx)
+		subFace := ui.MustFace(fb, ui.FontSerif, m.subPx)
+		attrFace := ui.MustFace(fb, ui.FontSans, m.attrPx)
+		srcFace := ui.MustFace(fb, ui.FontSans, m.srcPx)
+		hintFace := ui.MustFace(fb, ui.FontSans, m.hintPx)
 
 		m.mainLines = ui.WrapText(bodyFace, mainText, innerW)
 		lineSp := 1.45
@@ -176,12 +176,12 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 
 		emblemSz := scale(34)
 		if isDark {
-			hdrFace := mustFace(fb, ui.FontSans, scale(16))
-			m.headerH = maxInt(emblemSz, hdrFace.Metrics().Height.Ceil())
+			hdrFace := ui.MustFace(fb, ui.FontSans, scale(16))
+			m.headerH = max(emblemSz, hdrFace.Metrics().Height.Ceil())
 			m.topDivH = 0
 		} else {
-			monFace := mustFace(fb, ui.FontSans, scale(38))
-			m.headerH = maxInt(emblemSz, monFace.Metrics().Height.Ceil())
+			monFace := ui.MustFace(fb, ui.FontSans, scale(38))
+			m.headerH = max(emblemSz, monFace.Metrics().Height.Ceil())
 			m.topDivH = scale(16) + 2
 		}
 
@@ -189,11 +189,11 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 		triW := scale(12)
 		gapEmb := scale(16)
 		gapTri := scale(12)
-		footTextW := maxInt(100, innerW-footEmblemSz-gapEmb-triW-gapTri)
+		footTextW := max(100, innerW-footEmblemSz-gapEmb-triW-gapTri)
 		m.srcLines = ui.WrapText(srcFace, sourceTitle, footTextW)
 		srcH := ui.MeasureWrappedHeight(srcFace, m.srcLines, 1.15)
 		hintH := hintFace.Metrics().Height.Ceil()
-		footRowH := maxInt(footEmblemSz, srcH+scale(5)+hintH)
+		footRowH := max(footEmblemSz, srcH+scale(5)+hintH)
 		m.footerH = 2 + scale(20) + footRowH
 
 		minAbove := scale(34)
@@ -203,7 +203,7 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 		minBelow := scale(32)
 
 		natInner := m.headerH + m.topDivH + minAbove + m.bodyH + minBelow + m.footerH
-		tgtInner := maxInt(0, targetH-vpTop-vpBot-2*border-shadowH)
+		tgtInner := max(0, targetH-vpTop-vpBot-2*border-shadowH)
 		m.gapAbove = minAbove
 		m.gapBelow = minBelow
 		if natInner < tgtInner {
@@ -252,15 +252,15 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 	emblemY := curY
 	if isDark {
 		emblemY = curY + (m.headerH-emblemSz)/2
-		hdrFace := mustFace(fb, ui.FontSans, scale(16))
+		hdrFace := ui.MustFace(fb, ui.FontSans, scale(16))
 		dateStr := fmt.Sprintf("%02d.%02d  /  %s", int(now.Month()), now.Day(), weekdaysEN[int(now.Weekday())])
 		textY := curY + (m.headerH-hdrFace.Metrics().Height.Ceil())/2
 		c.DrawText(hdrFace, dateStr, innerX, textY, fgColor, 1)
 		drawTopEmblem(c, emblemX, emblemY, emblemSz, grayDarkBadge, grayDarkBG)
 	} else {
-		monFace := mustFace(fb, ui.FontSans, scale(38))
-		dayFace := mustFace(fb, ui.FontSans, scale(19))
-		wkFace := mustFace(fb, ui.FontSans, scale(14))
+		monFace := ui.MustFace(fb, ui.FontSans, scale(38))
+		dayFace := ui.MustFace(fb, ui.FontSans, scale(19))
+		wkFace := ui.MustFace(fb, ui.FontSans, scale(14))
 
 		monStr := monthsAbbr[int(now.Month())]
 		monW := c.DrawText(monFace, monStr, innerX, curY, fgColor, 2)
@@ -297,7 +297,7 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 
 	// 3. Body section
 	curY += m.gapAbove
-	bodyFace := mustFace(fb, ui.FontSerif, m.bodyPx)
+	bodyFace := ui.MustFace(fb, ui.FontSerif, m.bodyPx)
 	lineSp := 1.45
 	if isDark {
 		lineSp = 1.55
@@ -306,12 +306,12 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 
 	if subText != "" {
 		curY += scale(16)
-		subFace := mustFace(fb, ui.FontSerif, m.subPx)
+		subFace := ui.MustFace(fb, ui.FontSerif, m.subPx)
 		curY += c.DrawWrappedText(subFace, m.subLines, innerX, curY, 1.32, mutedColor, 0)
 	}
 	if !isDark {
 		curY += scale(22)
-		attrFace := mustFace(fb, ui.FontSans, m.attrPx)
+		attrFace := ui.MustFace(fb, ui.FontSans, m.attrPx)
 		c.DrawText(attrFace, attribution, innerX, curY, mutedColor, 0)
 		curY += attrFace.Metrics().Height.Ceil()
 	}
@@ -326,12 +326,12 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 	triH := scale(16)
 	gapEmb := scale(16)
 
-	srcFace := mustFace(fb, ui.FontSans, m.srcPx)
-	hintFace := mustFace(fb, ui.FontSans, m.hintPx)
+	srcFace := ui.MustFace(fb, ui.FontSans, m.srcPx)
+	hintFace := ui.MustFace(fb, ui.FontSans, m.hintPx)
 	srcH := ui.MeasureWrappedHeight(srcFace, m.srcLines, 1.15)
 	hintH := hintFace.Metrics().Height.Ceil()
 	textColH := srcH + scale(5) + hintH
-	footRowH := maxInt(footEmblemSz, textColH)
+	footRowH := max(footEmblemSz, textColH)
 
 	drawFooterEmblem(c, innerX, curY+(footRowH-footEmblemSz)/2, footEmblemSz, isDark)
 
@@ -351,13 +351,13 @@ func RenderCard(fb *ui.FontBook, w, h int, quote Quote, style string, now time.T
 	}
 
 	if showMenu && eng != nil {
-		layout.SettingsHits = drawSettingsOverlay(c, fb, w, h, scale, eng)
+		layout.SettingsHits, layout.PanelRect = drawSettingsOverlay(c, fb, w, h, scale, eng)
 	}
 	return layout
 }
 
-func drawSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int, eng *QuoteEngine) []HitRegion {
-	panelW := int(float64(w) * 0.78)
+func drawSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int, eng *QuoteEngine) ([]HitRegion, image.Rectangle) {
+	panelW := min(int(float64(w)*0.78), scale(400))
 	pad := scale(24)
 	btnH := scale(42)
 	gap := scale(12)
@@ -398,12 +398,13 @@ func drawSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int
 		},
 	}
 
-	titleFace := mustFace(fb, ui.FontSans, scale(18))
-	secFace := mustFace(fb, ui.FontSans, scale(12))
-	btnFace := mustFace(fb, ui.FontSans, scale(14))
+	titleFace := ui.MustFace(fb, ui.FontSans, scale(18))
+	secFace := ui.MustFace(fb, ui.FontSans, scale(12))
+	btnFace := ui.MustFace(fb, ui.FontSans, scale(14))
 
-	// Calculate total overlay height
-	totalH := pad + titleFace.Metrics().Height.Ceil() + scale(14)
+	// Calculate total overlay height matching exact vertical advances below.
+	titleGap := scale(10)
+	totalH := pad + titleFace.Metrics().Height.Ceil() + 2*titleGap
 	for _, r := range rows {
 		if r.title != "" {
 			totalH += secFace.Metrics().Height.Ceil() + scale(8)
@@ -423,9 +424,9 @@ func drawSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int
 	cy := py + pad
 
 	c.DrawText(titleFace, "答案之书 · 设置", cx, cy, grayBlack, 2)
-	cy += titleFace.Metrics().Height.Ceil() + scale(10)
+	cy += titleFace.Metrics().Height.Ceil() + titleGap
 	c.DrawHLine(cx, cy, cw, 2, grayLightDivider)
-	cy += scale(10)
+	cy += titleGap
 
 	var hits []HitRegion
 	for _, r := range rows {
@@ -476,7 +477,7 @@ func drawSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int
 		})
 	}
 
-	return hits
+	return hits, image.Rect(px, py, px+panelW, py+totalH)
 }
 
 func drawTopEmblem(c *ui.Canvas, x, y, size int, circleColor, iconColor uint8) {
@@ -485,8 +486,8 @@ func drawTopEmblem(c *ui.Canvas, x, y, size int, circleColor, iconColor uint8) {
 	c.FillCircle(cx, cy, r, circleColor)
 
 	// 4-point star sparkle
-	arm := maxInt(4, int(math.Round(float64(r)*0.54)))
-	core := maxInt(2, int(math.Round(float64(r)*0.22)))
+	arm := max(4, int(math.Round(float64(r)*0.54)))
+	core := max(2, int(math.Round(float64(r)*0.22)))
 	for dy := -arm; dy <= arm; dy++ {
 		dist := dy
 		if dist < 0 {
@@ -494,10 +495,10 @@ func drawTopEmblem(c *ui.Canvas, x, y, size int, circleColor, iconColor uint8) {
 		}
 		var halfW int
 		if dist <= core {
-			halfW = int(math.Round(float64(arm) - float64(arm-core)*(float64(dist)/float64(maxInt(1, core)))))
+			halfW = int(math.Round(float64(arm) - float64(arm-core)*(float64(dist)/float64(max(1, core)))))
 		} else {
-			t := float64(dist-core) / float64(maxInt(1, arm-core))
-			halfW = maxInt(1, int(math.Round(float64(core)*(1.0-t))))
+			t := float64(dist-core) / float64(max(1, arm-core))
+			halfW = max(1, int(math.Round(float64(core)*(1.0-t))))
 		}
 		c.FillRect(cx-halfW, cy+dy, halfW*2+1, 1, iconColor)
 	}
@@ -505,8 +506,8 @@ func drawTopEmblem(c *ui.Canvas, x, y, size int, circleColor, iconColor uint8) {
 
 func drawFooterEmblem(c *ui.Canvas, x, y, size int, dark bool) {
 	if dark {
-		rad := maxInt(4, int(math.Round(float64(size)*0.22)))
-		bdr := maxInt(2, int(math.Round(float64(size)*0.055)))
+		rad := max(4, int(math.Round(float64(size)*0.22)))
+		bdr := max(2, int(math.Round(float64(size)*0.055)))
 		c.StrokeRoundedRect(x, y, size, size, rad, bdr, grayWhite, grayDarkDivider)
 		return
 	}
@@ -518,14 +519,14 @@ func drawFooterEmblem(c *ui.Canvas, x, y, size int, dark bool) {
 	c.FillCircle(cx, cy, int(math.Round(float64(r)*0.56)), grayLightMuted)
 	c.FillCircle(cx, cy, int(math.Round(float64(r)*0.50)), grayBlack)
 	c.FillCircle(cx, cy, int(math.Round(float64(r)*0.28)), grayWhite)
-	c.FillCircle(cx, cy, maxInt(2, int(math.Round(float64(r)*0.11))), grayBlack)
+	c.FillCircle(cx, cy, max(2, int(math.Round(float64(r)*0.11))), grayBlack)
 }
 
 func drawNextTriangle(c *ui.Canvas, x, y, w, h int, gray uint8) {
 	mid := float64(h-1) / 2.0
 	for row := 0; row < h; row++ {
 		ratio := 1.0 - math.Abs(float64(row)-mid)/math.Max(1.0, mid)
-		span := maxInt(1, int(math.Round(float64(w)*ratio)))
+		span := max(1, int(math.Round(float64(w)*ratio)))
 		c.FillRect(x, y+row, span, 1, gray)
 	}
 }
@@ -578,14 +579,6 @@ func attributionLabel(kind string) string {
 	}
 }
 
-func mustFace(fb *ui.FontBook, role ui.FontRole, px int) font.Face {
-	face, err := fb.Face(role, px)
-	if err != nil {
-		panic(fmt.Sprintf("font face init failed (role=%d, px=%d): %v", role, px, err))
-	}
-	return face
-}
-
 // RenderCoverIcon draws a classic centered light-paper "答案之书" book cover with dark ink for the Kindle bookshelf.
 func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	const (
@@ -624,7 +617,7 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	c.FillCircle(cx+dotOff, emblemCY, 3, frameInner)
 
 	// Main serif title: 答案之书 (large and high-contrast for small bookshelf thumbnails)
-	titleFace := mustFace(fb, ui.FontSerif, w*16/100)
+	titleFace := ui.MustFace(fb, ui.FontSerif, w*16/100)
 	title := "答案之书"
 	tw := ui.MeasureString(titleFace, title)
 	titleY := h * 44 / 100
@@ -641,14 +634,14 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	}
 
 	// English subtitle
-	subFace := mustFace(fb, ui.FontSans, w*39/1000)
+	subFace := ui.MustFace(fb, ui.FontSans, w*39/1000)
 	sub := "THE BOOK OF ANSWERS"
 	sw := ui.MeasureString(subFace, sub)
 	subY := divY + h*4/100
 	c.DrawText(subFace, sub, cx-sw/2, subY, textMuted, 1)
 
 	// Bottom minimalist imprint
-	footFace := mustFace(fb, ui.FontSerif, w*42/1000)
+	footFace := ui.MustFace(fb, ui.FontSerif, w*42/1000)
 	foot := "翻 开 即 答 案"
 	fw2 := ui.MeasureString(footFace, foot)
 	footY := h * 83 / 100
@@ -662,11 +655,4 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
 )
 
 const (
@@ -69,16 +72,7 @@ func (s *ConfigStore) save() {
 	if s.dir == "" {
 		return
 	}
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		return
+	if err := fsutil.AtomicWriteJSON(filepath.Join(s.dir, "config.json"), s.cfg, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "xiaoliuren: save config failed: %v\n", err)
 	}
-	data, err := json.MarshalIndent(s.cfg, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := filepath.Join(s.dir, "config.json.tmp")
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, filepath.Join(s.dir, "config.json"))
 }

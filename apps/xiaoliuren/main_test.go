@@ -245,6 +245,82 @@ func TestStartCastSequenceAndCancel(t *testing.T) {
 	}
 }
 
+func TestStartCastMidFlightCancelAndRedrawFolding(t *testing.T) {
+	orig := castWait
+	defer func() { castWait = orig }()
+
+	// 1. Mid-cast cancellation: cancel after 2 waits and verify goroutine stops cleanly without finishing.
+	ctx, cancel := context.WithCancel(context.Background())
+	waits := 0
+	castWait = func(c context.Context, d time.Duration) bool {
+		if c.Err() != nil {
+			return false
+		}
+		waits++
+		if waits == 3 {
+			cancel()
+			return false
+		}
+		return true
+	}
+	out := make(chan castEvent, 64)
+	startCast(ctx, []int{3, 5, 8}, 11, out)
+	close(out)
+
+	var got []castEvent
+	for ev := range out {
+		got = append(got, ev)
+		if ev.kind == castEvFinished {
+			t.Fatalf("mid-cancelled cast must not emit finished event")
+		}
+	}
+	// Initial wait (1) + step 1 wait (2) -> 1 step emitted; step 2 wait (3) cancels.
+	if len(got) != 1 || got[0].kind != castEvStep {
+		t.Fatalf("expected 1 step before mid-cast cancel, got %+v", got)
+	}
+
+	// 2. Zero-delay redraw folding: 3/5/8 has 7 steps + 3 landed + 1 finished = 11 events,
+	//    but should only trigger 7 redraws (one per timed step, folding step->landed->finished).
+	castWait = func(c context.Context, d time.Duration) bool { return c.Err() == nil }
+	out2 := make(chan castEvent, 64)
+	startCast(context.Background(), []int{3, 5, 8}, 12, out2)
+	close(out2)
+
+	st := &ViewState{Current: -1, Running: true}
+	redraws, fulls := 0, 0
+	for ev := range out2 {
+		r, f := applyCastEvent(st, ev)
+		if r {
+			redraws++
+		}
+		if f {
+			fulls++
+		}
+	}
+	if redraws != 7 || fulls != 1 || st.Running || len(st.Results) != 3 {
+		t.Fatalf("folded redraws=%d fulls=%d running=%v results=%v", redraws, fulls, st.Running, st.Results)
+	}
+
+	// 3. All-ones cast [1,1,1] should fold 3 landed + finished into a single full redraw.
+	out3 := make(chan castEvent, 16)
+	startCast(context.Background(), []int{1, 1, 1}, 13, out3)
+	close(out3)
+	st3 := &ViewState{Current: -1, Running: true}
+	redraws3, fulls3 := 0, 0
+	for ev := range out3 {
+		r, f := applyCastEvent(st3, ev)
+		if r {
+			redraws3++
+		}
+		if f {
+			fulls3++
+		}
+	}
+	if redraws3 != 1 || fulls3 != 1 || len(st3.Results) != 3 {
+		t.Fatalf("all-ones folded redraws=%d fulls=%d results=%v", redraws3, fulls3, st3.Results)
+	}
+}
+
 func TestConfigCorruptFallbackAndPersist(t *testing.T) {
 	dir := t.TempDir()
 	// 损坏的 JSON 回退默认竖屏。
@@ -377,8 +453,11 @@ func TestRenderLayoutFitsAcrossResolutions(t *testing.T) {
 		if len(re.Hits) == 0 {
 			t.Errorf("%dx%d keypad has no hits", w, h)
 		}
-		if bad := hitsInside(re.Hits, bounds); bad != "" {
-			t.Errorf("%dx%d keypad hit outside canvas: %s", w, h, bad)
+		if re.PanelRect.Empty() || !re.PanelRect.In(bounds) {
+			t.Errorf("%dx%d keypad PanelRect %v outside canvas %v", w, h, re.PanelRect, bounds)
+		}
+		if bad := hitsInside(re.Hits, re.PanelRect); bad != "" {
+			t.Errorf("%dx%d keypad hit outside PanelRect: %s", w, h, bad)
 		}
 		rimg := re.Canvas.Img
 		for y := h - 2; y < h; y++ {
@@ -400,8 +479,11 @@ func TestRenderLayoutFitsAcrossResolutions(t *testing.T) {
 		if len(rs.Hits) != 0 {
 			t.Errorf("%dx%d settings should clear base hits, got %d", w, h, len(rs.Hits))
 		}
-		if bad := hitsInside(rs.SettingsHits, bounds); bad != "" {
-			t.Errorf("%dx%d settings hit outside canvas: %s", w, h, bad)
+		if rs.PanelRect.Empty() || !rs.PanelRect.In(bounds) {
+			t.Errorf("%dx%d settings PanelRect %v outside canvas %v", w, h, rs.PanelRect, bounds)
+		}
+		if bad := hitsInside(rs.SettingsHits, rs.PanelRect); bad != "" {
+			t.Errorf("%dx%d settings hit outside PanelRect %v: %s", w, h, rs.PanelRect, bad)
 		}
 
 		running := base

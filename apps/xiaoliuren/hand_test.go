@@ -110,7 +110,7 @@ func TestHandNodeLabelsStayInsideBoxes(t *testing.T) {
 				by := int(math.Round(cy)) - bh/2
 				boxes := []image.Rectangle{image.Rect(bx, by, bx+bw, by+bh)}
 				if state != nodeDim {
-					shadow := maxInt(1, cell/4)
+					shadow := max(1, cell/4)
 					boxes = append(boxes, image.Rect(bx+shadow, by+shadow, bx+bw+shadow, by+bh+shadow))
 				}
 				if state == nodeCurrent {

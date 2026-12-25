@@ -37,12 +37,13 @@ const (
 )
 
 type castEvent struct {
-	token     int
-	kind      int
-	done      int
-	total     int
-	pos       int
-	resultIdx int
+	token         int
+	kind          int
+	done          int
+	total         int
+	pos           int
+	resultIdx     int
+	immediateNext bool // true when another event follows with zero delay so redundant blits can be folded
 }
 
 func castDelayFor(remaining int) time.Duration {
@@ -104,7 +105,7 @@ func startCast(ctx context.Context, values []int, token int, out chan<- castEven
 			return
 		}
 		for i := range positions {
-			if !sendCastEvent(ctx, out, castEvent{token: token, kind: castEvLanded, resultIdx: i, pos: positions[i]}) {
+			if !sendCastEvent(ctx, out, castEvent{token: token, kind: castEvLanded, resultIdx: i, pos: positions[i], immediateNext: true}) {
 				return
 			}
 		}
@@ -122,15 +123,60 @@ func startCast(ctx context.Context, values []int, token int, out chan<- castEven
 			}
 			done++
 			pos = (pos + 1) % NumHexagrams
-			if !sendCastEvent(ctx, out, castEvent{token: token, kind: castEvStep, done: done, total: totalSteps, pos: pos}) {
+			if !sendCastEvent(ctx, out, castEvent{
+				token:         token,
+				kind:          castEvStep,
+				done:          done,
+				total:         totalSteps,
+				pos:           pos,
+				immediateNext: s == steps-1,
+			}) {
 				return
 			}
 		}
-		if !sendCastEvent(ctx, out, castEvent{token: token, kind: castEvLanded, resultIdx: i, pos: pos}) {
+		landImmediate := i == len(positions)-1 || positions[i+1] == pos
+		if !sendCastEvent(ctx, out, castEvent{
+			token:         token,
+			kind:          castEvLanded,
+			resultIdx:     i,
+			pos:           pos,
+			immediateNext: landImmediate,
+		}) {
 			return
 		}
 	}
 	sendCastEvent(ctx, out, castEvent{token: token, kind: castEvFinished})
+}
+
+// applyCastEvent mutates state for a single cast event and reports whether to redraw now and whether full refresh is needed.
+func applyCastEvent(state *ViewState, ev castEvent) (redraw bool, full bool) {
+	switch ev.kind {
+	case castEvStep:
+		state.Current = ev.pos
+		state.Status = fmt.Sprintf("第 %d / %d 步 · %s", ev.done, ev.total, Hexagrams[ev.pos].Key)
+		return !ev.immediateNext, false
+	case castEvLanded:
+		for len(state.Results) < ev.resultIdx {
+			state.Results = append(state.Results, -1)
+		}
+		if len(state.Results) == ev.resultIdx {
+			state.Results = append(state.Results, ev.pos)
+		} else {
+			state.Results[ev.resultIdx] = ev.pos
+		}
+		state.Current = ev.pos
+		return !ev.immediateNext, false
+	case castEvFinished:
+		state.Running = false
+		if len(state.Results) > 0 {
+			state.Status = "起卦结果：" + resultKeys(state.Results)
+		} else {
+			state.Status = ""
+		}
+		return true, true
+	default:
+		return false, false
+	}
 }
 
 // mapPhysicalTouch 把物理竖屏触摸坐标映射为逻辑画布坐标（与 inkclock 一致）。
@@ -360,8 +406,9 @@ drainInit:
 		state.Editing = false
 		state.EditField = -1
 		state.EditError = ""
-		go startCast(ctx, vals, token, castCh)
+		// Complete the initial full refresh before starting the animation goroutine so steps don't queue and burst.
 		layout = redraw(true)
+		go startCast(ctx, vals, token, castCh)
 	}
 
 	fillLunarNumbers := func() {
@@ -419,30 +466,25 @@ drainInit:
 			if ev.token != token {
 				continue
 			}
-			switch ev.kind {
-			case castEvStep:
-				state.Current = ev.pos
-				state.Status = fmt.Sprintf("第 %d / %d 步 · %s", ev.done, ev.total, Hexagrams[ev.pos].Key)
-				layout = redraw(false)
-			case castEvLanded:
-				for len(state.Results) < ev.resultIdx {
-					state.Results = append(state.Results, -1)
+			needRedraw, needFull := applyCastEvent(state, ev)
+		drainCast:
+			for {
+				select {
+				case next := <-castCh:
+					if next.token != token {
+						continue
+					}
+					r, f := applyCastEvent(state, next)
+					needRedraw = r
+					if f {
+						needFull = true
+					}
+				default:
+					break drainCast
 				}
-				if len(state.Results) == ev.resultIdx {
-					state.Results = append(state.Results, ev.pos)
-				} else {
-					state.Results[ev.resultIdx] = ev.pos
-				}
-				state.Current = ev.pos
-				layout = redraw(false)
-			case castEvFinished:
-				state.Running = false
-				if len(state.Results) > 0 {
-					state.Status = "起卦结果：" + resultKeys(state.Results)
-				} else {
-					state.Status = ""
-				}
-				layout = redraw(true)
+			}
+			if needRedraw {
+				layout = redraw(needFull)
 			}
 		case ev, ok := <-touch.Events():
 			if !ok {
@@ -514,6 +556,13 @@ drainInit:
 			}
 
 			if pt.In(layout.MenuRect) {
+				if state.Running {
+					cancelCast()
+					cancelCast = func() {}
+					token++
+					state.Running = false
+					clearResults()
+				}
 				state.ShowSettings = true
 				layout = redraw(true)
 				continue

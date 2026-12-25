@@ -124,7 +124,7 @@ func LunarFromDate(date time.Time) (LunarResult, error) {
 	dayStart := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	offset := int(dayStart.Sub(lunarBaseDate) / (24 * time.Hour))
 	if offset < 0 || dayStart.After(lunarMaxDate) {
-		return LunarResult{}, fmt.Errorf("农历仅支持 %d–%d 年（当前 %d 年）", lunarMinYear, lunarMaxYear, y)
+		return LunarResult{}, fmt.Errorf("农历仅支持 1900-01-31 至 2100-12-31（当前 %04d-%02d-%02d）", y, m, d)
 	}
 
 	idx := 0
