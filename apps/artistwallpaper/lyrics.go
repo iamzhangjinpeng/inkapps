@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math/rand"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -37,13 +39,16 @@ func containsKana(s string) bool {
 	return false
 }
 
-func fetchLyrics3Tier(artist, track string, timeout time.Duration) ([]string, string) {
+func fetchLyrics3Tier(ctx context.Context, artist, track string, timeout time.Duration) ([]string, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
 	cleanTrack := cleanTrackTitle(track)
 
 	type tier struct {
 		name string
-		fn   func(artist, track string, timeout time.Duration) string
+		fn   func(ctx context.Context, artist, track string, timeout time.Duration) string
 	}
 	var order []tier
 	if !containsKana(artist) && !containsKana(cleanTrack) && (containsHan(artist) || containsHan(cleanTrack)) {
@@ -61,11 +66,14 @@ func fetchLyrics3Tier(artist, track string, timeout time.Duration) ([]string, st
 	}
 
 	for _, t := range order {
+		if ctx.Err() != nil {
+			break
+		}
 		rem := time.Until(deadline)
 		if rem <= 1500*time.Millisecond {
 			break
 		}
-		if raw := t.fn(artist, cleanTrack, minDuration(5*time.Second, rem)); raw != "" {
+		if raw := t.fn(ctx, artist, cleanTrack, minDuration(5*time.Second, rem)); raw != "" {
 			if picked := selectBestLyrics(raw); len(picked) > 0 {
 				return picked, t.name
 			}
@@ -75,11 +83,11 @@ func fetchLyrics3Tier(artist, track string, timeout time.Duration) ([]string, st
 	return nil, "fallback"
 }
 
-func fetchLyricsLRCLIB(artist, track string, timeout time.Duration) string {
+func fetchLyricsLRCLIB(ctx context.Context, artist, track string, timeout time.Duration) string {
 	q := url.Values{}
 	q.Set("track_name", track)
 	q.Set("artist_name", artist)
-	b, err := httpGetPinned("https://lrclib.net/api/search?"+q.Encode(), []string{"lrclib.net"}, maxJSONBytes, timeout)
+	b, err := httpGetPinned(ctx, "https://lrclib.net/api/search?"+q.Encode(), []string{"lrclib.net"}, maxJSONBytes, timeout)
 	if err != nil {
 		return ""
 	}
@@ -105,14 +113,14 @@ func fetchLyricsLRCLIB(artist, track string, timeout time.Duration) string {
 	return ""
 }
 
-func fetchLyricsKugou(artist, track string, timeout time.Duration) string {
+func fetchLyricsKugou(ctx context.Context, artist, track string, timeout time.Duration) string {
 	deadline := time.Now().Add(timeout)
 	q := url.Values{}
 	q.Set("ver", "1")
 	q.Set("man", "yes")
 	q.Set("client", "mobi")
 	q.Set("keyword", artist+" - "+track)
-	b, err := httpGetPinned("https://krcs.kugou.com/search?"+q.Encode(), []string{"krcs.kugou.com", "lyrics.kugou.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
+	b, err := httpGetPinned(ctx, "https://krcs.kugou.com/search?"+q.Encode(), []string{"krcs.kugou.com", "lyrics.kugou.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
 	if err != nil {
 		return ""
 	}
@@ -126,6 +134,9 @@ func fetchLyricsKugou(artist, track string, timeout time.Duration) string {
 		return ""
 	}
 	for i := 0; i < len(searchResp.Candidates) && i < 3; i++ {
+		if ctx.Err() != nil {
+			break
+		}
 		c := searchResp.Candidates[i]
 		if c.ID == "" || c.AccessKey == "" {
 			continue
@@ -137,7 +148,7 @@ func fetchLyricsKugou(artist, track string, timeout time.Duration) string {
 		dq.Set("accesskey", c.AccessKey)
 		dq.Set("fmt", "lrc")
 		dq.Set("charset", "utf8")
-		db, err := httpGetPinned("https://lyrics.kugou.com/download?"+dq.Encode(), []string{"lyrics.kugou.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
+		db, err := httpGetPinned(ctx, "https://lyrics.kugou.com/download?"+dq.Encode(), []string{"lyrics.kugou.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
 		if err != nil {
 			continue
 		}
@@ -155,13 +166,13 @@ func fetchLyricsKugou(artist, track string, timeout time.Duration) string {
 	return ""
 }
 
-func fetchLyricsNetEase(artist, track string, timeout time.Duration) string {
+func fetchLyricsNetEase(ctx context.Context, artist, track string, timeout time.Duration) string {
 	deadline := time.Now().Add(timeout)
 	q := url.Values{}
 	q.Set("s", artist+" "+track)
 	q.Set("type", "1")
 	q.Set("limit", "5")
-	b, err := httpGetPinned("https://music.163.com/api/search/get/web?"+q.Encode(), []string{"music.163.com", "music.netease.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
+	b, err := httpGetPinned(ctx, "https://music.163.com/api/search/get/web?"+q.Encode(), []string{"music.163.com", "music.netease.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
 	if err != nil {
 		return ""
 	}
@@ -176,8 +187,11 @@ func fetchLyricsNetEase(artist, track string, timeout time.Duration) string {
 		return ""
 	}
 	for i := 0; i < len(sr.Result.Songs) && i < 3; i++ {
+		if ctx.Err() != nil {
+			break
+		}
 		u := fmt.Sprintf("https://music.163.com/api/song/lyric?id=%d&lv=1&tv=-1", sr.Result.Songs[i].ID)
-		lb, err := httpGetPinned(u, []string{"music.163.com", "music.netease.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
+		lb, err := httpGetPinned(ctx, u, []string{"music.163.com", "music.netease.com"}, maxJSONBytes, minDuration(3*time.Second, time.Until(deadline)))
 		if err != nil {
 			continue
 		}
@@ -286,11 +300,12 @@ func selectBestLyrics(raw string) []string {
 }
 
 func parseLyricLines(raw string) []lyricLine {
+	raw = strings.TrimPrefix(raw, "\xef\xbb\xbf")
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	raw = strings.ReplaceAll(raw, "\r", "\n")
 	var out []lyricLine
 	for _, line := range strings.Split(raw, "\n") {
-		s := strings.TrimSpace(line)
+		s := strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))
 		if s == "" || strings.HasPrefix(s, "{") {
 			continue
 		}
@@ -310,14 +325,23 @@ func parseLyricLines(raw string) []lyricLine {
 	return out
 }
 
+var (
+	reRoleCreditColon = regexp.MustCompile(`(?:吉他|贝斯|鼓手|和声|发行|出品|录音)\s*[:：]`)
+	reRoleCreditHead  = regexp.MustCompile(`^(?:(?:木|电|箱|节奏|主音|合声|伴唱)?(?:吉他|贝斯|鼓手|和声|发行|出品|录音))(?:\s*[:：]|\s+\S)`)
+	reEngCredit       = regexp.MustCompile(`(?i)(?:^|[\s/])(?:lyricist|lyrics\s+by|composer|composed\s+by|producer|produced\s+by|arranged(?:\s+by)?|arranger|mixed\s+by|mastered\s+by)(?:\s*[:：]|\s+\S|$)`)
+)
+
 func isCreditLine(s string) bool {
-	credits := []string{"作词", "作曲", "编曲", "制作人", "混音", "母带", "录音", "吉他", "贝斯", "鼓手", "和声", "监制", "出品", "发行", "词：", "曲：", "词:", "曲:", "Lyricist", "Composer", "Producer", "Arranged"}
-	for _, kw := range credits {
+	strictCredits := []string{"作词", "作曲", "编曲", "制作人", "混音", "母带", "监制", "词：", "曲：", "词:", "曲:"}
+	for _, kw := range strictCredits {
 		if strings.Contains(s, kw) {
 			return true
 		}
 	}
-	return false
+	if reRoleCreditColon.MatchString(s) || reRoleCreditHead.MatchString(s) {
+		return true
+	}
+	return reEngCredit.MatchString(s)
 }
 
 func isFillerLine(norm string) bool {
@@ -341,6 +365,7 @@ func normalizeLyric(s string) string {
 }
 
 func cleanTrackTitle(s string) string {
+	orig := strings.TrimSpace(s)
 	// Strip parenthetical/bracketed suffixes iteratively to handle nested parens
 	for i := 0; i < 3; i++ {
 		next := reParens.ReplaceAllString(s, "")
@@ -356,6 +381,9 @@ func cleanTrackTitle(s string) string {
 	// Clean any stray unmatched closing bracket/paren left by malformed metadata
 	if strings.HasSuffix(s, ")") && !strings.Contains(s, "(") {
 		s = strings.TrimSpace(strings.TrimSuffix(s, ")"))
+	}
+	if s == "" {
+		return orig
 	}
 	return s
 }

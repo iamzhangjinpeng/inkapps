@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/tls"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +22,8 @@ import (
 
 	xdraw "golang.org/x/image/draw"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
+	"github.com/iamzhangjinpeng/inkapps/pkg/netutil"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
@@ -42,10 +45,11 @@ const (
 )
 
 var (
-	beijingLoc  = time.FixedZone("CST", 8*3600)
-	reDateJPG   = regexp.MustCompile(`^\d{8}\.jpg$`)
-	errNotFound = errors.New("今日单向历尚未发布 (HTTP 404)")
-	errOffline  = errors.New("未连接 Wi-Fi")
+	beijingLoc          = time.FixedZone("CST", 8*3600)
+	reDateJPG           = regexp.MustCompile(`^\d{8}\.jpg$`)
+	errNotFound         = errors.New("今日单向历尚未发布 (HTTP 404)")
+	errOffline          = errors.New("未连接 Wi-Fi")
+	sharedHTTPTransport = netutil.NewSharedTransport()
 )
 
 type Config struct {
@@ -91,7 +95,13 @@ func (s *DanXiangStore) configPath() string {
 func (s *DanXiangStore) LoadConfig() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.loadConfigLocked()
+	if s.configPath() == "" {
+		return
+	}
+	_ = fsutil.WithLock("danxiangli-config", func() error {
+		s.loadConfigLocked()
+		return nil
+	})
 }
 
 func (s *DanXiangStore) loadConfigLocked() {
@@ -103,7 +113,7 @@ func (s *DanXiangStore) loadConfigLocked() {
 	if err != nil {
 		return
 	}
-	var c Config
+	c := s.cfg
 	if err := json.Unmarshal(b, &c); err != nil {
 		return
 	}
@@ -116,7 +126,13 @@ func (s *DanXiangStore) loadConfigLocked() {
 func (s *DanXiangStore) SaveConfig() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.saveConfigLocked()
+	if s.configPath() == "" {
+		return
+	}
+	_ = fsutil.WithLock("danxiangli-config", func() error {
+		s.saveConfigLocked()
+		return nil
+	})
 }
 
 func (s *DanXiangStore) saveConfigLocked() {
@@ -124,17 +140,24 @@ func (s *DanXiangStore) saveConfigLocked() {
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(s.dataDir, 0755)
-	b, err := json.MarshalIndent(s.cfg, "", "  ")
-	if err != nil {
+	if err := fsutil.AtomicWriteJSON(p, s.cfg, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "danxiangli: save config %s failed: %v\n", p, err)
+	}
+}
+
+func (s *DanXiangStore) updateConfig(fn func(*Config)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configPath() == "" {
+		fn(&s.cfg)
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	if os.WriteFile(tmp, b, 0644) == nil {
-		if os.Rename(tmp, p) != nil {
-			_ = os.Remove(tmp)
-		}
-	}
+	_ = fsutil.WithLock("danxiangli-config", func() error {
+		s.loadConfigLocked()
+		fn(&s.cfg)
+		s.saveConfigLocked()
+		return nil
+	})
 }
 
 func (s *DanXiangStore) Style() string {
@@ -159,17 +182,15 @@ func (s *DanXiangStore) SetStyle(style string) {
 	if style != StyleCard && style != StyleSquareCard {
 		style = StyleFullscreen
 	}
-	s.mu.Lock()
-	s.cfg.Style = style
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Style = style
+	})
 }
 
 func (s *DanXiangStore) SetDither(v bool) {
-	s.mu.Lock()
-	s.cfg.Dither = v
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Dither = v
+	})
 }
 
 func TodayBeijing() time.Time {
@@ -224,7 +245,13 @@ func (s *DanXiangStore) LatestCachedImage() (string, string) {
 
 // EnsureToday checks if today's JPEG is already cached; if not, downloads it from OWSPACE
 // (unless offline, or in 404 cooldown and force==false). Always returns the best available cached path if any.
-func (s *DanXiangStore) EnsureToday(force bool, timeout time.Duration) (path string, dateStr string, statusMsg string, err error) {
+func (s *DanXiangStore) EnsureToday(ctx context.Context, force bool, timeout time.Duration) (path string, dateStr string, statusMsg string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.cacheDir == "" {
+		return "", "", "缓存目录未配置", fmt.Errorf("cache dir not configured")
+	}
 	if timeout <= 0 {
 		timeout = httpTimeout
 	}
@@ -233,7 +260,7 @@ func (s *DanXiangStore) EnsureToday(force bool, timeout time.Duration) (path str
 	today := now.Format("20060102")
 	todayPath := filepath.Join(s.cacheDir, today+".jpg")
 
-	if isValidJPEGFile(todayPath) {
+	if !force && isValidJPEGFile(todayPath) {
 		return todayPath, today, "今日单向历已缓存", nil
 	}
 
@@ -251,30 +278,29 @@ func (s *DanXiangStore) EnsureToday(force bool, timeout time.Duration) (path str
 		return "", "", "当前未连 Wi-Fi，请联网后重试", errOffline
 	}
 
-	dlErr := s.downloadToday(now, today, todayPath, timeout)
+	dlErr := s.downloadToday(ctx, now, today, todayPath, timeout)
 	if dlErr == nil {
-		s.mu.Lock()
-		s.cfg.Cooldown404Date = ""
-		s.cfg.Cooldown404Until = 0
-		s.cfg.LastFetchDate = today
-		s.cfg.LastFetchStatus = "今日已更新 (" + today + ")"
-		s.saveConfigLocked()
-		s.mu.Unlock()
+		s.updateConfig(func(c *Config) {
+			c.Cooldown404Date = ""
+			c.Cooldown404Until = 0
+			c.LastFetchDate = today
+			c.LastFetchStatus = "今日已更新 (" + today + ")"
+		})
 		s.cleanupOldImages(today)
 		return todayPath, today, "今日单向历下载成功", nil
 	}
 
-	s.mu.Lock()
-	if errors.Is(dlErr, errNotFound) {
-		s.cfg.Cooldown404Date = today
-		s.cfg.Cooldown404Until = time.Now().Add(cooldown404).Unix()
-		s.cfg.LastFetchStatus = "今日暂未发布 (404)"
-	} else {
-		s.cfg.LastFetchStatus = "联网更新失败：" + dlErr.Error()
-	}
-	lastStatus := s.cfg.LastFetchStatus
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	var lastStatus string
+	s.updateConfig(func(c *Config) {
+		if errors.Is(dlErr, errNotFound) {
+			c.Cooldown404Date = today
+			c.Cooldown404Until = time.Now().Add(cooldown404).Unix()
+			c.LastFetchStatus = "今日暂未发布 (404)"
+		} else {
+			c.LastFetchStatus = "联网更新失败：" + dlErr.Error()
+		}
+		lastStatus = c.LastFetchStatus
+	})
 
 	if fbPath, fbDate := s.LatestCachedImage(); fbPath != "" {
 		return fbPath, fbDate, lastStatus + "，已回退旧图", dlErr
@@ -282,21 +308,13 @@ func (s *DanXiangStore) EnsureToday(force bool, timeout time.Duration) (path str
 	return "", "", lastStatus, dlErr
 }
 
-func (s *DanXiangStore) downloadToday(now time.Time, dateStr, dstPath string, timeout time.Duration) error {
+func (s *DanXiangStore) downloadToday(ctx context.Context, now time.Time, dateStr, dstPath string, timeout time.Duration) error {
 	if s.cacheDir == "" {
 		return fmt.Errorf("cache dir not configured")
 	}
-	if err := os.MkdirAll(s.cacheDir, 0755); err != nil {
-		return err
-	}
-	url := BuildOWSpaceURL(now)
+	rawURL := BuildOWSpaceURL(now)
 
-	data, err := fetchOWSpaceBytes(url, false, timeout)
-	if err != nil && isCertError(err) {
-		// Old Kindle Linux 4.1.15 root CA bundles may lack modern CAs; fallback only for pinned owspace host.
-		fmt.Fprintf(os.Stderr, "danxiangli: TLS CA verify failed on Kindle (%v), retrying pinned host\n", err)
-		data, err = fetchOWSpaceBytes(url, true, timeout)
-	}
+	data, err := fetchOWSpaceBytes(ctx, rawURL, timeout)
 	if err != nil {
 		return err
 	}
@@ -305,25 +323,27 @@ func (s *DanXiangStore) downloadToday(now time.Time, dateStr, dstPath string, ti
 		return err
 	}
 
-	tmp := fmt.Sprintf("%s.%d.tmp", dstPath, os.Getpid())
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dstPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := fsutil.AtomicWriteFile(dstPath, data, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "danxiangli: write image %s failed: %v\n", dstPath, err)
 		return err
 	}
 	return nil
 }
 
-func fetchOWSpaceBytes(url string, skipVerify bool, timeout time.Duration) ([]byte, error) {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: skipVerify},
+func fetchOWSpaceBytes(ctx context.Context, rawURL string, timeout time.Duration) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	defer tr.CloseIdleConnections()
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, fmt.Errorf("invalid url")
+	}
+	if !strings.EqualFold(parsed.Hostname(), owspaceHost) {
+		return nil, fmt.Errorf("disallowed host: %s", parsed.Hostname())
+	}
 
 	client := &http.Client{
-		Transport: tr,
+		Transport: sharedHTTPTransport,
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 2 {
@@ -335,7 +355,7 @@ func fetchOWSpaceBytes(url string, skipVerify bool, timeout time.Duration) ([]by
 			return nil
 		},
 	}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -365,20 +385,19 @@ func fetchOWSpaceBytes(url string, skipVerify bool, timeout time.Duration) ([]by
 	return data, nil
 }
 
-func isCertError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "x509:") || strings.Contains(msg, "certificate")
-}
-
 func validateJPEGBytes(data []byte) error {
 	if len(data) < minJPEGBytes {
 		return fmt.Errorf("JPEG too small (%d bytes)", len(data))
 	}
-	if data[0] != 0xFF || data[1] != 0xD8 || data[len(data)-2] != 0xFF || data[len(data)-1] != 0xD9 {
-		return fmt.Errorf("invalid JPEG header/trailer")
+	if data[0] != 0xFF || data[1] != 0xD8 {
+		return fmt.Errorf("invalid JPEG header")
+	}
+	tailStart := len(data) - 64
+	if tailStart < 0 {
+		tailStart = 0
+	}
+	if !bytes.Contains(data[tailStart:], []byte{0xFF, 0xD9}) {
+		return fmt.Errorf("invalid JPEG trailer")
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -439,16 +458,17 @@ func (s *DanXiangStore) cleanupOldImages(keepDate string) {
 			continue
 		}
 		name := ent.Name()
-		if (reDateJPG.MatchString(name) && name != keepName) || strings.HasSuffix(name, ".tmp") {
+		if reDateJPG.MatchString(name) && name != keepName {
 			_ = os.Remove(filepath.Join(s.cacheDir, name))
 		}
 	}
+	fsutil.CleanupStaleTmpFiles(s.cacheDir, 5*time.Minute)
 }
 
 // RenderForDaemon ensures today's calendar image (fast-skipping if offline, short timeout if online)
 // and renders it in the configured style (fullscreen or rounded white card).
 func (s *DanXiangStore) RenderForDaemon(w, h int) (*image.Gray, error) {
-	path, _, _, err := s.EnsureToday(false, daemonTimeout)
+	path, _, _, err := s.EnsureToday(context.Background(), false, daemonTimeout)
 	if path == "" {
 		if err != nil {
 			return nil, err

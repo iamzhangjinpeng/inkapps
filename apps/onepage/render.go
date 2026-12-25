@@ -301,20 +301,28 @@ func buildFooterText(meta *OneMeta) string {
 
 func copyGrayAt(dst, src *image.Gray, dstX, dstY int) {
 	sb := src.Bounds()
+	db := dst.Bounds()
 	for y := 0; y < sb.Dy(); y++ {
 		dy := dstY + y
-		if dy < 0 || dy >= dst.Bounds().Dy() {
+		if dy < 0 || dy >= db.Dy() {
 			continue
 		}
+		srcX := sb.Min.X
+		dx := dstX
 		w := sb.Dx()
-		if dstX+w > dst.Bounds().Dx() {
-			w = dst.Bounds().Dx() - dstX
+		if dx < 0 {
+			srcX -= dx
+			w += dx
+			dx = 0
+		}
+		if dx+w > db.Dx() {
+			w = db.Dx() - dx
 		}
 		if w <= 0 {
 			continue
 		}
-		dOff := dst.PixOffset(dstX, dy)
-		sOff := src.PixOffset(sb.Min.X, sb.Min.Y+y)
+		dOff := dst.PixOffset(dx, dy)
+		sOff := src.PixOffset(srcX, sb.Min.Y+y)
 		copy(dst.Pix[dOff:dOff+w], src.Pix[sOff:sOff+w])
 	}
 }

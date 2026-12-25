@@ -30,6 +30,7 @@ type ScreenLayout struct {
 	Canvas       *ui.Canvas
 	MenuRect     image.Rectangle
 	ExitRect     image.Rectangle
+	PanelRect    image.Rectangle
 	SettingsHits []HitRegion
 }
 
@@ -77,7 +78,7 @@ func RenderScreen(
 	drawBottomBar(c, fb, w, h, scale, meta, store.Style(), status)
 
 	if showMenu {
-		layout.SettingsHits = drawSettingsOverlay(c, fb, w, h, scale, store, status, meta, notice)
+		layout.SettingsHits, layout.PanelRect = drawSettingsOverlay(c, fb, w, h, scale, store, status, meta, notice)
 	}
 	return layout
 }
@@ -129,7 +130,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	if status.IsOwnedBy(appID) {
 		stateLabel = "锁屏：已开启"
 	} else if status.Active {
-		stateLabel = fmt.Sprintf("锁屏：%s", status.OwnerName)
+		stateLabel = fmt.Sprintf("锁屏：%s", truncateRunes(status.OwnerName, 10))
 	}
 
 	styleLabel := "满版卡"
@@ -146,6 +147,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	}
 
 	text := fmt.Sprintf("ONE壁纸 %s · %s · %s", dateLabel, styleLabel, stateLabel)
+	text = truncateToWidth(face, text, maxInt(60, barW-scale(24)))
 	tw := ui.MeasureString(face, text)
 	c.DrawText(face, text, barX+(barW-tw)/2, barY+(barH-face.Metrics().Height.Ceil())/2, grayBlack, 1)
 }
@@ -159,7 +161,7 @@ func drawSettingsOverlay(
 	status screensaver.Status,
 	meta *OneMeta,
 	notice string,
-) []HitRegion {
+) ([]HitRegion, image.Rectangle) {
 	panelW := int(float64(w) * 0.84)
 	pad := scale(22)
 	btnH := scale(40)
@@ -303,7 +305,7 @@ func drawSettingsOverlay(
 		})
 	}
 
-	return hits
+	return hits, image.Rect(px, py, px+panelW, py+totalH)
 }
 
 // RenderCoverIcon draws an e-ink-adapted ONE · 一个 app icon cover for "ONE壁纸".
@@ -363,6 +365,14 @@ func RenderCoverIcon(fb *ui.FontBook, w, h int) *ui.Canvas {
 	c.DrawText(subFace, sub, cx-sw/2, subY, subGray, 0)
 
 	return c
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
 }
 
 func mustFace(fb *ui.FontBook, role ui.FontRole, px int) font.Face {

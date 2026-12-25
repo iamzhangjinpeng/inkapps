@@ -40,6 +40,7 @@ type ScreenLayout struct {
 	Canvas       *ui.Canvas
 	MenuRect     image.Rectangle
 	ExitRect     image.Rectangle
+	PanelRect    image.Rectangle
 	SettingsHits []HitRegion
 }
 
@@ -58,7 +59,7 @@ func RenderScreen(
 	notice string,
 ) *ScreenLayout {
 	scale := func(dp int) int {
-		v := int(math.Round(float64(dp) * float64(w) / 480.0))
+		v := int(math.Round(float64(dp) * float64(min(w, h)) / 480.0))
 		if v < 1 && dp > 0 {
 			return 1
 		}
@@ -99,9 +100,9 @@ func RenderScreen(
 
 	switch overlay {
 	case OverlaySettings:
-		layout.SettingsHits = drawSettingsOverlay(c, fb, w, h, scale, store, status, imageCount, notice)
+		layout.SettingsHits, layout.PanelRect = drawSettingsOverlay(c, fb, w, h, scale, store, status, imageCount, notice)
 	case OverlayDirPicker:
-		layout.SettingsHits = drawDirPickerOverlay(c, fb, w, h, scale, store, dirCandidates, dirPage)
+		layout.SettingsHits, layout.PanelRect = drawDirPickerOverlay(c, fb, w, h, scale, store, dirCandidates, dirPage)
 	}
 	return layout
 }
@@ -141,6 +142,7 @@ func drawEmptyCard(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	if pathText == "" {
 		pathText = "/mnt/us/screensavers"
 	}
+	pathText = truncateToWidth(monoFace, pathText, maxInt(40, iw-scale(16)))
 	pw := ui.MeasureString(monoFace, pathText)
 	c.DrawText(monoFace, pathText, ix+(iw-pw)/2, cy+(boxH-monoFace.Metrics().Height.Ceil())/2, grayBlack, 1)
 	cy += boxH + scale(22)
@@ -185,6 +187,7 @@ func drawDecodeErrorCard(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int
 	if nameText == "" || nameText == "." {
 		nameText = "(未知文件)"
 	}
+	nameText = truncateToWidth(monoFace, nameText, maxInt(40, iw-scale(16)))
 	nw := ui.MeasureString(monoFace, nameText)
 	c.DrawText(monoFace, nameText, ix+(iw-nw)/2, cy+(boxH-monoFace.Metrics().Height.Ceil())/2, grayBlack, 1)
 	cy += boxH + scale(22)
@@ -210,7 +213,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	if status.IsOwnedBy(appID) {
 		stateLabel = "锁屏：已开启"
 	} else if status.Active {
-		stateLabel = fmt.Sprintf("锁屏：%s", status.OwnerName)
+		stateLabel = fmt.Sprintf("锁屏：%s", truncateRunes(status.OwnerName, 10))
 	}
 
 	var text string
@@ -220,6 +223,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	} else {
 		text = fmt.Sprintf("0 张图片 · %s · 点右上角设置", stateLabel)
 	}
+	text = truncateToWidth(face, text, maxInt(60, barW-scale(24)))
 	tw := ui.MeasureString(face, text)
 	c.DrawText(face, text, barX+(barW-tw)/2, barY+(barH-face.Metrics().Height.Ceil())/2, grayBlack, 1)
 }
@@ -233,11 +237,12 @@ func drawSettingsOverlay(
 	status screensaver.Status,
 	imageCount int,
 	notice string,
-) []HitRegion {
+) ([]HitRegion, image.Rectangle) {
 	panelW := int(float64(w) * 0.82)
 	pad := scale(22)
 	btnH := scale(40)
 	gap := scale(11)
+	secGap := scale(7)
 	radius := scale(20)
 
 	type rowItem struct {
@@ -307,17 +312,34 @@ func drawSettingsOverlay(
 	statusLines := ui.WrapText(subFace, statusLine, cw)
 	statusH := ui.MeasureWrappedHeight(subFace, statusLines, 1.3)
 
-	totalH := pad + titleFace.Metrics().Height.Ceil() + scale(6) + statusH + scale(14)
-	for _, r := range rows {
-		if r.title != "" {
-			totalH += secFace.Metrics().Height.Ceil() + scale(7)
+	computeTotalH := func() int {
+		th := pad + titleFace.Metrics().Height.Ceil() + scale(6) + statusH + scale(14)
+		for _, r := range rows {
+			if r.title != "" {
+				th += secFace.Metrics().Height.Ceil() + secGap
+			}
+			th += btnH + gap
 		}
-		totalH += btnH + gap
+		th += scale(6) + btnH + pad
+		return th
 	}
-	totalH += scale(6) + btnH + pad
+	totalH := computeTotalH()
+	if totalH > h-scale(24) {
+		pad = scale(14)
+		btnH = scale(32)
+		gap = scale(7)
+		secGap = scale(4)
+		cw = panelW - 2*pad
+		statusLines = ui.WrapText(subFace, statusLine, cw)
+		statusH = ui.MeasureWrappedHeight(subFace, statusLines, 1.3)
+		totalH = computeTotalH()
+	}
 
 	px := (w - panelW) / 2
 	py := (h - totalH) / 2
+	if py < 0 {
+		py = 0
+	}
 
 	c.FillRoundedRect(px, py+scale(6), panelW, totalH, radius, grayShadowDark)
 	c.StrokeRoundedRect(px, py, panelW, totalH, radius, 3, grayBlack, grayWhite)
@@ -338,7 +360,7 @@ func drawSettingsOverlay(
 	for _, r := range rows {
 		if r.title != "" {
 			c.DrawText(secFace, r.title, cx, cy, grayLightMuted, 1)
-			cy += secFace.Metrics().Height.Ceil() + scale(7)
+			cy += secFace.Metrics().Height.Ceil() + secGap
 		}
 		n := len(r.items)
 		colGap := scale(10)
@@ -352,8 +374,9 @@ func drawSettingsOverlay(
 				fg = grayWhite
 			}
 			c.StrokeRoundedRect(bx, cy, colW, btnH, scale(10), 2, grayBlack, fill)
-			tw := ui.MeasureString(btnFace, item.label)
-			c.DrawText(btnFace, item.label, bx+(colW-tw)/2, cy+(btnH-btnFace.Metrics().Height.Ceil())/2, fg, 1)
+			lbl := truncateToWidth(btnFace, item.label, maxInt(30, colW-scale(12)))
+			tw := ui.MeasureString(btnFace, lbl)
+			c.DrawText(btnFace, lbl, bx+(colW-tw)/2, cy+(btnH-btnFace.Metrics().Height.Ceil())/2, fg, 1)
 			hits = append(hits, HitRegion{
 				Action: item.action,
 				Rect:   image.Rect(bx, cy, bx+colW, cy+btnH),
@@ -381,7 +404,7 @@ func drawSettingsOverlay(
 		})
 	}
 
-	return hits
+	return hits, image.Rect(px, py, px+panelW, py+totalH)
 }
 
 const dirsPerPage = 6
@@ -394,7 +417,7 @@ func drawDirPickerOverlay(
 	store *ImageStore,
 	candidates []DirCandidate,
 	page int,
-) []HitRegion {
+) ([]HitRegion, image.Rectangle) {
 	panelW := int(float64(w) * 0.84)
 	pad := scale(22)
 	btnH := scale(42)
@@ -428,9 +451,22 @@ func drawDirPickerOverlay(
 
 	totalH := pad + titleFace.Metrics().Height.Ceil() + scale(6) + subH + scale(14)
 	totalH += len(visible)*(btnH+gap) + scale(6) + btnH + pad
+	if totalH > h-scale(24) {
+		pad = scale(14)
+		btnH = scale(34)
+		gap = scale(7)
+		cw = panelW - 2*pad
+		subLines = ui.WrapText(subFace, subText, cw)
+		subH = ui.MeasureWrappedHeight(subFace, subLines, 1.3)
+		totalH = pad + titleFace.Metrics().Height.Ceil() + scale(6) + subH + scale(14)
+		totalH += len(visible)*(btnH+gap) + scale(6) + btnH + pad
+	}
 
 	px := (w - panelW) / 2
 	py := (h - totalH) / 2
+	if py < 0 {
+		py = 0
+	}
 
 	c.FillRoundedRect(px, py+scale(6), panelW, totalH, radius, grayShadowDark)
 	c.StrokeRoundedRect(px, py, panelW, totalH, radius, 3, grayBlack, grayWhite)
@@ -459,6 +495,7 @@ func drawDirPickerOverlay(
 		}
 		c.StrokeRoundedRect(cx, cy, cw, btnH, scale(10), 2, grayBlack, fill)
 		label := fmt.Sprintf("%s   (%d 张)", truncateRunes(cand.Label, 24), cand.Count)
+		label = truncateToWidth(btnFace, label, maxInt(40, cw-scale(16)))
 		tw := ui.MeasureString(btnFace, label)
 		c.DrawText(btnFace, label, cx+(cw-tw)/2, cy+(btnH-btnFace.Metrics().Height.Ceil())/2, fg, 1)
 		hits = append(hits, HitRegion{
@@ -492,7 +529,7 @@ func drawDirPickerOverlay(
 		})
 	}
 
-	return hits
+	return hits, image.Rect(px, py, px+panelW, py+totalH)
 }
 
 // RenderCoverIcon draws a clean phone-gallery-style icon cover for the Kindle bookshelf.
@@ -637,6 +674,21 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max-1]) + "…"
 }
 
+func truncateToWidth(face font.Face, s string, maxW int) string {
+	if s == "" || maxW <= 0 || ui.MeasureString(face, s) <= maxW {
+		return s
+	}
+	runes := []rune(s)
+	for len(runes) > 1 {
+		runes = runes[:len(runes)-1]
+		cand := string(runes) + "…"
+		if ui.MeasureString(face, cand) <= maxW {
+			return cand
+		}
+	}
+	return "…"
+}
+
 func mustFace(fb *ui.FontBook, role ui.FontRole, px int) font.Face {
 	return ui.MustFace(fb, role, px)
 }
@@ -646,11 +698,4 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
-}
-
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
 }

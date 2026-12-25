@@ -2,57 +2,66 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/hex"
 	"fmt"
 	"html/template"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/lanhttp"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
+
+// validateArtistFn allows offline unit tests to stub iTunes validation.
+var validateArtistFn = ValidateArtistOnITunes
 
 // WebManager runs a temporary local-Wi-Fi HTTP server so the user can add/validate/delete
 // artists using their phone keyboard, then shuts down immediately when closed.
 type WebManager struct {
-	store     *ArtistStore
-	srv       *http.Server
-	url       string
-	port      int
-	fwOpened  bool
-	csrfToken string
-	onChange  func(triggerArtist string)
+	store       *ArtistStore
+	srv         *http.Server
+	url         string
+	host        string
+	port        int
+	fwOpened    bool
+	csrfToken   string
+	pairToken   string
+	validateSem chan struct{}
+	onChange    func(triggerArtist string)
+	onActivity  func()
 }
 
-func generateCSRFToken() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		return hex.EncodeToString(b[:])
+func newWebManager(store *ArtistStore, onChange func(triggerArtist string)) (*WebManager, error) {
+	csrf, err := lanhttp.GenerateToken(16)
+	if err != nil {
+		return nil, err
 	}
-	return fmt.Sprintf("%x", time.Now().UnixNano())
-}
-
-func newWebManager(store *ArtistStore, onChange func(triggerArtist string)) *WebManager {
+	pair, err := lanhttp.GenerateToken(8)
+	if err != nil {
+		return nil, err
+	}
 	return &WebManager{
-		store:     store,
-		csrfToken: generateCSRFToken(),
-		onChange:  onChange,
-	}
+		store:       store,
+		csrfToken:   csrf,
+		pairToken:   pair,
+		validateSem: make(chan struct{}, 2),
+		onChange:    onChange,
+	}, nil
 }
 
 func (wm *WebManager) validCSRF(token string) bool {
-	if wm.csrfToken == "" || len(token) != len(wm.csrfToken) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(wm.csrfToken)) == 1
+	return lanhttp.ConstantTimeEqual(token, wm.csrfToken)
 }
 
 func (wm *WebManager) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
 		wm.renderPage(w, wm.store, r.URL.Query().Get("msg"))
 	})
 	mux.HandleFunc("/add", func(w http.ResponseWriter, r *http.Request) {
@@ -65,12 +74,21 @@ func (wm *WebManager) handler() http.Handler {
 			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
-		name := strings.TrimSpace(r.FormValue("name"))
+		name := sanitizeArtistInput(r.FormValue("name"))
 		if name == "" {
-			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("请输入歌手或乐队名称"), http.StatusSeeOther)
+			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("请输入有效的歌手或乐队名称"), http.StatusSeeOther)
 			return
 		}
-		canonical, count, err := ValidateArtistOnITunes(name, 10*time.Second)
+		select {
+		case wm.validateSem <- struct{}{}:
+			defer func() { <-wm.validateSem }()
+		case <-r.Context().Done():
+			return
+		default:
+			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("正在校验其他歌手，请稍候再试"), http.StatusSeeOther)
+			return
+		}
+		canonical, count, err := validateArtistFn(r.Context(), name, 10*time.Second)
 		if err != nil {
 			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("iTunes 校验失败："+err.Error()), http.StatusSeeOther)
 			return
@@ -99,10 +117,13 @@ func (wm *WebManager) handler() http.Handler {
 		msg := "已删除"
 		name := strings.TrimSpace(r.FormValue("name"))
 		if name != "" {
-			_ = wm.store.RemoveArtist(name)
-			msg = fmt.Sprintf("已删除「%s」", name)
-			if wm.onChange != nil {
-				wm.onChange("")
+			if err := wm.store.RemoveArtist(name); err != nil {
+				msg = "删除失败：" + err.Error()
+			} else {
+				msg = fmt.Sprintf("已删除「%s」", name)
+				if wm.onChange != nil {
+					wm.onChange("")
+				}
 			}
 		}
 		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper(msg), http.StatusSeeOther)
@@ -123,26 +144,58 @@ func (wm *WebManager) handler() http.Handler {
 		}
 		http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("已通知 Kindle 生成壁纸"), http.StatusSeeOther)
 	})
-	return mux
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lanhttp.SetSecurityHeaders(w)
+		switch r.URL.Path {
+		case "/", "/add", "/del", "/draw":
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if !lanhttp.SameOrigin(r, wm.host) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		ok, setCookieRedirect := lanhttp.CheckPairAuth(w, r, wm.pairToken)
+		if !ok {
+			http.Error(w, "请使用 Kindle 屏幕上的二维码重新扫码访问", http.StatusUnauthorized)
+			return
+		}
+		if wm.onActivity != nil {
+			wm.onActivity()
+		}
+		if setCookieRedirect {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
-func StartWebManager(store *ArtistStore, onChange func(triggerArtist string)) (*WebManager, error) {
+func StartWebManager(store *ArtistStore, onChange func(triggerArtist string), onActivity func()) (*WebManager, error) {
 	ip := screensaver.LocalIPv4()
 	if ip == "" {
 		return nil, fmt.Errorf("未检测到局域网 Wi-Fi IP，请先连接 Wi-Fi")
 	}
 
-	ln, err := net.Listen("tcp", ":8899")
+	wm, err := newWebManager(store, onChange)
 	if err != nil {
-		ln, err = net.Listen("tcp", ":0")
+		return nil, fmt.Errorf("初始化安全令牌失败: %w", err)
+	}
+	wm.onActivity = onActivity
+
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "8899"))
+	if err != nil {
+		ln, err = net.Listen("tcp", net.JoinHostPort(ip, "0"))
 		if err != nil {
 			return nil, fmt.Errorf("启动局域网服务失败: %w", err)
 		}
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	wm := newWebManager(store, onChange)
-	wm.url = fmt.Sprintf("http://%s:%d", ip, port)
+	wm.host = net.JoinHostPort(ip, strconv.Itoa(port))
+	wm.url = fmt.Sprintf("http://%s/?%s=%s", wm.host, lanhttp.PairQueryParam, wm.pairToken)
 	wm.port = port
 	wm.fwOpened = screensaver.OpenFirewallPort(port)
 
@@ -172,7 +225,9 @@ func (wm *WebManager) Close() {
 	if wm.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		_ = wm.srv.Shutdown(ctx)
+		if err := wm.srv.Shutdown(ctx); err != nil {
+			_ = wm.srv.Close()
+		}
 	}
 	if wm.fwOpened {
 		screensaver.CloseFirewallPort(wm.port)

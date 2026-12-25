@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
@@ -18,7 +20,10 @@ func TestArtistMatchScore(t *testing.T) {
 		{"赵雷", "赵雷", 100, 100},
 		{"周杰伦", "Jay Chou (周杰伦)", 90, 90},
 		{"痛仰", "痛仰乐队", 90, 90},
+		{"痛仰乐队", "痛仰", 90, 90},
 		{"旅行团", "旅行团乐队", 90, 90},
+		{"旅行团乐队", "旅行团", 90, 90},
+		{"旅行团乐队", "旅行团 & 房东的猫", 72, 75},
 		{"周杰伦", "周杰伦 & 费玉清", 75, 75},
 		{"Coldplay", "Coldplay", 100, 100},
 		{"不存在的乐队", "周杰伦", 0, 0},
@@ -74,11 +79,42 @@ func TestCleanTrackTitle(t *testing.T) {
 		"Love Song of the 80s)":        "Love Song of the 80s",
 		"山丘 - Single Version":          "山丘",
 		"杀死那个石家庄人 (Remastered (2020))": "杀死那个石家庄人",
+		"(Untitled)":                   "(Untitled)",
+		"  [Intro]  ":                  "[Intro]",
 	}
 	for in, want := range cases {
 		if got := cleanTrackTitle(in); got != want {
 			t.Errorf("cleanTrackTitle(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestParseLyricLinesBOMAndCreditFiltering(t *testing.T) {
+	lrc := "\xef\xbb\xbf[ti:吉他之歌]\n" +
+		"[00:01.00]作词：李宗盛\n" +
+		"[00:02.00]木吉他：张三\n" +
+		"[00:03.00]吉他 李四\n" +
+		"[00:04.00]lyricist: bob\n" +
+		"[00:05.00]Arranged by Alice\n" +
+		"[00:10.00]背着我的吉他去流浪\n" +
+		"[00:15.00]风吹过鼓手沉默的广场\n"
+
+	lines := parseLyricLines(lrc)
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 non-credit lyric lines, got %d: %+v", len(lines), lines)
+	}
+	if lines[0].text != "背着我的吉他去流浪" {
+		t.Errorf("expected lyric line with '吉他' preserved, got %q", lines[0].text)
+	}
+	if lines[1].text != "风吹过鼓手沉默的广场" {
+		t.Errorf("expected lyric line with '鼓手' preserved, got %q", lines[1].text)
+	}
+}
+
+func TestEnsureWallpaperEmptyCacheDir(t *testing.T) {
+	store := NewArtistStore("")
+	if _, _, _, err := store.EnsureWallpaper(context.Background(), false, "", time.Second); err == nil {
+		t.Errorf("expected error for empty cacheDir")
 	}
 }
 

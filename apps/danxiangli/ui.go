@@ -30,6 +30,7 @@ type ScreenLayout struct {
 	Canvas       *ui.Canvas
 	MenuRect     image.Rectangle
 	ExitRect     image.Rectangle
+	PanelRect    image.Rectangle
 	SettingsHits []HitRegion
 }
 
@@ -77,7 +78,7 @@ func RenderScreen(
 	drawBottomBar(c, fb, w, h, scale, imgDate, store.Style(), status)
 
 	if showMenu {
-		layout.SettingsHits = drawSettingsOverlay(c, fb, w, h, scale, store, status, imgDate, notice)
+		layout.SettingsHits, layout.PanelRect = drawSettingsOverlay(c, fb, w, h, scale, store, status, imgDate, notice)
 	}
 	return layout
 }
@@ -129,7 +130,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	if status.IsOwnedBy(appID) {
 		stateLabel = "锁屏：已开启"
 	} else if status.Active {
-		stateLabel = fmt.Sprintf("锁屏：%s", status.OwnerName)
+		stateLabel = fmt.Sprintf("锁屏：%s", truncateRunes(status.OwnerName, 10))
 	}
 	styleLabel := "全屏"
 	switch style {
@@ -145,6 +146,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	}
 
 	text := fmt.Sprintf("单向历 %s · %s · %s", dateLabel, styleLabel, stateLabel)
+	text = truncateToWidth(face, text, maxInt(60, barW-scale(24)))
 	tw := ui.MeasureString(face, text)
 	c.DrawText(face, text, barX+(barW-tw)/2, barY+(barH-face.Metrics().Height.Ceil())/2, grayBlack, 1)
 }
@@ -158,7 +160,7 @@ func drawSettingsOverlay(
 	status screensaver.Status,
 	imgDate string,
 	notice string,
-) []HitRegion {
+) ([]HitRegion, image.Rectangle) {
 	panelW := int(float64(w) * 0.82)
 	pad := scale(22)
 	btnH := scale(40)
@@ -295,7 +297,7 @@ func drawSettingsOverlay(
 		})
 	}
 
-	return hits
+	return hits, image.Rect(px, py, px+panelW, py+totalH)
 }
 
 // RenderCoverIcon draws an e-ink-adapted official OWSPACE app icon cover for "单向历".
@@ -369,6 +371,29 @@ func copyGray(dst, src *image.Gray) {
 		sOff := src.PixOffset(b.Min.X, y)
 		copy(dst.Pix[dOff:dOff+b.Dx()], src.Pix[sOff:sOff+b.Dx()])
 	}
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func truncateToWidth(face font.Face, s string, maxW int) string {
+	if s == "" || maxW <= 0 || ui.MeasureString(face, s) <= maxW {
+		return s
+	}
+	runes := []rune(s)
+	for len(runes) > 1 {
+		runes = runes[:len(runes)-1]
+		cand := string(runes) + "…"
+		if ui.MeasureString(face, cand) <= maxW {
+			return cand
+		}
+	}
+	return "…"
 }
 
 func mustFace(fb *ui.FontBook, role ui.FontRole, px int) font.Face {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"image"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -40,7 +42,7 @@ func main() {
 	if *daemonMode {
 		// Load fonts on-demand per sleep draw so the idle daemon stays at ~4MB RAM on KPW4.
 		renderForDaemon := func(w, h int) (*image.Gray, error) {
-			imgPath, meta, _, err := store.EnsureWallpaper(false, "", daemonTimeout)
+			imgPath, meta, _, err := store.EnsureWallpaper(context.Background(), false, "", daemonTimeout)
 			if imgPath == "" {
 				if err != nil {
 					return nil, err
@@ -64,6 +66,9 @@ func main() {
 		}
 		return
 	}
+
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(64 << 20)
 
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
@@ -126,8 +131,14 @@ func main() {
 	curPath, curMeta = store.LatestCached()
 	loadPreview(curPath, curMeta)
 
+	appCtx, appCancel := context.WithCancel(context.Background())
+	defer appCancel()
+
 	overlay := OverlayNone
 	fetching := false
+	fetchingForce := false
+	pendingForceFetch := false
+	pendingDrawArtist := ""
 	pendingEnable := false
 	var webMgr *WebManager
 	defer func() {
@@ -143,15 +154,26 @@ func main() {
 	}
 	fetchCh := make(chan fetchResult, 1)
 	webEventCh := make(chan string, 4)
+	webActivityCh := make(chan struct{}, 1)
 
 	startAsyncFetch := func(force bool, specificArtist string) {
 		if fetching {
+			if specificArtist != "" {
+				pendingDrawArtist = specificArtist
+				pendingForceFetch = true
+			} else if force && !fetchingForce {
+				pendingForceFetch = true
+			}
 			return
 		}
 		fetching = true
+		fetchingForce = force
 		go func() {
-			p, m, msg, _ := store.EnsureWallpaper(force, specificArtist, httpTimeout)
-			fetchCh <- fetchResult{path: p, meta: m, msg: msg}
+			p, m, msg, _ := store.EnsureWallpaper(appCtx, force, specificArtist, httpTimeout)
+			select {
+			case fetchCh <- fetchResult{path: p, meta: m, msg: msg}:
+			case <-appCtx.Done():
+			}
 		}()
 	}
 
@@ -223,15 +245,24 @@ drainInit:
 		case <-idleCh:
 			fmt.Fprintln(os.Stderr, "artistwallpaper: idle timeout reached, exiting UI")
 			return
+		case <-webActivityCh:
+			resetIdle()
 		case triggerArtist := <-webEventCh:
 			resetIdle()
-			if triggerArtist != "" && !fetching {
-				notice = fmt.Sprintf("正在为「%s」生成壁纸...", triggerArtist)
-				startAsyncFetch(true, triggerArtist)
+			if triggerArtist != "" {
+				if fetching {
+					pendingDrawArtist = triggerArtist
+					pendingForceFetch = true
+					notice = fmt.Sprintf("正在生成中，完成后将为「%s」生成壁纸...", triggerArtist)
+				} else {
+					notice = fmt.Sprintf("正在为「%s」生成壁纸...", triggerArtist)
+					startAsyncFetch(true, triggerArtist)
+				}
 			}
 			layout = redraw(false)
 		case res := <-fetchCh:
 			fetching = false
+			fetchingForce = false
 			changed := false
 			notice = res.msg
 			if res.path != "" {
@@ -239,7 +270,17 @@ drainInit:
 				loadPreview(curPath, curMeta)
 				changed = true
 			}
-			if pendingEnable && curPath != "" {
+			if pendingDrawArtist != "" || pendingForceFetch {
+				nextArtist := pendingDrawArtist
+				pendingDrawArtist = ""
+				pendingForceFetch = false
+				if nextArtist != "" {
+					notice = fmt.Sprintf("正在为「%s」生成壁纸...", nextArtist)
+				} else {
+					notice = "正在抽取歌手、专辑封面与歌词..."
+				}
+				startAsyncFetch(true, nextArtist)
+			} else if pendingEnable && curPath != "" {
 				pendingEnable = false
 				if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 					notice = err.Error()
@@ -282,6 +323,7 @@ drainInit:
 								notice = "已开启摇滚封面，按电源键锁屏即可生效"
 							}
 						case "ss:disable":
+							pendingEnable = false
 							if err := screensaver.Disable(""); err != nil {
 								notice = "恢复原生屏保失败：" + err.Error()
 							} else {
@@ -310,6 +352,9 @@ drainInit:
 							loadPreview(curPath, curMeta)
 						case "fetch_new":
 							if fetching {
+								if !fetchingForce {
+									pendingForceFetch = true
+								}
 								notice = "正在生成中，请稍候..."
 							} else {
 								notice = "正在抽取歌手、专辑封面与歌词..."
@@ -323,6 +368,11 @@ drainInit:
 							wm, err := StartWebManager(store, func(artist string) {
 								select {
 								case webEventCh <- artist:
+								default:
+								}
+							}, func() {
+								select {
+								case webActivityCh <- struct{}{}:
 								default:
 								}
 							})
@@ -341,6 +391,7 @@ drainInit:
 						case "close_menu":
 							overlay = OverlayNone
 						case "exit":
+							pendingEnable = false
 							return
 						}
 						layout = redraw(overlay == OverlayNone)

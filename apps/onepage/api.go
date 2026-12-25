@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/tls"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +18,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
+	"github.com/iamzhangjinpeng/inkapps/pkg/netutil"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
 
@@ -49,13 +53,14 @@ const (
 )
 
 var (
-	beijingLoc  = time.FixedZone("CST", 8*3600)
-	reDateJPG   = regexp.MustCompile(`^\d{8}\.jpg$`)
-	reVolNum    = regexp.MustCompile(`VOL\.(\d+)`)
-	reISODate   = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})`)
-	reByline    = regexp.MustCompile(`(?s)^(.*?)\s+by\s+(.+)$`)
-	errNotFound = errors.New("今日 ONE 图文尚未发布")
-	errOffline  = errors.New("未连接 Wi-Fi")
+	beijingLoc          = time.FixedZone("CST", 8*3600)
+	reDateJPG           = regexp.MustCompile(`^\d{8}\.jpg$`)
+	reVolNum            = regexp.MustCompile(`VOL\.(\d+)`)
+	reISODate           = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})`)
+	reByline            = regexp.MustCompile(`(?s)^(.*)\s+by\s+(.+)$`)
+	errNotFound         = errors.New("今日 ONE 图文尚未发布")
+	errOffline          = errors.New("未连接 Wi-Fi")
+	sharedHTTPTransport = netutil.NewSharedTransport()
 )
 
 type OneMeta struct {
@@ -115,6 +120,16 @@ func (s *OneStore) configPath() string {
 func (s *OneStore) LoadConfig() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.configPath() == "" {
+		return
+	}
+	_ = fsutil.WithLock("onepage-config", func() error {
+		s.loadConfigLocked()
+		return nil
+	})
+}
+
+func (s *OneStore) loadConfigLocked() {
 	p := s.configPath()
 	if p == "" {
 		return
@@ -123,7 +138,7 @@ func (s *OneStore) LoadConfig() {
 	if err != nil {
 		return
 	}
-	var c Config
+	c := s.cfg
 	if err := json.Unmarshal(b, &c); err != nil {
 		return
 	}
@@ -144,17 +159,24 @@ func (s *OneStore) saveConfigLocked() {
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(s.dataDir, 0755)
-	b, err := json.MarshalIndent(s.cfg, "", "  ")
-	if err != nil {
+	if err := fsutil.AtomicWriteJSON(p, s.cfg, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "onepage: save config %s failed: %v\n", p, err)
+	}
+}
+
+func (s *OneStore) updateConfig(fn func(*Config)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configPath() == "" {
+		fn(&s.cfg)
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	if os.WriteFile(tmp, b, 0644) == nil {
-		if os.Rename(tmp, p) != nil {
-			_ = os.Remove(tmp)
-		}
-	}
+	_ = fsutil.WithLock("onepage-config", func() error {
+		s.loadConfigLocked()
+		fn(&s.cfg)
+		s.saveConfigLocked()
+		return nil
+	})
 }
 
 func (s *OneStore) Style() string {
@@ -182,30 +204,27 @@ func (s *OneStore) SetCorner(v string) {
 	if v != CornerSquare {
 		v = CornerRound
 	}
-	s.mu.Lock()
-	s.cfg.Corner = v
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Corner = v
+	})
 }
 
 func (s *OneStore) SetStyle(v string) {
 	if v != StyleFullscreen && v != StyleCard && v != StylePoster {
 		v = StylePoster
 	}
-	s.mu.Lock()
-	s.cfg.Style = v
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Style = v
+	})
 }
 
 func (s *OneStore) SetContrast(v string) {
 	if v != ContrastClassic {
 		v = ContrastHigh
 	}
-	s.mu.Lock()
-	s.cfg.Contrast = v
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Contrast = v
+	})
 }
 
 func TodayDateStr() string {
@@ -257,8 +276,23 @@ func loadMetaFile(path, fallbackDate string) *OneMeta {
 	return &OneMeta{Date: fallbackDate, Category: "摄影"}
 }
 
+func hasValidMetaFile(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var m OneMeta
+	return json.Unmarshal(b, &m) == nil && m.Date != "" && strings.TrimSpace(m.Quote) != ""
+}
+
 // EnsureToday ensures today's ONE photo + metadata are cached, falling back to latest cache when offline.
-func (s *OneStore) EnsureToday(force bool, timeout time.Duration) (imgPath string, meta *OneMeta, statusMsg string, err error) {
+func (s *OneStore) EnsureToday(ctx context.Context, force bool, timeout time.Duration) (imgPath string, meta *OneMeta, statusMsg string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.cacheDir == "" {
+		return "", nil, "缓存目录未配置", fmt.Errorf("cache dir not configured")
+	}
 	if timeout <= 0 {
 		timeout = httpTimeout
 	}
@@ -267,7 +301,7 @@ func (s *OneStore) EnsureToday(force bool, timeout time.Duration) (imgPath strin
 	todayImg := filepath.Join(s.cacheDir, today+".jpg")
 	todayMeta := filepath.Join(s.cacheDir, today+".json")
 
-	if isValidJPEGFile(todayImg) {
+	if !force && isValidJPEGFile(todayImg) && hasValidMetaFile(todayMeta) {
 		return todayImg, loadMetaFile(todayMeta, today), "今日 ONE壁纸已缓存", nil
 	}
 
@@ -285,52 +319,40 @@ func (s *OneStore) EnsureToday(force bool, timeout time.Duration) (imgPath strin
 		return "", nil, "当前未连 Wi-Fi，请联网后重试", errOffline
 	}
 
-	fetchedMeta, imgBytes, dlErr := fetchOneForDate(today, timeout)
+	fetchedMeta, imgBytes, dlErr := fetchOneForDate(ctx, today, timeout)
 	if dlErr == nil {
-		if mkErr := os.MkdirAll(s.cacheDir, 0755); mkErr != nil {
-			return "", nil, "创建缓存目录失败", mkErr
-		}
 		// Write metadata before image so concurrent daemon draws never pair a new photo with stale text.
-		if mb, mErr := json.MarshalIndent(fetchedMeta, "", "  "); mErr == nil {
-			tmpMeta := fmt.Sprintf("%s.%d.tmp", todayMeta, os.Getpid())
-			if os.WriteFile(tmpMeta, mb, 0644) == nil {
-				if os.Rename(tmpMeta, todayMeta) != nil {
-					_ = os.Remove(tmpMeta)
-				}
-			}
+		if mErr := fsutil.AtomicWriteJSON(todayMeta, fetchedMeta, 0644); mErr != nil {
+			fmt.Fprintf(os.Stderr, "onepage: write metadata %s failed: %v\n", todayMeta, mErr)
+			return "", nil, "写入元数据失败", mErr
 		}
-		tmpImg := fmt.Sprintf("%s.%d.tmp", todayImg, os.Getpid())
-		if wErr := os.WriteFile(tmpImg, imgBytes, 0644); wErr != nil {
+		if wErr := fsutil.AtomicWriteFile(todayImg, imgBytes, 0644); wErr != nil {
+			fmt.Fprintf(os.Stderr, "onepage: write image %s failed: %v\n", todayImg, wErr)
 			return "", nil, "写入图片失败", wErr
 		}
-		if rErr := os.Rename(tmpImg, todayImg); rErr != nil {
-			_ = os.Remove(tmpImg)
-			return "", nil, "保存图片失败", rErr
-		}
 
-		s.mu.Lock()
-		s.cfg.Cooldown404Date = ""
-		s.cfg.Cooldown404Until = 0
-		s.cfg.LastFetchDate = today
-		s.cfg.LastFetchStatus = "今日已更新 (" + today + ")"
-		s.saveConfigLocked()
-		s.mu.Unlock()
+		s.updateConfig(func(c *Config) {
+			c.Cooldown404Date = ""
+			c.Cooldown404Until = 0
+			c.LastFetchDate = today
+			c.LastFetchStatus = "今日已更新 (" + today + ")"
+		})
 
 		s.cleanupOldCache(today)
 		return todayImg, fetchedMeta, "今日 ONE壁纸更新成功", nil
 	}
 
-	s.mu.Lock()
-	if errors.Is(dlErr, errNotFound) {
-		s.cfg.Cooldown404Date = today
-		s.cfg.Cooldown404Until = time.Now().Add(cooldown404).Unix()
-		s.cfg.LastFetchStatus = "今日 ONE 图文暂未发布"
-	} else {
-		s.cfg.LastFetchStatus = "联网更新失败：" + dlErr.Error()
-	}
-	lastStatus := s.cfg.LastFetchStatus
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	var lastStatus string
+	s.updateConfig(func(c *Config) {
+		if errors.Is(dlErr, errNotFound) {
+			c.Cooldown404Date = today
+			c.Cooldown404Until = time.Now().Add(cooldown404).Unix()
+			c.LastFetchStatus = "今日 ONE 图文暂未发布"
+		} else {
+			c.LastFetchStatus = "联网更新失败：" + dlErr.Error()
+		}
+		lastStatus = c.LastFetchStatus
+	})
 
 	if p, m := s.LatestCached(); p != "" {
 		return p, m, lastStatus + "，已回退旧图", dlErr
@@ -356,17 +378,21 @@ func (s *OneStore) cleanupOldCache(keepDate string) {
 		if name == keepJPG || name == keepJSON {
 			continue
 		}
-		if reDateJPG.MatchString(name) || strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".tmp") {
+		if reDateJPG.MatchString(name) || strings.HasSuffix(name, ".json") {
 			_ = os.Remove(filepath.Join(s.cacheDir, name))
 		}
 	}
+	fsutil.CleanupStaleTmpFiles(s.cacheDir, 5*time.Minute)
 }
 
-func fetchOneForDate(dateStr string, timeout time.Duration) (*OneMeta, []byte, error) {
+func fetchOneForDate(ctx context.Context, dateStr string, timeout time.Duration) (*OneMeta, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
 
 	// 1. Fetch idlist (pinned to v3.wufazhuce.com to block captive-portal redirects)
-	idListBytes, err := httpGetLimited(oneV3Base+"/api/hp/idlist/0"+oneV3QS, oneV3Host, maxJSONBytes, time.Until(deadline))
+	idListBytes, err := httpGetLimited(ctx, oneV3Base+"/api/hp/idlist/0"+oneV3QS, oneV3Host, maxJSONBytes, time.Until(deadline))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -387,12 +413,15 @@ func fetchOneForDate(dateStr string, timeout time.Duration) (*OneMeta, []byte, e
 	notPublished := false
 	var lastErr error
 	for i := 0; i < limit; i++ {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
 		rem := time.Until(deadline)
 		if rem <= 500*time.Millisecond {
 			return nil, nil, fmt.Errorf("请求超时")
 		}
 		detailURL := fmt.Sprintf("%s/api/hp/detail/%s%s", oneV3Base, url.PathEscape(idResp.Data[i]), oneV3QS)
-		b, err := httpGetLimited(detailURL, oneV3Host, maxJSONBytes, rem)
+		b, err := httpGetLimited(ctx, detailURL, oneV3Host, maxJSONBytes, rem)
 		if err != nil {
 			lastErr = err
 			continue
@@ -430,11 +459,14 @@ func fetchOneForDate(dateStr string, timeout time.Duration) (*OneMeta, []byte, e
 	}
 
 	// 3. Download thumbnail image strictly from image.wufazhuce.com
-	rem := time.Until(deadline)
-	if rem < 2*time.Second {
-		rem = 2 * time.Second
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
 	}
-	imgBytes, err := httpGetLimited(matched.ImageURL, oneImageHost, maxImageBytes, rem)
+	rem := time.Until(deadline)
+	if rem <= 200*time.Millisecond {
+		return nil, nil, fmt.Errorf("请求超时")
+	}
+	imgBytes, err := httpGetLimited(ctx, matched.ImageURL, oneImageHost, maxImageBytes, rem)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -469,17 +501,21 @@ func parseOneDetail(data map[string]any) (*OneMeta, error) {
 	}
 
 	content := getStr("hp_content")
+	author := getStr("text_author_name")
 	quote := content
 	byline := ""
 	if bm := reByline.FindStringSubmatch(content); len(bm) == 3 {
-		quote = cleanString(bm[1])
-		byline = cleanString(bm[2])
+		qPart := cleanString(bm[1])
+		bPart := cleanString(bm[2])
+		if qPart != "" && bPart != "" && ((author != "" && strings.EqualFold(bPart, author)) || looksLikeByline(qPart, bPart)) {
+			quote = qPart
+			byline = bPart
+		}
 	}
 	if quote == "" {
 		return nil, fmt.Errorf("empty quote")
 	}
 
-	author := getStr("text_author_name")
 	if author == "" {
 		author = byline
 	}
@@ -519,6 +555,52 @@ func parseOneDetail(data map[string]any) (*OneMeta, error) {
 	}, nil
 }
 
+func looksLikeByline(quotePart, byline string) bool {
+	if quotePart == "" || byline == "" {
+		return false
+	}
+	if utf8.RuneCountInString(byline) > 24 {
+		return false
+	}
+	if strings.ContainsAny(byline, ".,?!。，？！;；:\n") {
+		return false
+	}
+	lower := strings.ToLower(byline)
+	for _, bad := range []string{
+		"the ", "a ", "an ", "my ", "your ", "our ", "his ", "her ", "their ",
+		"this ", "that ", "all ", "one ", "me", "you", "us", "him", "them",
+		"myself", "yourself", "himself", "herself", "itself", "side", "step",
+		"day", "night", "heart", "hand", "chance", "mistake", "accident", "far", "now", "then",
+	} {
+		if lower == bad || strings.HasPrefix(lower, bad) {
+			return false
+		}
+	}
+	isASCIIQuote := true
+	for i := 0; i < len(quotePart); i++ {
+		if quotePart[i] >= 128 {
+			isASCIIQuote = false
+			break
+		}
+	}
+	if isASCIIQuote {
+		// For English prose like "Walking by the sea", only split on "by <Author>"
+		// when the quote ends with sentence/quote punctuation and the trailing author looks like a name.
+		lastRune, _ := utf8.DecodeLastRuneInString(quotePart)
+		if !strings.ContainsRune(".!?\"'”’…—-", lastRune) {
+			return false
+		}
+		firstRune, _ := utf8.DecodeRuneInString(byline)
+		if firstRune < 128 && !unicode.IsUpper(firstRune) {
+			return false
+		}
+		if len(strings.Fields(byline)) > 4 {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeImageURL(raw string, width int) (string, error) {
 	if raw == "" {
 		return "", fmt.Errorf("empty image url")
@@ -542,58 +624,56 @@ func normalizeImageURL(raw string, width int) (string, error) {
 	return base, nil
 }
 
-func httpGetLimited(rawURL, pinnedHost string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+func httpGetLimited(ctx context.Context, rawURL, pinnedHost string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout <= 0 {
 		return nil, fmt.Errorf("request deadline exceeded")
 	}
-	doReq := func(skipVerify bool) ([]byte, error) {
-		tr := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: skipVerify},
-		}
-		defer tr.CloseIdleConnections()
-
-		client := &http.Client{
-			Transport: tr,
-			Timeout:   timeout,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 2 {
-					return fmt.Errorf("too many redirects")
-				}
-				if pinnedHost != "" && !strings.EqualFold(req.URL.Hostname(), pinnedHost) {
-					return fmt.Errorf("blocked redirect to %s", req.URL.Hostname())
-				}
-				return nil
-			},
-		}
-		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; inkapps-onepage/1.0)")
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > maxBytes {
-			return nil, fmt.Errorf("response exceeds size limit")
-		}
-		return data, nil
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, fmt.Errorf("invalid url")
+	}
+	if pinnedHost != "" && !strings.EqualFold(parsed.Hostname(), pinnedHost) {
+		return nil, fmt.Errorf("disallowed host: %s", parsed.Hostname())
 	}
 
-	data, err := doReq(false)
-	if err != nil && pinnedHost != "" && (strings.Contains(err.Error(), "x509:") || strings.Contains(err.Error(), "certificate")) {
-		data, err = doReq(true)
+	client := &http.Client{
+		Transport: sharedHTTPTransport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 2 {
+				return fmt.Errorf("too many redirects")
+			}
+			if pinnedHost != "" && !strings.EqualFold(req.URL.Hostname(), pinnedHost) {
+				return fmt.Errorf("blocked redirect to %s", req.URL.Hostname())
+			}
+			return nil
+		},
 	}
-	return data, err
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; inkapps-onepage/1.0)")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response exceeds size limit")
+	}
+	return data, nil
 }
 
 func cleanString(s string) string {
@@ -612,8 +692,15 @@ func validateJPEGBytes(data []byte) error {
 	if len(data) < minImageBytes {
 		return fmt.Errorf("image too small (%d bytes)", len(data))
 	}
-	if data[0] != 0xFF || data[1] != 0xD8 || data[len(data)-2] != 0xFF || data[len(data)-1] != 0xD9 {
-		return fmt.Errorf("invalid JPEG markers")
+	if data[0] != 0xFF || data[1] != 0xD8 {
+		return fmt.Errorf("invalid JPEG header")
+	}
+	tailStart := len(data) - 64
+	if tailStart < 0 {
+		tailStart = 0
+	}
+	if !bytes.Contains(data[tailStart:], []byte{0xFF, 0xD9}) {
+		return fmt.Errorf("invalid JPEG trailer")
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {

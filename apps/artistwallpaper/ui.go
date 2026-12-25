@@ -140,7 +140,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	if status.IsOwnedBy(appID) {
 		stateLabel = "锁屏：已开启"
 	} else if status.Active {
-		stateLabel = fmt.Sprintf("锁屏：%s", status.OwnerName)
+		stateLabel = fmt.Sprintf("锁屏：%s", truncateRunes(status.OwnerName, 10))
 	}
 
 	styleLabel := "白底卡"
@@ -157,6 +157,7 @@ func drawBottomBar(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int,
 	}
 
 	text := fmt.Sprintf("%s · %s · %s", truncateRunes(info, 18), styleLabel, stateLabel)
+	text = truncateToWidth(face, text, maxInt(60, barW-scale(24)))
 	tw := ui.MeasureString(face, text)
 	c.DrawText(face, text, barX+(barW-tw)/2, barY+(barH-face.Metrics().Height.Ceil())/2, grayBlack, 1)
 }
@@ -358,19 +359,33 @@ func drawWebOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, scale func(int) int
 	// Crisp QR code with border
 	qrX := cx + (cw-qrBoxSz)/2
 	c.StrokeRoundedRect(qrX-4, cy-4, qrBoxSz+8, qrBoxSz+8, scale(8), 2, grayLightBorder, grayWhite)
-	c.DrawQRCode(webURL, qrX, cy, qrBoxSz)
+	if !c.DrawQRCode(webURL, qrX, cy, qrBoxSz) {
+		errLines := ui.WrapText(bodyFace, "二维码生成失败\n请手动输入下方网址", maxInt(60, qrBoxSz-scale(16)))
+		eh := ui.MeasureWrappedHeight(bodyFace, errLines, 1.35)
+		c.DrawWrappedText(bodyFace, errLines, qrX+scale(8), cy+maxInt(0, (qrBoxSz-eh)/2), 1.35, grayLightMuted, 0)
+	}
 	cy += qrBoxSz + scale(12)
 
 	c.StrokeRoundedRect(cx, cy, cw, urlBoxH, scale(10), 2, grayBlack, grayBackdrop)
-	uw := ui.MeasureString(urlFace, webURL)
-	c.DrawText(urlFace, webURL, cx+(cw-uw)/2, cy+(urlBoxH-urlFace.Metrics().Height.Ceil())/2, grayBlack, 2)
+	urlMaxW := maxInt(60, cw-scale(16))
+	fitURLFace := urlFace
+	for _, dp := range []int{15, 13, 12, 10} {
+		f := ui.MustFace(fb, ui.FontSans, scale(dp))
+		fitURLFace = f
+		if ui.MeasureString(f, webURL) <= urlMaxW {
+			break
+		}
+	}
+	displayURL := truncateToWidth(fitURLFace, webURL, urlMaxW)
+	uw := ui.MeasureString(fitURLFace, displayURL)
+	c.DrawText(fitURLFace, displayURL, cx+(cw-uw)/2, cy+(urlBoxH-fitURLFace.Metrics().Height.Ceil())/2, grayBlack, 1)
 	cy += urlBoxH + scale(12)
 
 	tipColor := grayLightMuted
 	if notice != "" {
 		tipColor = grayBlack
 	}
-	c.DrawText(bodyFace, truncateRunes(tip, 36), cx, cy, tipColor, 0)
+	c.DrawText(bodyFace, truncateToWidth(bodyFace, tip, cw), cx, cy, tipColor, 0)
 	cy += bodyFace.Metrics().Height.Ceil() + scale(18)
 
 	c.StrokeRoundedRect(cx, cy, cw, btnH, scale(10), 2, grayBlack, grayBlack)

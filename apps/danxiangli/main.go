@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"image"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -43,6 +45,9 @@ func main() {
 		}
 		return
 	}
+
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(64 << 20)
 
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
@@ -105,24 +110,37 @@ func main() {
 	curPath, curDate = store.LatestCachedImage()
 	loadPreview(curPath)
 
+	appCtx, appCancel := context.WithCancel(context.Background())
+	defer appCancel()
+
 	showMenu := false
 	fetching := false
+	fetchingForce := false
+	pendingForceFetch := false
 	pendingEnable := false
 	type fetchResult struct {
 		path string
 		date string
 		msg  string
+		err  error
 	}
 	fetchCh := make(chan fetchResult, 1)
 
 	startAsyncFetch := func(force bool) {
 		if fetching {
+			if force && !fetchingForce {
+				pendingForceFetch = true
+			}
 			return
 		}
 		fetching = true
+		fetchingForce = force
 		go func() {
-			p, d, msg, _ := store.EnsureToday(force, httpTimeout)
-			fetchCh <- fetchResult{path: p, date: d, msg: msg}
+			p, d, msg, err := store.EnsureToday(appCtx, force, httpTimeout)
+			select {
+			case fetchCh <- fetchResult{path: p, date: d, msg: msg, err: err}:
+			case <-appCtx.Done():
+			}
 		}()
 	}
 
@@ -149,6 +167,16 @@ func main() {
 		startAsyncFetch(false)
 	}
 	layout := redraw(true)
+
+	// Drain any stale taps buffered during the bookshelf launch animation.
+drainInit:
+	for {
+		select {
+		case <-touch.Events():
+		default:
+			break drainInit
+		}
+	}
 
 	var idleTimer *time.Timer
 	var idleCh <-chan time.Time
@@ -186,14 +214,19 @@ func main() {
 			return
 		case res := <-fetchCh:
 			fetching = false
+			fetchingForce = false
 			changed := false
-			if res.path != "" && (res.path != curPath || curPreview == nil) {
+			notice = res.msg
+			if res.path != "" && (res.err == nil || res.path != curPath || curPreview == nil) {
 				curPath, curDate = res.path, res.date
 				loadPreview(curPath)
 				changed = true
 			}
-			notice = res.msg
-			if pendingEnable && curPath != "" {
+			if pendingForceFetch {
+				pendingForceFetch = false
+				notice = "正在联网拉取今日单向历..."
+				startAsyncFetch(true)
+			} else if pendingEnable && curPath != "" {
 				pendingEnable = false
 				if err := screensaver.Enable(appID, appName, selfExe, "-data-dir", *dataDir); err != nil {
 					notice = err.Error()
@@ -236,6 +269,7 @@ func main() {
 								notice = "已开启单向历屏保，按电源键锁屏即可生效"
 							}
 						case "ss:disable":
+							pendingEnable = false
 							if err := screensaver.Disable(""); err != nil {
 								notice = "恢复原生屏保失败：" + err.Error()
 							} else {
@@ -258,6 +292,9 @@ func main() {
 							loadPreview(curPath)
 						case "fetch_today":
 							if fetching {
+								if !fetchingForce {
+									pendingForceFetch = true
+								}
 								notice = "正在联网更新中，请稍候..."
 							} else {
 								notice = "正在联网拉取今日单向历..."
@@ -266,6 +303,7 @@ func main() {
 						case "close_menu":
 							showMenu = false
 						case "exit":
+							pendingEnable = false
 							return
 						}
 						layout = redraw(!showMenu)
@@ -273,9 +311,12 @@ func main() {
 					}
 				}
 				if !handled {
+					if pt.In(layout.PanelRect) {
+						continue
+					}
 					showMenu = false
 					notice = ""
-					layout = redraw(false)
+					layout = redraw(true)
 				}
 				continue
 			}

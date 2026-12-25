@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/tls"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +23,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
+	"github.com/iamzhangjinpeng/inkapps/pkg/netutil"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
 
@@ -47,14 +49,15 @@ const (
 )
 
 var (
-	beijingLoc  = time.FixedZone("CST", 8*3600)
-	reDateJPG   = regexp.MustCompile(`^\d{8}\.jpg$`)
-	reLRCTime   = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?:[\.:](\d+))?\]`)
-	reLRCMeta   = regexp.MustCompile(`^\[[a-zA-Z]+:[^\]]*\]\s*`)
-	reInlineTag = regexp.MustCompile(`<\d{1,2}:\d{2}[\.:]?\d*>|<\d+>`)
-	reParens    = regexp.MustCompile(`\s*[\(\[（【][^)\]）】]*[\)\]）】]`)
-	reArtSize   = regexp.MustCompile(`/\d+x\d+bb\.(jpg|jpeg|png)$`)
-	errOffline  = errors.New("未连接 Wi-Fi")
+	beijingLoc          = time.FixedZone("CST", 8*3600)
+	reDateJPG           = regexp.MustCompile(`^\d{8}\.jpg$`)
+	reLRCTime           = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?:[\.:](\d+))?\]`)
+	reLRCMeta           = regexp.MustCompile(`^\[[a-zA-Z]+:[^\]]*\]\s*`)
+	reInlineTag         = regexp.MustCompile(`<\d{1,2}:\d{2}[\.:]?\d*>|<\d+>`)
+	reParens            = regexp.MustCompile(`\s*[\(\[（【][^)\]）】]*[\)\]）】]`)
+	reArtSize           = regexp.MustCompile(`/\d+x\d+bb\.(jpg|jpeg|png)$`)
+	errOffline          = errors.New("未连接 Wi-Fi")
+	sharedHTTPTransport = netutil.NewSharedTransport()
 )
 
 const defaultArtistsTemplate = `# 摇滚封面 — 歌手/乐队清单（每行一个，# 开头为注释）
@@ -186,6 +189,16 @@ func (s *ArtistStore) artistsPath() string {
 func (s *ArtistStore) LoadConfig() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.configPath() == "" {
+		return
+	}
+	_ = fsutil.WithLock("artistwallpaper-config", func() error {
+		s.loadConfigLocked()
+		return nil
+	})
+}
+
+func (s *ArtistStore) loadConfigLocked() {
 	p := s.configPath()
 	if p == "" {
 		return
@@ -194,7 +207,7 @@ func (s *ArtistStore) LoadConfig() {
 	if err != nil {
 		return
 	}
-	var c Config
+	c := s.cfg
 	if err := json.Unmarshal(b, &c); err != nil {
 		return
 	}
@@ -215,17 +228,24 @@ func (s *ArtistStore) saveConfigLocked() {
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(s.dataDir, 0755)
-	b, err := json.MarshalIndent(s.cfg, "", "  ")
-	if err != nil {
+	if err := fsutil.AtomicWriteJSON(p, s.cfg, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "artistwallpaper: save config %s failed: %v\n", p, err)
+	}
+}
+
+func (s *ArtistStore) updateConfig(fn func(*Config)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configPath() == "" {
+		fn(&s.cfg)
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	if os.WriteFile(tmp, b, 0644) == nil {
-		if os.Rename(tmp, p) != nil {
-			_ = os.Remove(tmp)
-		}
-	}
+	_ = fsutil.WithLock("artistwallpaper-config", func() error {
+		s.loadConfigLocked()
+		fn(&s.cfg)
+		s.saveConfigLocked()
+		return nil
+	})
 }
 
 func (s *ArtistStore) Style() string {
@@ -253,30 +273,27 @@ func (s *ArtistStore) SetStyle(v string) {
 	if v != StyleFullscreen && v != StyleCard && v != StylePoster {
 		v = StyleCard
 	}
-	s.mu.Lock()
-	s.cfg.Style = v
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Style = v
+	})
 }
 
 func (s *ArtistStore) SetContrast(v string) {
 	if v != ContrastClassic {
 		v = ContrastHigh
 	}
-	s.mu.Lock()
-	s.cfg.Contrast = v
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Contrast = v
+	})
 }
 
 func (s *ArtistStore) SetCorner(v string) {
 	if v != CornerSquare {
 		v = CornerRound
 	}
-	s.mu.Lock()
-	s.cfg.Corner = v
-	s.saveConfigLocked()
-	s.mu.Unlock()
+	s.updateConfig(func(c *Config) {
+		c.Corner = v
+	})
 }
 
 func (s *ArtistStore) EnsureArtistsFile() {
@@ -284,10 +301,16 @@ func (s *ArtistStore) EnsureArtistsFile() {
 	if p == "" {
 		return
 	}
-	if _, err := os.Stat(p); os.IsNotExist(err) {
-		_ = os.MkdirAll(s.dataDir, 0755)
-		_ = os.WriteFile(p, []byte(defaultArtistsTemplate), 0644)
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = fsutil.WithLock("artistwallpaper-artists", func() error {
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			if wErr := fsutil.AtomicWriteFile(p, []byte(defaultArtistsTemplate), 0644); wErr != nil {
+				fmt.Fprintf(os.Stderr, "artistwallpaper: write default artists %s failed: %v\n", p, wErr)
+			}
+		}
+		return nil
+	})
 }
 
 func (s *ArtistStore) ListArtists() []string {
@@ -297,7 +320,12 @@ func (s *ArtistStore) ListArtists() []string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return readArtistsFile(p)
+	var list []string
+	_ = fsutil.WithLock("artistwallpaper-artists", func() error {
+		list = readArtistsFile(p)
+		return nil
+	})
+	return list
 }
 
 func readArtistsFile(path string) []string {
@@ -325,6 +353,9 @@ func readArtistsFile(path string) []string {
 			out = append(out, line)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "artistwallpaper: scan artists %s failed: %v\n", path, err)
+	}
 	return out
 }
 
@@ -333,7 +364,6 @@ func (s *ArtistStore) saveArtistsLocked(artists []string) error {
 	if p == "" {
 		return nil
 	}
-	_ = os.MkdirAll(s.dataDir, 0755)
 	var b strings.Builder
 	b.WriteString("# 摇滚封面 — 歌手/乐队清单（每行一个，# 开头为注释）\n")
 	seen := map[string]bool{}
@@ -350,12 +380,8 @@ func (s *ArtistStore) saveArtistsLocked(artists []string) error {
 		b.WriteString(a)
 		b.WriteByte('\n')
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	if err := os.WriteFile(tmp, []byte(b.String()), 0644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
+	if err := fsutil.AtomicWriteFile(p, []byte(b.String()), 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "artistwallpaper: save artists %s failed: %v\n", p, err)
 		return err
 	}
 	return nil
@@ -375,9 +401,14 @@ func sanitizeArtistInput(s string) string {
 }
 
 func (s *ArtistStore) SaveArtists(artists []string) error {
+	if s.artistsPath() == "" {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.saveArtistsLocked(artists)
+	return fsutil.WithLock("artistwallpaper-artists", func() error {
+		return s.saveArtistsLocked(artists)
+	})
 }
 
 func (s *ArtistStore) AddArtist(name string) error {
@@ -391,14 +422,16 @@ func (s *ArtistStore) AddArtist(name string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list := readArtistsFile(p)
-	for _, a := range list {
-		if strings.EqualFold(a, name) {
-			return fmt.Errorf("「%s」已在清单中", name)
+	return fsutil.WithLock("artistwallpaper-artists", func() error {
+		list := readArtistsFile(p)
+		for _, a := range list {
+			if strings.EqualFold(a, name) {
+				return fmt.Errorf("「%s」已在清单中", name)
+			}
 		}
-	}
-	list = append(list, name)
-	return s.saveArtistsLocked(list)
+		list = append(list, name)
+		return s.saveArtistsLocked(list)
+	})
 }
 
 func (s *ArtistStore) RemoveArtist(name string) error {
@@ -409,14 +442,16 @@ func (s *ArtistStore) RemoveArtist(name string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list := readArtistsFile(p)
-	var next []string
-	for _, a := range list {
-		if !strings.EqualFold(a, name) {
-			next = append(next, a)
+	return fsutil.WithLock("artistwallpaper-artists", func() error {
+		list := readArtistsFile(p)
+		var next []string
+		for _, a := range list {
+			if !strings.EqualFold(a, name) {
+				next = append(next, a)
+			}
 		}
-	}
-	return s.saveArtistsLocked(next)
+		return s.saveArtistsLocked(next)
+	})
 }
 
 func TodayDateStr() string {
@@ -465,9 +500,24 @@ func loadMetaJSON(path, fallbackDate string) *WallpaperMeta {
 	return &WallpaperMeta{Date: fallbackDate, ArtistName: "摇滚封面", TrackName: "今日曲目"}
 }
 
+func hasValidMetaJSON(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var m WallpaperMeta
+	return json.Unmarshal(b, &m) == nil && strings.TrimSpace(m.TrackName) != ""
+}
+
 // EnsureWallpaper returns today's cached wallpaper unless force==true, in which case it
 // generates a fresh wallpaper from the artist list (iTunes -> LRCLIB/Kugou/NetEase -> artwork).
-func (s *ArtistStore) EnsureWallpaper(force bool, specificArtist string, timeout time.Duration) (string, *WallpaperMeta, string, error) {
+func (s *ArtistStore) EnsureWallpaper(ctx context.Context, force bool, specificArtist string, timeout time.Duration) (string, *WallpaperMeta, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.cacheDir == "" {
+		return "", nil, "缓存目录未配置", fmt.Errorf("cache dir not configured")
+	}
 	if timeout <= 0 {
 		timeout = httpTimeout
 	}
@@ -476,7 +526,7 @@ func (s *ArtistStore) EnsureWallpaper(force bool, specificArtist string, timeout
 	todayImg := filepath.Join(s.cacheDir, today+".jpg")
 	todayMeta := filepath.Join(s.cacheDir, today+".json")
 
-	if !force && specificArtist == "" && isValidImageFile(todayImg) {
+	if !force && specificArtist == "" && isValidImageFile(todayImg) && hasValidMetaJSON(todayMeta) {
 		return todayImg, loadMetaJSON(todayMeta, today), "今日摇滚封面已缓存", nil
 	}
 
@@ -517,52 +567,44 @@ func (s *ArtistStore) EnsureWallpaper(force bool, specificArtist string, timeout
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for _, artistQuery := range order {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
 		rem := time.Until(deadline)
 		if rem < 2*time.Second {
 			lastErr = fmt.Errorf("生成超时")
 			break
 		}
-		meta, imgBytes, err := s.generateForArtist(artistQuery, today, rem)
+		meta, imgBytes, err := s.generateForArtist(ctx, artistQuery, today, rem)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 
-		if mkErr := os.MkdirAll(s.cacheDir, 0755); mkErr != nil {
-			return "", nil, "创建缓存目录失败", mkErr
-		}
 		// Write metadata before image so concurrent daemon draws never pair a new cover with stale lyrics.
-		if mb, mErr := json.MarshalIndent(meta, "", "  "); mErr == nil {
-			tmpMeta := fmt.Sprintf("%s.%d.tmp", todayMeta, os.Getpid())
-			if os.WriteFile(tmpMeta, mb, 0644) == nil {
-				if os.Rename(tmpMeta, todayMeta) != nil {
-					_ = os.Remove(tmpMeta)
-				}
-			}
+		if mErr := fsutil.AtomicWriteJSON(todayMeta, meta, 0644); mErr != nil {
+			fmt.Fprintf(os.Stderr, "artistwallpaper: write metadata %s failed: %v\n", todayMeta, mErr)
+			return "", nil, "写入元数据失败", mErr
 		}
-		tmpImg := fmt.Sprintf("%s.%d.tmp", todayImg, os.Getpid())
-		if wErr := os.WriteFile(tmpImg, imgBytes, 0644); wErr != nil {
+		if wErr := fsutil.AtomicWriteFile(todayImg, imgBytes, 0644); wErr != nil {
+			fmt.Fprintf(os.Stderr, "artistwallpaper: write cover %s failed: %v\n", todayImg, wErr)
 			return "", nil, "写入封面失败", wErr
 		}
-		if rErr := os.Rename(tmpImg, todayImg); rErr != nil {
-			_ = os.Remove(tmpImg)
-			return "", nil, "保存封面失败", rErr
-		}
 
-		s.mu.Lock()
-		for i, a := range artists {
-			if strings.EqualFold(a, artistQuery) {
-				s.cfg.LastArtistIndex = i
-				break
+		s.updateConfig(func(c *Config) {
+			for i, a := range artists {
+				if strings.EqualFold(a, artistQuery) {
+					c.LastArtistIndex = i
+					break
+				}
 			}
-		}
-		if meta.TrackID > 0 {
-			s.cfg.LastTrackID = meta.TrackID
-		}
-		s.cfg.LastFetchDate = today
-		s.cfg.LastFetchStatus = fmt.Sprintf("%s - %s (%s)", meta.ArtistName, meta.TrackName, meta.LyricsSource)
-		s.saveConfigLocked()
-		s.mu.Unlock()
+			if meta.TrackID > 0 {
+				c.LastTrackID = meta.TrackID
+			}
+			c.LastFetchDate = today
+			c.LastFetchStatus = fmt.Sprintf("%s - %s (%s)", meta.ArtistName, meta.TrackName, meta.LyricsSource)
+		})
 
 		s.cleanupOldCache(today)
 		return todayImg, meta, fmt.Sprintf("已生成：%s · %s", meta.ArtistName, meta.TrackName), nil
@@ -596,10 +638,11 @@ func (s *ArtistStore) cleanupOldCache(keepDate string) {
 		if name == keepJPG || name == keepJSON {
 			continue
 		}
-		if reDateJPG.MatchString(name) || strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".tmp") {
+		if reDateJPG.MatchString(name) || strings.HasSuffix(name, ".json") {
 			_ = os.Remove(filepath.Join(s.cacheDir, name))
 		}
 	}
+	fsutil.CleanupStaleTmpFiles(s.cacheDir, 5*time.Minute)
 }
 
 // ---------------------------------------------------------------------------
@@ -635,8 +678,8 @@ func (t itunesTrack) artworkURL() string {
 	return strings.TrimSpace(t.ArtworkURL60)
 }
 
-func ValidateArtistOnITunes(query string, timeout time.Duration) (string, int, error) {
-	tracks, err := fetchITunesTopTracks(query, timeout)
+func ValidateArtistOnITunes(ctx context.Context, query string, timeout time.Duration) (string, int, error) {
+	tracks, err := fetchITunesTopTracks(ctx, query, timeout)
 	if err != nil {
 		return "", 0, err
 	}
@@ -752,18 +795,28 @@ func artistMatchScore(query, candidate string) int {
 	if nc == nq {
 		return 100
 	}
-	for _, v := range splitAliases(nc) {
-		if v == nq {
-			return 90
+	qAliases := splitAliases(nq)
+	cAliases := splitAliases(nc)
+	for _, qa := range qAliases {
+		for _, ca := range cAliases {
+			if qa == ca {
+				return 90
+			}
 		}
 	}
 	for _, tok := range splitCollaborators(nc) {
 		if tok == nq {
 			return 75
 		}
-		for _, v := range splitAliases(tok) {
-			if v == nq {
+		tokAliases := splitAliases(tok)
+		for _, qa := range qAliases {
+			if tok == qa {
 				return 72
+			}
+			for _, ca := range tokAliases {
+				if ca == qa {
+					return 72
+				}
 			}
 		}
 	}
@@ -1023,14 +1076,14 @@ func matchArtistEntities(results []itunesArtistEntity, query string, knownSongAr
 	return out
 }
 
-func fetchITunesSearchSongs(query, country string, limit int, timeout time.Duration) ([]itunesTrack, error) {
+func fetchITunesSearchSongs(ctx context.Context, query, country string, limit int, timeout time.Duration) ([]itunesTrack, error) {
 	q := url.Values{}
 	q.Set("term", query)
 	q.Set("media", "music")
 	q.Set("entity", "song")
 	q.Set("country", country)
 	q.Set("limit", fmt.Sprintf("%d", limit))
-	b, err := httpGetPinned("https://itunes.apple.com/search?"+q.Encode(), []string{"itunes.apple.com"}, maxJSONBytes, timeout)
+	b, err := httpGetPinned(ctx, "https://itunes.apple.com/search?"+q.Encode(), []string{"itunes.apple.com"}, maxJSONBytes, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1043,14 +1096,14 @@ func fetchITunesSearchSongs(query, country string, limit int, timeout time.Durat
 	return resp.Results, nil
 }
 
-func fetchITunesSearchArtists(query, country string, timeout time.Duration) ([]itunesArtistEntity, error) {
+func fetchITunesSearchArtists(ctx context.Context, query, country string, timeout time.Duration) ([]itunesArtistEntity, error) {
 	q := url.Values{}
 	q.Set("term", query)
 	q.Set("media", "music")
 	q.Set("entity", "musicArtist")
 	q.Set("country", country)
 	q.Set("limit", "5")
-	b, err := httpGetPinned("https://itunes.apple.com/search?"+q.Encode(), []string{"itunes.apple.com"}, maxJSONBytes, timeout)
+	b, err := httpGetPinned(ctx, "https://itunes.apple.com/search?"+q.Encode(), []string{"itunes.apple.com"}, maxJSONBytes, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1063,14 +1116,14 @@ func fetchITunesSearchArtists(query, country string, timeout time.Duration) ([]i
 	return resp.Results, nil
 }
 
-func fetchITunesLookupSongs(artistID int64, country string, limit int, timeout time.Duration) ([]itunesTrack, error) {
+func fetchITunesLookupSongs(ctx context.Context, artistID int64, country string, limit int, timeout time.Duration) ([]itunesTrack, error) {
 	q := url.Values{}
 	q.Set("id", fmt.Sprintf("%d", artistID))
 	q.Set("entity", "song")
 	q.Set("country", country)
 	q.Set("limit", fmt.Sprintf("%d", limit))
 	q.Set("sort", "popular")
-	b, err := httpGetPinned("https://itunes.apple.com/lookup?"+q.Encode(), []string{"itunes.apple.com"}, maxJSONBytes, timeout)
+	b, err := httpGetPinned(ctx, "https://itunes.apple.com/lookup?"+q.Encode(), []string{"itunes.apple.com"}, maxJSONBytes, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1083,7 +1136,10 @@ func fetchITunesLookupSongs(artistID int64, country string, limit int, timeout t
 	return resp.Results, nil
 }
 
-func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTrack, error) {
+func fetchITunesTopTracks(ctx context.Context, artistQuery string, timeout time.Duration) ([]itunesTrack, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cleanQuery := strings.TrimSpace(artistQuery)
 	if cleanQuery == "" {
 		return nil, fmt.Errorf("歌手名为空")
@@ -1099,11 +1155,14 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 
 	// Stage 1: Direct popularity-ranked /search?entity=song on primary storefronts (cn, us).
 	for _, country := range primaryCountries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rem := time.Until(deadline)
 		if rem < time.Second {
 			break
 		}
-		results, err := fetchITunesSearchSongs(cleanQuery, country, 25, minDuration(4*time.Second, rem))
+		results, err := fetchITunesSearchSongs(ctx, cleanQuery, country, 25, minDuration(4*time.Second, rem))
 		if err != nil {
 			lastErr = err
 			continue
@@ -1133,6 +1192,9 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 		}
 		var entities []itunesArtistEntity
 		for _, country := range primaryCountries {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			rem := time.Until(deadline)
 			if rem < time.Second {
 				break
@@ -1140,7 +1202,7 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 			if _, ok := cachedSearch[country]; !ok {
 				continue
 			}
-			ares, err := fetchITunesSearchArtists(cleanQuery, country, minDuration(3*time.Second, rem))
+			ares, err := fetchITunesSearchArtists(ctx, cleanQuery, country, minDuration(3*time.Second, rem))
 			if err != nil {
 				lastErr = err
 				continue
@@ -1171,6 +1233,9 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 
 			// 2b: Lookup by artistId (cn first for Simplified Chinese, then us)
 			for _, country := range primaryCountries {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				rem := time.Until(deadline)
 				if rem < time.Second {
 					break
@@ -1178,7 +1243,7 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 				if _, ok := cachedSearch[country]; !ok {
 					continue
 				}
-				lres, err := fetchITunesLookupSongs(ent.ArtistID, country, 25, minDuration(4*time.Second, rem))
+				lres, err := fetchITunesLookupSongs(ctx, ent.ArtistID, country, 25, minDuration(4*time.Second, rem))
 				if err != nil {
 					lastErr = err
 					continue
@@ -1200,11 +1265,14 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 
 	// Stage 3: Last-resort fallback storefront (hk) only if cn & us yielded 0 tracks.
 	for _, country := range fallbackCountries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rem := time.Until(deadline)
 		if rem < time.Second {
 			break
 		}
-		sres, err := fetchITunesSearchSongs(cleanQuery, country, 20, minDuration(4*time.Second, rem))
+		sres, err := fetchITunesSearchSongs(ctx, cleanQuery, country, 20, minDuration(4*time.Second, rem))
 		if err != nil {
 			lastErr = err
 			continue
@@ -1212,11 +1280,14 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 		if tracks, canon, _ := filterArtistTracks(sres, cleanQuery, 0); len(tracks) > 0 {
 			return finalizeITunesTracks(tracks, cleanQuery, canon), nil
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rem = time.Until(deadline)
 		if rem < time.Second {
 			break
 		}
-		ares, err := fetchITunesSearchArtists(cleanQuery, country, minDuration(3*time.Second, rem))
+		ares, err := fetchITunesSearchArtists(ctx, cleanQuery, country, minDuration(3*time.Second, rem))
 		if err != nil {
 			continue
 		}
@@ -1228,11 +1299,14 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 		}
 		entities := matchArtistEntities(ares, cleanQuery, hkSongIDs)
 		for i := 0; i < len(entities) && i < 2; i++ {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			rem = time.Until(deadline)
 			if rem < time.Second {
 				break
 			}
-			lres, err := fetchITunesLookupSongs(entities[i].ArtistID, country, 25, minDuration(4*time.Second, rem))
+			lres, err := fetchITunesLookupSongs(ctx, entities[i].ArtistID, country, 25, minDuration(4*time.Second, rem))
 			if err != nil {
 				continue
 			}
@@ -1248,7 +1322,10 @@ func fetchITunesTopTracks(artistQuery string, timeout time.Duration) ([]itunesTr
 	return nil, fmt.Errorf("未在 iTunes 找到「%s」的热门曲目", cleanQuery)
 }
 
-func downloadArtwork(artworkURL100 string, timeout time.Duration) ([]byte, error) {
+func downloadArtwork(ctx context.Context, artworkURL100 string, timeout time.Duration) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
 	rawCandidates := []string{
 		reArtSize.ReplaceAllString(artworkURL100, "/1200x1200bb.$1"),
@@ -1266,6 +1343,9 @@ func downloadArtwork(artworkURL100 string, timeout time.Duration) ([]byte, error
 	allowed := []string{".mzstatic.com", "mzstatic.com", ".apple.com"}
 	var lastErr error
 	for _, u := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rem := time.Until(deadline)
 		if rem <= 200*time.Millisecond {
 			if lastErr == nil {
@@ -1273,7 +1353,7 @@ func downloadArtwork(artworkURL100 string, timeout time.Duration) ([]byte, error
 			}
 			break
 		}
-		b, err := httpGetPinned(u, allowed, maxImageBytes, rem)
+		b, err := httpGetPinned(ctx, u, allowed, maxImageBytes, rem)
 		if err != nil {
 			lastErr = err
 			continue
@@ -1290,10 +1370,13 @@ func downloadArtwork(artworkURL100 string, timeout time.Duration) ([]byte, error
 	return nil, fmt.Errorf("专辑封面下载失败")
 }
 
-func (s *ArtistStore) generateForArtist(artistQuery, dateStr string, timeout time.Duration) (*WallpaperMeta, []byte, error) {
+func (s *ArtistStore) generateForArtist(ctx context.Context, artistQuery, dateStr string, timeout time.Duration) (*WallpaperMeta, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
 
-	tracks, err := fetchITunesTopTracks(artistQuery, minDuration(10*time.Second, time.Until(deadline)))
+	tracks, err := fetchITunesTopTracks(ctx, artistQuery, minDuration(10*time.Second, time.Until(deadline)))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1313,12 +1396,12 @@ func (s *ArtistStore) generateForArtist(artistQuery, dateStr string, timeout tim
 	s.mu.Unlock()
 
 	// Fetch artwork and 3-tier lyrics (LRCLIB -> Kugou -> NetEase -> fallback)
-	artBytes, err := downloadArtwork(track.ArtworkURL100, minDuration(8*time.Second, time.Until(deadline)))
+	artBytes, err := downloadArtwork(ctx, track.ArtworkURL100, minDuration(8*time.Second, time.Until(deadline)))
 	if err != nil {
 		return nil, nil, err
 	}
 
-	lyrics, src := fetchLyrics3Tier(track.ArtistName, track.TrackName, time.Until(deadline))
+	lyrics, src := fetchLyrics3Tier(ctx, track.ArtistName, track.TrackName, time.Until(deadline))
 	if len(lyrics) == 0 {
 		src = "fallback"
 		if track.CollectionName != "" {
@@ -1358,7 +1441,10 @@ func hostMatches(host string, allowed []string) bool {
 	return false
 }
 
-func httpGetPinned(rawURL string, allowedHosts []string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+func httpGetPinned(ctx context.Context, rawURL string, allowedHosts []string, maxBytes int64, timeout time.Duration) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout <= 0 {
 		return nil, fmt.Errorf("request deadline exceeded")
 	}
@@ -1369,54 +1455,42 @@ func httpGetPinned(rawURL string, allowedHosts []string, maxBytes int64, timeout
 	if len(allowedHosts) > 0 && !hostMatches(parsed.Hostname(), allowedHosts) {
 		return nil, fmt.Errorf("disallowed host: %s", parsed.Hostname())
 	}
-	doReq := func(skipVerify bool) ([]byte, error) {
-		tr := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: skipVerify},
-		}
-		defer tr.CloseIdleConnections()
 
-		client := &http.Client{
-			Transport: tr,
-			Timeout:   timeout,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 2 {
-					return fmt.Errorf("too many redirects")
-				}
-				if len(allowedHosts) > 0 && !hostMatches(req.URL.Hostname(), allowedHosts) {
-					return fmt.Errorf("blocked redirect to %s", req.URL.Hostname())
-				}
-				return nil
-			},
-		}
-		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; inkapps-artistwallpaper/1.0)")
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > maxBytes {
-			return nil, fmt.Errorf("response exceeds size limit")
-		}
-		return data, nil
+	client := &http.Client{
+		Transport: sharedHTTPTransport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 2 {
+				return fmt.Errorf("too many redirects")
+			}
+			if len(allowedHosts) > 0 && !hostMatches(req.URL.Hostname(), allowedHosts) {
+				return fmt.Errorf("blocked redirect to %s", req.URL.Hostname())
+			}
+			return nil
+		},
 	}
-
-	data, err := doReq(false)
-	if err != nil && (strings.Contains(err.Error(), "x509:") || strings.Contains(err.Error(), "certificate")) {
-		data, err = doReq(true)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
 	}
-	return data, err
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; inkapps-artistwallpaper/1.0)")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response exceeds size limit")
+	}
+	return data, nil
 }
 
 func validateImageBytes(data []byte) error {

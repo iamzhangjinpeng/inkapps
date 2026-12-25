@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
 
@@ -28,6 +30,7 @@ type Config struct {
 }
 
 type ImageStore struct {
+	mu         sync.Mutex
 	dataDir    string
 	defaultDir string
 	cfg        Config
@@ -62,6 +65,19 @@ func (s *ImageStore) configPath() string {
 }
 
 func (s *ImageStore) LoadConfig() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.configPath()
+	if p == "" {
+		return
+	}
+	_ = fsutil.WithLock("localss-config", func() error {
+		s.loadConfigFromDiskLocked()
+		return nil
+	})
+}
+
+func (s *ImageStore) loadConfigFromDiskLocked() {
 	p := s.configPath()
 	if p == "" {
 		return
@@ -86,28 +102,64 @@ func (s *ImageStore) LoadConfig() {
 	s.cfg = c
 }
 
-func (s *ImageStore) SaveConfig() {
+func (s *ImageStore) saveConfigToDiskLocked() {
 	p := s.configPath()
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(s.dataDir, 0755)
-	b, err := json.MarshalIndent(s.cfg, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
-	if os.WriteFile(tmp, b, 0644) == nil {
-		if os.Rename(tmp, p) != nil {
-			_ = os.Remove(tmp)
-		}
+	if err := fsutil.AtomicWriteJSON(p, s.cfg, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "localss: save config %s failed: %v\n", p, err)
 	}
 }
 
-func (s *ImageStore) Order() string { return s.cfg.Order }
-func (s *ImageStore) Fit() string   { return s.cfg.Fit }
-func (s *ImageStore) Dither() bool  { return s.cfg.Dither }
+func (s *ImageStore) SaveConfig() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configPath() == "" {
+		return
+	}
+	_ = fsutil.WithLock("localss-config", func() error {
+		s.saveConfigToDiskLocked()
+		return nil
+	})
+}
+
+func (s *ImageStore) updateConfig(fn func(*Config)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configPath() == "" {
+		fn(&s.cfg)
+		return
+	}
+	_ = fsutil.WithLock("localss-config", func() error {
+		s.loadConfigFromDiskLocked()
+		fn(&s.cfg)
+		s.saveConfigToDiskLocked()
+		return nil
+	})
+}
+
+func (s *ImageStore) Order() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Order
+}
+
+func (s *ImageStore) Fit() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Fit
+}
+
+func (s *ImageStore) Dither() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Dither
+}
+
 func (s *ImageStore) ImagesDir() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.cfg.ImagesDir != "" {
 		return s.cfg.ImagesDir
 	}
@@ -119,32 +171,36 @@ func (s *ImageStore) SetImagesDir(dir string) {
 	if dir == "" || dir == "." {
 		dir = s.defaultDir
 	}
-	if s.cfg.ImagesDir != dir {
-		s.cfg.ImagesDir = dir
-		s.cfg.LastIndex = -1
-		s.SaveConfig()
-	}
+	s.updateConfig(func(c *Config) {
+		if c.ImagesDir != dir {
+			c.ImagesDir = dir
+			c.LastIndex = -1
+		}
+	})
 }
 
 func (s *ImageStore) SetOrder(v string) {
 	if v != OrderSequential {
 		v = OrderShuffle
 	}
-	s.cfg.Order = v
-	s.SaveConfig()
+	s.updateConfig(func(c *Config) {
+		c.Order = v
+	})
 }
 
 func (s *ImageStore) SetFit(v string) {
 	if v != screensaver.FitContain {
 		v = screensaver.FitFill
 	}
-	s.cfg.Fit = v
-	s.SaveConfig()
+	s.updateConfig(func(c *Config) {
+		c.Fit = v
+	})
 }
 
 func (s *ImageStore) SetDither(v bool) {
-	s.cfg.Dither = v
-	s.SaveConfig()
+	s.updateConfig(func(c *Config) {
+		c.Dither = v
+	})
 }
 
 // EnsureImagesDir creates the configured images directory if missing.
@@ -285,36 +341,63 @@ func (s *ImageStore) DiscoverImageDirs(root string) []DirCandidate {
 		if out[j].Path == active {
 			return false
 		}
-		if (out[i].Count > 0) != (out[j].Count > 0) {
-			return out[i].Count > 0
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
 		}
 		return out[i].Path < out[j].Path
 	})
 	return out
 }
 
+func scanRootFor(imagesDir string) string {
+	clean := filepath.Clean(strings.TrimSpace(imagesDir))
+	if clean == "" || clean == "." {
+		return "/mnt/us"
+	}
+	if clean == "/mnt/us" || strings.HasPrefix(clean, "/mnt/us/") {
+		return "/mnt/us"
+	}
+	parent := filepath.Dir(clean)
+	if parent == "" || parent == "." {
+		return clean
+	}
+	return parent
+}
+
 // RenderNextForDaemon reloads latest config, selects the next image, and renders it for sleep display.
 func (s *ImageStore) RenderNextForDaemon(w, h int) (*image.Gray, error) {
 	s.LoadConfig()
-	images := s.ScanImages()
+	s.mu.Lock()
+	dir := s.cfg.ImagesDir
+	if dir == "" {
+		dir = s.defaultDir
+	}
+	order := s.cfg.Order
+	fit := s.cfg.Fit
+	dither := s.cfg.Dither
+	last := s.cfg.LastIndex
+	s.mu.Unlock()
+
+	images := countImagesInDir(dir)
 	if len(images) == 0 {
-		return nil, fmt.Errorf("no PNG/JPG images found in %s", s.ImagesDir())
+		return nil, fmt.Errorf("no PNG/JPG images found in %s", dir)
 	}
 
 	n := len(images)
-	last := s.cfg.LastIndex
 	if last < -1 || last >= n {
 		last = -1
 	}
 
 	var startIdx int
-	if s.cfg.Order == OrderShuffle && n > 1 {
+	if order == OrderShuffle && n > 1 {
+		s.mu.Lock()
 		if last == -1 {
 			startIdx = s.rng.Intn(n)
 		} else {
 			step := 1 + s.rng.Intn(n-1)
 			startIdx = (last + step) % n
 		}
+		s.mu.Unlock()
 	} else {
 		startIdx = (last + 1) % n
 	}
@@ -328,9 +411,12 @@ func (s *ImageStore) RenderNextForDaemon(w, h int) (*image.Gray, error) {
 			lastErr = fmt.Errorf("decode %s: %w", filepath.Base(path), err)
 			continue
 		}
-		gray := screensaver.RenderImageToGray(src, w, h, s.cfg.Fit, s.cfg.Dither)
-		s.cfg.LastIndex = idx
-		s.SaveConfig()
+		gray := screensaver.RenderImageToGray(src, w, h, fit, dither)
+		s.updateConfig(func(c *Config) {
+			if c.ImagesDir == dir {
+				c.LastIndex = idx
+			}
+		})
 		return gray, nil
 	}
 	return nil, fmt.Errorf("all %d images failed to decode: %w", n, lastErr)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -46,6 +47,9 @@ func main() {
 		}
 		return
 	}
+
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(64 << 20)
 
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
@@ -217,7 +221,7 @@ drainInit:
 								notice = "已关闭，恢复 Kindle 原生屏保"
 							}
 						case hit.Action == "open_dir_picker":
-							dirCandidates = store.DiscoverImageDirs("/mnt/us")
+							dirCandidates = store.DiscoverImageDirs(scanRootFor(store.ImagesDir()))
 							dirPage = 0
 							overlay = OverlayDirPicker
 						case hit.Action == "back_settings":
@@ -267,6 +271,9 @@ drainInit:
 					}
 				}
 				if !handled {
+					if pt.In(layout.PanelRect) {
+						continue
+					}
 					if overlay == OverlayDirPicker {
 						overlay = OverlaySettings
 					} else {
