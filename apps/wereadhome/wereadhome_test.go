@@ -2935,6 +2935,8 @@ func TestBookCloudTitleCleaningAndWeights(t *testing.T) {
 		want string
 	}{
 		{"《三体（全三册）》", "三体"},
+		{"《活着》（余华作品）", "活着"},
+		{"《三体》（全三册）", "三体"},
 		{"置身事内：中国政府与经济发展", "置身事内"},
 		{"原则: 生活和工作", "原则"},
 		{"红楼梦（原书第3版）", "红楼梦"},
@@ -2977,6 +2979,27 @@ func TestBookCloudTitleCleaningAndWeights(t *testing.T) {
 	rWeights := BuildBookshelfBookWeights(recs, BookCloudSourceRecommend)
 	if len(rWeights) != 2 || rWeights[0].Name != "人类简史" || rWeights[0].Weight <= rWeights[1].Weight {
 		t.Fatalf("unexpected recommend book weights: %+v", rWeights)
+	}
+
+	// Large 300-book personal bookshelf: high actual reading time must outrank unread recent
+	// additions, while unread entries still keep strict monotonic recency decay.
+	largeShelf := make([]BookshelfBook, 300)
+	for i := range largeShelf {
+		largeShelf[i] = BookshelfBook{
+			BookID: fmt.Sprintf("ls-%d", i),
+			Title:  fmt.Sprintf("书架图书%03d", i+1),
+		}
+	}
+	largeShelf[150].Title = "深读之书"
+	largeShelf[150].ReadTime = 10 * 3600
+	lsWeights := BuildBookshelfBookWeights(largeShelf, BookCloudSourceShelf)
+	if len(lsWeights) != 300 || lsWeights[0].Name != "深读之书" {
+		t.Fatalf("expected 10h read book to rank #1 on 300-book shelf, got #1=%+v", lsWeights[0])
+	}
+	for i := 2; i < len(lsWeights); i++ {
+		if lsWeights[i-1].Weight <= lsWeights[i].Weight {
+			t.Fatalf("expected strictly decreasing unread shelf weights across 300 books, failed at idx %d: %.2f <= %.2f", i, lsWeights[i-1].Weight, lsWeights[i].Weight)
+		}
 	}
 }
 
@@ -3128,7 +3151,7 @@ func TestBookCloudConfigSyncAndRenderAllModes(t *testing.T) {
 
 	d0 := WallpaperData{
 		Now:             now,
-		Config:          AppConfig{Content: ContentBookCloud, BookCloudSource: BookCloudSourceRecommend, QuoteRefresh: QuoteRefreshRandom},
+		Config:          AppConfig{Content: ContentBookCloud, BookCloudSource: BookCloudSourceRecommend, BookshelfSource: ShelfSourceMine, QuoteRefresh: QuoteRefreshRandom},
 		BookCloudBooks:  manyRecs,
 		BookCloudSynced: true,
 		Seq:             0,
@@ -3139,5 +3162,42 @@ func TestBookCloudConfigSyncAndRenderAllModes(t *testing.T) {
 	w1, _, _ := effectiveBookCloudData(d1)
 	if len(w0) == 0 || len(w1) == 0 || w0[0].Name == w1[0].Name {
 		t.Fatalf("expected recommend book cloud batch to rotate across Seq: seq0=%v seq1=%v", w0[0].Name, w1[0].Name)
+	}
+	// Changing BookshelfSource must not alter book cloud rotation seed.
+	dOtherShelf := d0
+	dOtherShelf.Config.BookshelfSource = ShelfSourceRecommend
+	wOtherShelf, _, _ := effectiveBookCloudData(dOtherShelf)
+	if len(wOtherShelf) == 0 || wOtherShelf[0].Name != w0[0].Name {
+		t.Fatalf("expected book cloud seed independent of BookshelfSource: got %q vs %q", wOtherShelf[0].Name, w0[0].Name)
+	}
+
+	// Empty period + empty annual must keep the requested period label rather than switching to annual.
+	emptyItems, emptyScope, _ := effectiveBookCloudData(WallpaperData{
+		Now:    now,
+		Config: AppConfig{Content: ContentBookCloud, BookCloudSource: BookCloudSourcePeriod, LockMode: ModeMonthly},
+	})
+	if len(emptyItems) != 0 || emptyScope != "本月阅读" {
+		t.Fatalf("expected empty monthly book cloud scope \"本月阅读\", got %q (items=%d)", emptyScope, len(emptyItems))
+	}
+
+	// 11-row ONE settings sheet on KPW4 must stay on the native KPW4 typography/margin tier
+	// (matching 10-row author sheet button X inset instead of dropping into Compact Tier 1).
+	leftX := func(content string) int {
+		st := NewWeReadStore("")
+		_ = st.UpdateConfig(func(c *AppConfig) {
+			c.Content = content
+			c.DisplayMode = DisplayOneCard
+			c.BookCloudSource = BookCloudSourcePeriod
+		})
+		ly := RenderDashboard(fb, 1072, 1448, st, screensaver.Status{}, UIState{ShowMenu: true, Now: now})
+		for _, hit := range ly.Hits {
+			if hit.Action == "content:"+ContentAuto {
+				return hit.Rect.Min.X
+			}
+		}
+		return -1
+	}
+	if ax, bx := leftX(ContentAuthor), leftX(ContentBookCloud); ax <= 0 || ax != bx {
+		t.Fatalf("expected KPW4 11-row book_cloud settings to match 10-row author sheet inset: author=%d book_cloud=%d", ax, bx)
 	}
 }

@@ -1138,16 +1138,17 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	})
 
 	// Choose generous touch button sizing that adapts smoothly to both KPW4 (1072x1448)
-	// and smaller Kindles (758x1024 / 600x800).
+	// and smaller Kindles (758x1024 / 600x800), keeping even 11-row ONE sheets on KPW4's
+	// full typography tier while shorter sheets still expand via the growth pass below.
 	mw := minInt(w-56, 920)
 	pad := 36
-	topPad := 32
-	hdrStep := 64
+	topPad := 26
+	hdrStep := 58
 	bannerH := 52
-	bannerStep := 68
-	labelGap := 34
-	bh := 74
-	rowGap := 22
+	bannerStep := 62
+	labelGap := 32
+	bh := 66
+	rowGap := 18
 	subGap := 8
 	tPx, sPx, bPx := 30, 21, 23
 

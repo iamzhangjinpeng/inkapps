@@ -459,8 +459,9 @@ func main() {
 					return false
 				}
 				curCfg := store.Config()
-				return (content == ContentBookCloud && curCfg.BookCloudSource == BookCloudSourceRecommend) ||
-					(content == ContentBookshelf && curCfg.BookshelfSource == ShelfSourceRecommend)
+				resolved := ResolveActiveContent(content, curCfg.QuoteRefresh, st.Now, curCfg.SleepSeq+1)
+				return (resolved == ContentBookCloud && curCfg.BookCloudSource == BookCloudSourceRecommend) ||
+					(resolved == ContentBookshelf && curCfg.BookshelfSource == ShelfSourceRecommend)
 			}
 
 			// Horizontal swipe cycles lockscreen templates on the lockscreen home,
@@ -748,6 +749,7 @@ func main() {
 					}
 				case strings.HasPrefix(hit.Action, "bookcloudsrc:"):
 					v := strings.TrimPrefix(hit.Action, "bookcloudsrc:")
+					prevCfg := store.Config()
 					_ = store.UpdateConfig(func(c *AppConfig) { c.BookCloudSource = v })
 					canSync := store.HasAPIKey()
 					label := BookCloudSourceLabelCN(v)
@@ -759,7 +761,9 @@ func main() {
 					} else {
 						st.Notice = "书籍词云来源已切为「" + label + "」"
 					}
-					layout = redraw(false)
+					rowLayoutChanged := prevCfg.DisplayMode == DisplayFullscreen &&
+						(prevCfg.BookCloudSource == BookCloudSourcePeriod) != (v == BookCloudSourcePeriod)
+					layout = redraw(rowLayoutChanged)
 					if needFetch {
 						startAsyncSync(false)
 					}

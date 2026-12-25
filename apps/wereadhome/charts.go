@@ -892,6 +892,8 @@ func cleanBookCloudTitle(s string) string {
 	}
 
 	s = strings.TrimSpace(s)
+	s = strings.Trim(s, "《》")
+	s = strings.TrimSpace(s)
 	if s == "" {
 		s = orig
 	}
@@ -966,8 +968,11 @@ func BuildBookshelfBookWeights(books []BookshelfBook, source string) []AuthorWei
 			// Recommendations have no read time; keep strict monotonic decay across all items.
 			w = math.Pow(float64(rank), 1.45) * 100
 		} else {
-			// Personal bookshelf: blend actual read duration with shelf recency rank and pinned/finished flags.
-			w = float64(b.ReadTime) + math.Pow(float64(rank), 1.35)*120
+			// Personal bookshelf: normalize recency rank to [0, 1] (1h max) so large
+			// 200-500 book shelves do not drown out actual reading duration while keeping
+			// strict monotonic decay across all entries.
+			pos := float64(rank) / float64(n)
+			w = float64(b.ReadTime) + math.Pow(pos, 1.35)*3600
 			if b.Pinned {
 				w *= 1.25
 			}

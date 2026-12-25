@@ -603,6 +603,13 @@ func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, aut
 	drawAuthorWordCloud(c, fb, cloudRect, authors, "", scale)
 }
 
+func bookCloudSeed(data WallpaperData) uint64 {
+	if data.Config.QuoteRefresh == QuoteRefreshRandom {
+		return hashU64(fmt.Sprintf("bookcloud:seq:%d:%s", data.Seq, data.Config.BookCloudSource))
+	}
+	return hashU64(fmt.Sprintf("bookcloud:day:%s:%s", data.Now.In(beijingLoc).Format("20060102"), data.Config.BookCloudSource))
+}
+
 func rotateBookSlice(books []BookshelfBook, seed uint64) []BookshelfBook {
 	n := len(books)
 	if n <= 1 || seed == 0 {
@@ -637,16 +644,18 @@ func effectiveBookCloudData(data WallpaperData) (items []AuthorWeight, scopeLabe
 			books = data.ShelfBooks
 			synced = data.ShelfSynced
 		}
-		rotated := rotateBookSlice(books, bookshelfSeed(data))
+		rotated := rotateBookSlice(books, bookCloudSeed(data))
 		return BuildBookshelfBookWeights(rotated, BookCloudSourceRecommend),
 			"推荐书籍",
 			bookshelfEmptyMessage(ShelfSourceRecommend, synced)
 	default: // BookCloudSourcePeriod
-		stat, mode := data.PeriodStat, data.Config.LockMode
-		items = BuildPeriodBookWeights(stat)
+		mode := data.Config.LockMode
+		items = BuildPeriodBookWeights(data.PeriodStat)
 		if len(items) == 0 {
-			stat, mode = data.AnnualStat, ModeAnnually
-			items = BuildPeriodBookWeights(stat)
+			if annualItems := BuildPeriodBookWeights(data.AnnualStat); len(annualItems) > 0 {
+				items = annualItems
+				mode = ModeAnnually
+			}
 		}
 		return items, ModeLabelCN(mode) + "阅读", "暂无该周期的阅读书籍数据"
 	}
