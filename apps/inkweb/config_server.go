@@ -12,42 +12,50 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/lanhttp"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
 
 type ConfigServer struct {
-	mu       sync.Mutex
-	cfgPath  string
-	srv      *http.Server
-	url      string
-	host     string
-	port     int
-	fwOpened bool
+	mu        sync.Mutex
+	cfgPath   string
+	srv       *http.Server
+	url       string
+	host      string
+	port      int
+	fwOpened  bool
+	pairToken string
 
 	onConfigSaved func(cfg AppConfig)
 	onOpenSite    func(site SitePreset)
 }
 
 func StartConfigServer(cfgPath string, onConfigSaved func(AppConfig), onOpenSite func(SitePreset)) (*ConfigServer, error) {
-	ip := screensaver.LocalIPv4()
+	ip, iface := screensaver.LocalIPv4WithIface()
 	if ip == "" {
 		return nil, fmt.Errorf("未检测到局域网 Wi-Fi IP，请先连接 Wi-Fi")
 	}
-	ln, err := net.Listen("tcp", ":8899")
+	token, err := lanhttp.GenerateToken(8)
 	if err != nil {
-		ln, err = net.Listen("tcp", ":0")
+		return nil, fmt.Errorf("生成配对令牌失败: %w", err)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "8899"))
+	if err != nil {
+		ln, err = net.Listen("tcp", net.JoinHostPort(ip, "0"))
 		if err != nil {
 			return nil, fmt.Errorf("启动配置服务失败: %w", err)
 		}
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
+	host := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 
 	cs := &ConfigServer{
 		cfgPath:       cfgPath,
 		port:          port,
-		url:           fmt.Sprintf("http://%s:%d", ip, port),
-		host:          fmt.Sprintf("%s:%d", ip, port),
-		fwOpened:      screensaver.OpenFirewallPort(port),
+		url:           fmt.Sprintf("http://%s/?%s=%s", host, lanhttp.PairQueryParam, token),
+		host:          host,
+		fwOpened:      screensaver.OpenFirewallPortOnIface(port, iface),
+		pairToken:     token,
 		onConfigSaved: onConfigSaved,
 		onOpenSite:    onOpenSite,
 	}
@@ -62,7 +70,7 @@ func StartConfigServer(cfgPath string, onConfigSaved func(AppConfig), onOpenSite
 			log.Printf("config-server: serve error: %v", err)
 		}
 	}()
-	log.Printf("config-server: listening on %s", cs.url)
+	log.Printf("config-server: listening on http://%s", cs.host)
 	return cs, nil
 }
 
@@ -103,7 +111,27 @@ func (cs *ConfigServer) handler() http.Handler {
 	mux.HandleFunc("/", cs.handleIndex)
 	mux.HandleFunc("/api/config", cs.handleConfig)
 	mux.HandleFunc("/api/open", cs.handleOpen)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lanhttp.SetSecurityHeaders(w)
+		if !lanhttp.CheckHost(r, cs.host) {
+			writeJSONResp(w, http.StatusForbidden, map[string]any{"ok": false, "error": "请求来源无效"})
+			return
+		}
+		ok, redir := lanhttp.CheckPairAuth(w, r, cs.pairToken)
+		if !ok {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSONResp(w, http.StatusForbidden, map[string]any{"ok": false, "error": "请扫描 Kindle 屏幕上的二维码访问"})
+			} else {
+				http.Error(w, "请扫描 Kindle 屏幕上的二维码访问", http.StatusForbidden)
+			}
+			return
+		}
+		if redir {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (cs *ConfigServer) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -112,32 +140,26 @@ func (cs *ConfigServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, inkWebConfigHTML)
 }
 
 func writeJSONResp(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
 // allowAPIWrite rejects cross-site browser requests and DNS-rebinding attempts against the
 // JSON write endpoints. A JSON Content-Type makes cross-origin fetch() take the CORS
-// preflight path (which this server never approves); the Host/Origin checks are a second
-// line of defence for clients that skip preflight or forge headers.
+// preflight path (which this server never approves); Host/Origin/Referer/Sec-Fetch-Site
+// checks are a second line of defence.
 func (cs *ConfigServer) allowAPIWrite(w http.ResponseWriter, r *http.Request) bool {
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if !strings.HasPrefix(ct, "application/json") {
 		writeJSONResp(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "仅支持 JSON 请求"})
 		return false
 	}
-	if cs.host != "" && !strings.EqualFold(r.Host, cs.host) {
-		writeJSONResp(w, http.StatusForbidden, map[string]any{"ok": false, "error": "请求来源无效"})
-		return false
-	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !strings.EqualFold(origin, cs.url) {
+	if !lanhttp.SameOrigin(r, cs.host) {
 		writeJSONResp(w, http.StatusForbidden, map[string]any{"ok": false, "error": "请求来源无效"})
 		return false
 	}
@@ -166,6 +188,10 @@ func (cs *ConfigServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(req.Config.Sites) == 0 {
 			writeJSONResp(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "至少保留一个站点"})
+			return
+		}
+		if len(req.Config.Sites) > maxConfigSites {
+			writeJSONResp(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("站点数量不能超过 %d 个", maxConfigSites)})
 			return
 		}
 		for _, s := range req.Config.Sites {

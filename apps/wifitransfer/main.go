@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -18,6 +19,13 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(64 << 20)
+
 	booksDir := flag.String("books-dir", "/mnt/us/documents", "directory for uploaded e-books")
 	photosDir := flag.String("photos-dir", "/mnt/us/screensavers", "default directory for uploaded screensaver photos")
 	localssCfg := flag.String("localss-config", "/mnt/us/inkapps/localss/config.json", "optional localss config.json to inherit custom screensaver directory")
@@ -33,7 +41,7 @@ func main() {
 	fb, err := ui.LoadSystemFonts()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wifitransfer: font init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer fb.Close()
 
@@ -42,22 +50,22 @@ func main() {
 	if *previewDir != "" {
 		if err := runPreview(fb, *previewDir, *previewW, *previewH); err != nil {
 			fmt.Fprintf(os.Stderr, "wifitransfer: preview failed: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	disp, err := epd.Open(*fbDev)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wifitransfer: display init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer disp.Close()
 
 	touch, err := input.OpenTouch(*touchDev, disp.Width(), disp.Height())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wifitransfer: touch init failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer touch.Close()
 
@@ -162,17 +170,17 @@ drainInit:
 	for {
 		select {
 		case <-sigCh:
-			return
+			return 0
 		case <-powerCh:
 			fmt.Fprintln(os.Stderr, "wifitransfer: power key pressed, closing server and exiting")
-			return
+			return 2
 		case <-idleCh:
 			if srv.ActiveUploads() > 0 || (*idleTimeout > 0 && time.Since(srv.LastActivity()) < *idleTimeout) {
 				resetIdle()
 				continue
 			}
 			fmt.Fprintln(os.Stderr, "wifitransfer: idle timeout reached, closing server and exiting")
-			return
+			return 0
 		case <-eventCh:
 			// Coalesce burst upload/action events into a single e-ink redraw.
 		drainEvents:
@@ -187,7 +195,7 @@ drainInit:
 			layout = redraw(false)
 		case ev, ok := <-touch.Events():
 			if !ok {
-				return
+				return 0
 			}
 			resetIdle()
 			if ev.Kind != input.EventTap {
@@ -195,13 +203,13 @@ drainInit:
 			}
 			pt := image.Pt(ev.X, ev.Y)
 			if pt.In(layout.ExitRect) {
-				return
+				return 0
 			}
 			for _, hit := range layout.Hits {
 				if pt.In(hit.Rect) {
 					switch hit.Action {
 					case "exit":
-						return
+						return 0
 					case "retry":
 						startSrv()
 						layout = redraw(true)

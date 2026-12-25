@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -19,12 +20,12 @@ const (
 	synReport = 0x00
 	btnTouch  = 0x14a
 
-	absX          = 0x00
-	absY          = 0x01
-	absMTSlot     = 0x2f
-	absMTPosX     = 0x35
-	absMTPosY     = 0x36
-	absMTTrackID  = 0x39
+	absX         = 0x00
+	absY         = 0x01
+	absMTSlot    = 0x2f
+	absMTPosX    = 0x35
+	absMTPosY    = 0x36
+	absMTTrackID = 0x39
 
 	// Linux struct input_event = struct timeval (2*sizeof(long)) + type(2) + code(2) + value(4)
 	// 自动适配 32 位 ARM（16 字节）与 64 位 ARM/x86_64（24 字节）
@@ -107,7 +108,7 @@ func probeTouchInputDevice(fd uintptr) (xInfo, yInfo inputAbsInfo, isMT bool, ok
 
 // startTouchWatch 被动监听触摸屏 /dev/input/event*（不 EVIOCGRAB，不影响浏览器触控），
 // 检测到“从屏幕顶部向下滑动”手势时回调 onTopSwipeDown 唤出菜单。
-func startTouchWatch(onTopSwipeDown func()) {
+func startTouchWatch(stopCh <-chan struct{}, onTopSwipeDown func()) {
 	devs, _ := filepath.Glob("/dev/input/event*")
 	if len(devs) == 0 {
 		return
@@ -129,6 +130,7 @@ func startTouchWatch(onTopSwipeDown func()) {
 		onTopSwipeDown()
 	}
 
+	axis := loadTouchAxisTransform()
 	watched := 0
 	for _, dev := range devs {
 		f, err := os.Open(dev)
@@ -144,77 +146,90 @@ func startTouchWatch(onTopSwipeDown func()) {
 		log.Printf("touch-watch: watching %s (%s) x=[%d..%d] y=[%d..%d] mt=%v",
 			dev, name, xInfo.Minimum, xInfo.Maximum, yInfo.Minimum, yInfo.Maximum, isMT)
 		watched++
-		go readTouchEvents(f, xInfo, yInfo, fire)
+		go func(file *os.File, xi, yi inputAbsInfo) {
+			if stopCh != nil {
+				go func() {
+					<-stopCh
+					_ = file.Close()
+				}()
+			}
+			readTouchEvents(file, xi, yi, axis, fire)
+		}(f, xInfo, yInfo)
 	}
 	if watched == 0 {
 		log.Printf("touch-watch: no touchscreen input device found")
 	}
 }
 
-func readTouchEvents(f *os.File, xInfo, yInfo inputAbsInfo, fire func(startYN, endYN, dxN float64)) {
-	defer f.Close()
+type swipeSlotState struct {
+	active    bool
+	hasStartX bool
+	hasStartY bool
+	startX    int32
+	startY    int32
+	curX      int32
+	curY      int32
+	startTime time.Time
+	triggered bool
+}
 
-	xSpan := float64(xInfo.Maximum - xInfo.Minimum)
-	ySpan := float64(yInfo.Maximum - yInfo.Minimum)
-	if xSpan <= 0 {
-		xSpan = 1
-	}
-	if ySpan <= 0 {
-		ySpan = 1
-	}
+func readTouchEvents(r io.ReadCloser, xInfo, yInfo inputAbsInfo, axis touchAxisTransform, fire func(startYN, endYN, dxN float64)) {
+	defer r.Close()
 
 	var (
-		slot      int32
-		active    bool
-		hasStartX bool
-		hasStartY bool
-		startX    int32
-		startY    int32
-		curX      int32 = xInfo.Value
-		curY      int32 = yInfo.Value
-		startTime time.Time
-		triggered bool
+		curSlot int32
+		slots   = map[int32]*swipeSlotState{}
 	)
 
-	reset := func() {
-		active = false
-		hasStartX = false
-		hasStartY = false
-		triggered = false
+	getSlot := func(id int32) *swipeSlotState {
+		st, ok := slots[id]
+		if !ok {
+			st = &swipeSlotState{curX: xInfo.Value, curY: yInfo.Value}
+			slots[id] = st
+		}
+		return st
 	}
 
-	checkSwipe := func(minDY float64) {
-		if !active || triggered || !hasStartY {
+	reset := func(st *swipeSlotState) {
+		st.active = false
+		st.hasStartX = false
+		st.hasStartY = false
+		st.triggered = false
+	}
+
+	checkSwipe := func(st *swipeSlotState, minDY float64) {
+		if !st.active || st.triggered || !st.hasStartY {
 			return
 		}
-		if time.Since(startTime) > 1500*time.Millisecond {
+		if time.Since(st.startTime) > 1500*time.Millisecond {
 			return
 		}
-		startYN := float64(startY-yInfo.Minimum) / ySpan
-		curYN := float64(curY-yInfo.Minimum) / ySpan
+		sx := st.startX
+		cx := st.curX
+		if !st.hasStartX {
+			sx, cx = xInfo.Minimum, xInfo.Minimum
+		}
+		startXN, startYN := axis.normalize(sx, st.startY, xInfo, yInfo)
+		curXN, curYN := axis.normalize(cx, st.curY, xInfo, yInfo)
 		dyN := curYN - startYN
 		if startYN > 0.14 || dyN < minDY {
 			return
 		}
 		dxN := 0.0
-		if hasStartX {
-			dxN = math.Abs(float64(curX-startX)) / xSpan
+		if st.hasStartX {
+			dxN = math.Abs(curXN - startXN)
 			if dxN > dyN*0.85 {
 				return
 			}
 		}
-		triggered = true
+		st.triggered = true
 		fire(startYN, curYN, dxN)
 	}
 
 	var buf [inputEventSize]byte
 	for {
-		n, err := f.Read(buf[:])
-		if err != nil {
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return
-		}
-		if n < inputEventSize {
-			continue
 		}
 		evType, evCode, evVal := parseInputEvent(buf[:])
 
@@ -222,68 +237,65 @@ func readTouchEvents(f *os.File, xInfo, yInfo inputAbsInfo, fire func(startYN, e
 		case evAbs:
 			switch evCode {
 			case absMTSlot:
-				slot = evVal
+				curSlot = evVal
 			case absMTTrackID:
-				if slot != 0 {
-					continue
-				}
+				st := getSlot(curSlot)
 				if evVal >= 0 {
-					active = true
-					hasStartX = false
-					hasStartY = false
-					triggered = false
-					startTime = time.Now()
+					st.active = true
+					st.hasStartX = false
+					st.hasStartY = false
+					st.triggered = false
+					st.startTime = time.Now()
 				} else {
-					checkSwipe(0.11)
-					reset()
+					checkSwipe(st, 0.11)
+					reset(st)
 				}
 			case absMTPosX, absX:
-				if slot != 0 {
-					continue
+				st := getSlot(curSlot)
+				if !st.active {
+					st.active = true
+					st.triggered = false
+					st.startTime = time.Now()
 				}
-				if !active {
-					active = true
-					triggered = false
-					startTime = time.Now()
-				}
-				curX = evVal
-				if !hasStartX {
-					startX = evVal
-					hasStartX = true
+				st.curX = evVal
+				if !st.hasStartX {
+					st.startX = evVal
+					st.hasStartX = true
 				}
 			case absMTPosY, absY:
-				if slot != 0 {
-					continue
+				st := getSlot(curSlot)
+				if !st.active {
+					st.active = true
+					st.triggered = false
+					st.startTime = time.Now()
 				}
-				if !active {
-					active = true
-					triggered = false
-					startTime = time.Now()
-				}
-				curY = evVal
-				if !hasStartY {
-					startY = evVal
-					hasStartY = true
+				st.curY = evVal
+				if !st.hasStartY {
+					st.startY = evVal
+					st.hasStartY = true
 				}
 			}
 		case evKey:
 			if evCode == btnTouch {
+				st := getSlot(0)
 				if evVal == 1 {
-					if !active {
-						active = true
-						hasStartX = false
-						hasStartY = false
-						triggered = false
-						startTime = time.Now()
+					if !st.active {
+						st.active = true
+						st.hasStartX = false
+						st.hasStartY = false
+						st.triggered = false
+						st.startTime = time.Now()
 					}
 				} else if evVal == 0 {
-					checkSwipe(0.11)
-					reset()
+					checkSwipe(st, 0.11)
+					reset(st)
 				}
 			}
 		case evSyn:
 			if evCode == synReport {
-				checkSwipe(0.15)
+				for _, st := range slots {
+					checkSwipe(st, 0.15)
+				}
 			}
 		}
 	}

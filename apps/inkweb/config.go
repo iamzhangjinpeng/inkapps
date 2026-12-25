@@ -5,8 +5,15 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
+)
+
+const (
+	maxConfigSites = 100
+	maxSiteNameLen = 120
+	maxSiteURLLen  = 2048
 )
 
 type SitePreset struct {
@@ -82,6 +89,9 @@ func validateSiteURL(raw string) (string, error) {
 	if s == "" {
 		return "", fmt.Errorf("网址不能为空")
 	}
+	if len(s) > maxSiteURLLen {
+		return "", fmt.Errorf("网址长度超过上限")
+	}
 	if !strings.Contains(s, "://") {
 		s = "https://" + s
 	}
@@ -138,6 +148,9 @@ func normalizeConfig(cfg AppConfig) AppConfig {
 	seen := make(map[string]bool)
 	cleaned := make([]SitePreset, 0, len(cfg.Sites))
 	for i, s := range cfg.Sites {
+		if len(cleaned) >= maxConfigSites {
+			break
+		}
 		u, err := validateSiteURL(s.URL)
 		if err != nil {
 			continue
@@ -153,6 +166,9 @@ func normalizeConfig(cfg AppConfig) AppConfig {
 		name := strings.TrimSpace(s.Name)
 		if name == "" {
 			name = displayHost(u)
+		}
+		if rs := []rune(name); len(rs) > maxSiteNameLen {
+			name = string(rs[:maxSiteNameLen])
 		}
 		cleaned = append(cleaned, SitePreset{
 			ID:          id,
@@ -210,19 +226,14 @@ func loadConfig(path string) AppConfig {
 
 func saveConfig(path string, cfg AppConfig) error {
 	cfg = normalizeConfig(cfg)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return fsutil.WithLock("inkweb-config", func() error {
+		return fsutil.AtomicWriteFile(path, b, 0o644)
+	})
 }
 
 func displayHost(rawURL string) string {

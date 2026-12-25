@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -54,12 +55,19 @@ func findChromium(runDir string) (string, error) {
 			continue
 		}
 		_ = os.MkdirAll(chromiumMountDir, 0o755)
-		if err := exec.Command("mount", "-t", "squashfs", "-o", "loop,ro", sq, chromiumMountDir).Run(); err == nil {
-			_ = os.WriteFile(filepath.Join(runDir, "chromium.mounted"), []byte("1\n"), 0o644)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := exec.CommandContext(ctx, "mount", "-t", "squashfs", "-o", "loop,ro", sq, chromiumMountDir).Run()
+		cancel()
+		if err == nil {
 			log.Printf("browser: mounted %s -> %s", sq, chromiumMountDir)
 			if bin := checkChromiumBin(); bin != "" {
+				_ = os.WriteFile(filepath.Join(runDir, "chromium.mounted"), []byte("1\n"), 0o600)
 				return bin, nil
 			}
+			// Unmount non-matching candidate before trying the next one.
+			umCtx, umCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = exec.CommandContext(umCtx, "umount", chromiumMountDir).Run()
+			umCancel()
 		}
 	}
 	return "", fmt.Errorf("未找到 Kindle 内置 Chromium（需要固件 >= 5.16.4）")
@@ -133,7 +141,7 @@ func startBrowserProcess(bin, profileDir string, site SitePreset, scrW, scrH int
 	if site.DesktopUA {
 		args = append(args, "--user-agent="+desktopUAStr)
 	}
-	args = append(args, site.URL)
+	args = append(args, "--", site.URL)
 
 	cmd := exec.Command(bin, args...)
 	ldPath := "/usr/bin/chromium/lib:/usr/bin/chromium/usr/lib:/usr/lib"
@@ -188,8 +196,13 @@ func killResidualBrowsers() {
 func cleanupChromiumMount(runDir string) {
 	mountedFlag := filepath.Join(runDir, "chromium.mounted")
 	if _, err := os.Stat(mountedFlag); err == nil {
-		if exec.Command("umount", chromiumMountDir).Run() != nil {
-			_ = exec.Command("umount", "-l", chromiumMountDir).Run()
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+		err := exec.CommandContext(ctx1, "umount", chromiumMountDir).Run()
+		cancel1()
+		if err != nil {
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = exec.CommandContext(ctx2, "umount", "-l", chromiumMountDir).Run()
+			cancel2()
 		}
 		_ = os.Remove(mountedFlag)
 	}

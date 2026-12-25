@@ -217,20 +217,64 @@ func runSplash(title, sub, readyFile string) {
 }
 
 func stopStartupSplash(runDir string) {
-	modeBytes, err := os.ReadFile(filepath.Join(runDir, "splash.mode"))
-	if err != nil || strings.TrimSpace(string(modeBytes)) != "start" {
+	splashMu.Lock()
+	mode := activeSplash.mode
+	splashMu.Unlock()
+	if mode != "" && mode != "start" {
 		return
+	}
+	if mode == "" {
+		modeBytes, err := os.ReadFile(filepath.Join(runDir, "splash.mode"))
+		if err != nil || strings.TrimSpace(string(modeBytes)) != "start" {
+			return
+		}
 	}
 	stopSplashProcess(runDir)
 }
 
+func isSplashPID(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(b), "-splash")
+}
+
 func stopSplashProcess(runDir string) {
-	pidBytes, err := os.ReadFile(filepath.Join(runDir, "splash.pid"))
-	if err == nil {
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes))); err == nil && pid > 1 {
+	splashMu.Lock()
+	cmd := activeSplash.cmd
+	done := activeSplash.done
+	activeSplash.cmd = nil
+	activeSplash.done = nil
+	activeSplash.mode = ""
+	splashMu.Unlock()
+
+	if cmd != nil && cmd.Process != nil {
+		select {
+		case <-done:
+			// Already exited and reaped; never signal PID.
+		default:
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-done:
+			case <-time.After(150 * time.Millisecond):
+				_ = cmd.Process.Kill()
+				select {
+				case <-done:
+				case <-time.After(150 * time.Millisecond):
+				}
+			}
+		}
+	} else if pidBytes, err := os.ReadFile(filepath.Join(runDir, "splash.pid")); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes))); err == nil && isSplashPID(pid) {
 			_ = syscall.Kill(pid, syscall.SIGTERM)
 			time.Sleep(150 * time.Millisecond)
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			if isSplashPID(pid) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
 		}
 	}
 	_ = os.Remove(filepath.Join(runDir, "splash.pid"))

@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -63,8 +65,8 @@ func main() {
 		selfBin = os.Args[0]
 	}
 
-	if err := os.MkdirAll(*runDir, 0o755); err != nil {
-		log.Fatalf("mkdir runDir failed: %v", err)
+	if err := ensurePrivateRunDir(*runDir); err != nil {
+		log.Fatalf("prepare runDir failed: %v", err)
 	}
 
 	cfg := loadConfig(*cfgPath)
@@ -73,17 +75,13 @@ func main() {
 	}
 	activeSite := cfg.ActiveSite()
 
-	// 1. Show startup splash immediately
-	startSplashProcess(selfBin, *runDir, "start", "正在启动 "+activeSite.Name+"…", "正在准备全屏网页环境，请稍候")
-
-	// 2. Take over Kindle UI (lite / kpp_stop)
-	uiMode := uiTakeover(*runDir, cfg.UIMode)
-
 	var (
 		cleanupOnce sync.Once
+		uiMode      string
 		curBrowser  *runningBrowser
 		browserMu   sync.Mutex
 		switchMu    sync.Mutex
+		fixerWG     sync.WaitGroup
 		x11         *X11Client
 		overlayUI   *OverlayUI
 		exitCh      = make(chan struct{})
@@ -108,6 +106,7 @@ func main() {
 
 	cleanup := func() {
 		cleanupOnce.Do(func() {
+			requestExit()
 			log.Printf("cleanup begin (uiMode=%s)", uiMode)
 			if uiMode == "kpp_stop" {
 				startSplashProcess(selfBin, *runDir, "exit", "正在安全返回 Kindle 书架…", "正在恢复书架与系统服务，请稍候")
@@ -119,6 +118,16 @@ func main() {
 				_ = x11.Close()
 			}
 			stopCurrentBrowser()
+			// Wait briefly for any in-flight window-fixer goroutine to exit before restoring top bars.
+			fixerDone := make(chan struct{})
+			go func() {
+				fixerWG.Wait()
+				close(fixerDone)
+			}()
+			select {
+			case <-fixerDone:
+			case <-time.After(2 * time.Second):
+			}
 			killResidualBrowsers()
 			cleanupChromiumMount(*runDir)
 			uiRestore(selfBin, *runDir)
@@ -126,31 +135,66 @@ func main() {
 			log.Printf("cleanup complete")
 		})
 	}
+	// Register cleanup BEFORE startSplashProcess/uiTakeover so any error or panic restores Kindle UI.
 	defer cleanup()
+
+	goSafe := func(name string, fn func()) {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("panic in %s: %v\n%s", name, r, debug.Stack())
+					requestExit()
+					stopCurrentBrowser()
+					cleanup()
+				}
+			}()
+			fn()
+		}()
+	}
+
+	// 1. Show startup splash immediately
+	startSplashProcess(selfBin, *runDir, "start", "正在启动 "+activeSite.Name+"…", "正在准备全屏网页环境，请稍候")
+
+	// 2. Take over Kindle UI (lite / kpp_stop)
+	uiMode = uiTakeover(*runDir, cfg.UIMode)
 
 	// 3. Signal & bottom-left 2s emergency touch watch
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		sig := <-sigCh
-		log.Printf("received signal %v", sig)
-		requestExit()
-		stopCurrentBrowser()
-	}()
+	goSafe("signal-watcher", func() {
+		select {
+		case sig := <-sigCh:
+			log.Printf("received signal %v", sig)
+			requestExit()
+			stopCurrentBrowser()
+		case <-exitCh:
+		}
+	})
 
-	go startEmergencyWatch(func(reason string) {
-		log.Printf("emergency exit: %s", reason)
-		requestExit()
-		stopCurrentBrowser()
+	goSafe("emergency-watch", func() {
+		startEmergencyWatch(exitCh, func(reason string) {
+			log.Printf("emergency exit: %s", reason)
+			requestExit()
+			stopCurrentBrowser()
+		})
 	})
 
 	// 4. Connect X11 and initialize top-swipe overlay UI
 	for i := 0; i < 15; i++ {
+		select {
+		case <-exitCh:
+			return
+		default:
+		}
 		x11, err = dialX11()
 		if err == nil {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-exitCh:
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	if err != nil {
 		log.Printf("failed to connect X11: %v", err)
@@ -179,12 +223,14 @@ func main() {
 		return
 	}
 
-	go startTouchWatch(func() {
-		overlayUI.OpenFromGesture()
+	goSafe("touch-watch", func() {
+		startTouchWatch(exitCh, func() {
+			overlayUI.OpenFromGesture()
+		})
 	})
 
 	// X11 event loop for overlay
-	go func() {
+	goSafe("x11-events", func() {
 		for {
 			ev, err := x11.ReadEvent()
 			if err != nil {
@@ -199,11 +245,11 @@ func main() {
 				}
 			}
 		}
-	}()
+	})
 
 	// Periodic overlay raise when expanded. Also re-raises the unreachable-site alert
 	// if the browser window was mapped after the alert and stacked above it.
-	go func() {
+	goSafe("overlay-raiser", func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -216,7 +262,7 @@ func main() {
 				}
 			}
 		}
-	}()
+	})
 
 	// 5. Find Chromium binary once
 	chromiumBin, err := findChromium(*runDir)
@@ -234,7 +280,12 @@ func main() {
 		default:
 		}
 
-		setKeepAwakeState(curSite.KeepAwake)
+		if curSite.KeepAwake {
+			_ = os.WriteFile(filepath.Join(*runDir, "ui", "hw_awake_touched"), []byte("1\n"), 0o600)
+			setKeepAwakeState(true)
+		} else if b, err := os.ReadFile(filepath.Join(*runDir, "ui", "prevent_ss")); err == nil && strings.TrimSpace(string(b)) == "0" {
+			setKeepAwakeState(false)
+		}
 		killResidualBrowsers()
 
 		cmd, err := startBrowserProcess(chromiumBin, *profileDir, curSite, int(x11.screenW), int(x11.screenH))
@@ -253,35 +304,38 @@ func main() {
 		}
 
 		// Concurrent reachability probe: zero delay for reachable sites, clear alert card if unreachable.
-		go func(done <-chan struct{}, site SitePreset) {
+		probeSite := curSite
+		goSafe("reachability-probe", func() {
 			probeCtx, probeCancel := context.WithCancel(context.Background())
 			defer probeCancel()
 			go func() {
 				select {
-				case <-done:
+				case <-rb.done:
 					probeCancel()
 				case <-exitCh:
 					probeCancel()
 				case <-probeCtx.Done():
 				}
 			}()
-			ok, reason := probeSiteReachable(probeCtx, site.URL)
+			ok, reason := probeSiteReachable(probeCtx, probeSite.URL)
 			if ok {
 				return
 			}
 			select {
-			case <-done:
+			case <-rb.done:
 				return
 			case <-exitCh:
 				return
 			default:
 			}
 			stopStartupSplash(*runDir)
-			log.Printf("probe: site %s unreachable: %s", site.URL, reason)
-			overlayUI.ShowLoadError(site, reason)
-		}(rb.done, curSite)
+			log.Printf("probe: site %s unreachable: %s", probeSite.URL, reason)
+			overlayUI.ShowLoadError(probeSite, reason)
+		})
 
-		go func(done <-chan struct{}, pid int) {
+		fixerWG.Add(1)
+		goSafe("window-fixer", func() {
+			defer fixerWG.Done()
 			splashDismissed := false
 			dismiss := func() {
 				if splashDismissed {
@@ -292,22 +346,22 @@ func main() {
 			}
 			for i := 0; i < 16; i++ {
 				select {
-				case <-done:
+				case <-rb.done:
 					return
 				case <-exitCh:
 					return
 				case <-time.After(500 * time.Millisecond):
 				}
-				_, browserWID := fixKindleBrowserWindow(overlayUI.wid, *runDir, pid, 0, i == 6, false)
+				_, browserWID := fixKindleBrowserWindow(overlayUI.wid, *runDir, targetPID, 0, i == 6, false)
 				if browserWID != 0 && !splashDismissed {
 					select {
-					case <-done:
+					case <-rb.done:
 						return
 					case <-exitCh:
 						return
 					case <-time.After(1500 * time.Millisecond):
 					}
-					fixKindleBrowserWindow(overlayUI.wid, *runDir, pid, browserWID, false, true)
+					fixKindleBrowserWindow(overlayUI.wid, *runDir, targetPID, browserWID, false, true)
 					dismiss()
 					refCmd := exec.Command("xrefresh")
 					refCmd.Env = append(os.Environ(), "DISPLAY=:0")
@@ -319,9 +373,24 @@ func main() {
 				}
 			}
 			dismiss()
-		}(rb.done, targetPID)
+		})
 
-		waitErr := cmd.Wait()
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- cmd.Wait()
+		}()
+
+		var waitErr error
+		select {
+		case waitErr = <-waitDone:
+		case <-exitCh:
+			stopCurrentBrowser()
+			select {
+			case waitErr = <-waitDone:
+			case <-time.After(3 * time.Second):
+				log.Printf("browser wait timed out after exit request; forcing cleanup")
+			}
+		}
 		close(rb.done)
 		browserMu.Lock()
 		if curBrowser == rb {

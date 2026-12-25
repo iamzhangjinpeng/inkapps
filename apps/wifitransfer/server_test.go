@@ -109,8 +109,8 @@ func TestListSafeModeAndHardBlockSecurity(t *testing.T) {
 		t.Fatalf("unexpected safe documents items: %+v", res.Items)
 	}
 
-	// Direct access to zdroid, system, inkapps/bin, or traversal must return 403
-	for _, bad := range []string{"zdroid-kpw4", "system", "inkapps/bin", "../etc", "documents/../../etc"} {
+	// Direct access to zdroid, system, inkapps, koreader, or traversal must return 403
+	for _, bad := range []string{"zdroid-kpw4", "system", "inkapps", "inkapps/wereadhome", "inkapps/bin", "koreader", "../etc", "documents/../../etc"} {
 		req = httptest.NewRequest(http.MethodGet, "/api/list?path="+bad, nil)
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -371,7 +371,7 @@ func TestWritesRejectForeignHostHeader(t *testing.T) {
 	for _, path := range []string{"/api/mkdir", "/api/rename", "/api/delete"} {
 		body := `{"path":"documents","name":"x"}`
 		if path == "/api/rename" {
-			body = `{"path":"documents/a.txt","new_name":"b.txt"}`
+			body = `{"path":"documents/a.txt","newName":"b.txt"}`
 		} else if path == "/api/delete" {
 			body = `{"path":"documents/a.txt"}`
 		}
@@ -402,5 +402,78 @@ func TestWritesRejectForeignHostHeader(t *testing.T) {
 	// Advertised host keeps working as before.
 	if w := postJSON("192.168.1.50:8898", "/api/mkdir", `{"path":"documents","name":"ok"}`); w.Code != http.StatusOK {
 		t.Fatalf("mkdir with advertised host failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestGetDNSRebindingPairAuthAndSymlinkContainment(t *testing.T) {
+	ts, root := setupTestServer(t)
+	ts.host = "192.168.1.50:8898"
+	ts.pairToken = "0123456789abcdef"
+	h := ts.handler()
+
+	// 1. GET /api/list with foreign Host must be rejected (DNS rebinding guard on GET)
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8898/api/list?path=documents", nil)
+	req.Host = "evil.example:8898"
+	req.Header.Set("X-Inkapps-Token", ts.pairToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on foreign Host GET /api/list, got %d", rec.Code)
+	}
+
+	// 2. Missing pair token must be rejected
+	reqNoTok := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8898/api/list?path=documents", nil)
+	reqNoTok.Host = ts.host
+	recNoTok := httptest.NewRecorder()
+	h.ServeHTTP(recNoTok, reqNoTok)
+	if recNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without pair token, got %d", recNoTok.Code)
+	}
+
+	// 3. Pair via /?k=<token> -> 303 + HttpOnly cookie -> authenticated GET succeeds with security headers
+	reqPair := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8898/?k="+ts.pairToken, nil)
+	reqPair.Host = ts.host
+	recPair := httptest.NewRecorder()
+	h.ServeHTTP(recPair, reqPair)
+	if recPair.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect on pair, got %d", recPair.Code)
+	}
+	cookies := recPair.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly pairing cookie, got %+v", cookies)
+	}
+
+	reqOK := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8898/api/list?path=documents", nil)
+	reqOK.Host = ts.host
+	reqOK.AddCookie(cookies[0])
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK || recOK.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected 200 + X-Frame-Options: DENY, got code=%d hdr=%q", recOK.Code, recOK.Header().Get("X-Frame-Options"))
+	}
+
+	// 4. Symlink escaping rootDir must be blocked
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.txt")
+	_ = os.WriteFile(secretFile, []byte("topsecret"), 0644)
+	linkPath := filepath.Join(root, "documents", "escape.txt")
+	if err := os.Symlink(secretFile, linkPath); err == nil {
+		reqSym := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8898/api/download?path=documents/escape.txt", nil)
+		reqSym.Host = ts.host
+		reqSym.AddCookie(cookies[0])
+		recSym := httptest.NewRecorder()
+		h.ServeHTTP(recSym, reqSym)
+		if recSym.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on symlink escape, got %d", recSym.Code)
+		}
+	}
+
+	// 5. ResolvePhotosDir rejects path outside root
+	outsideDir := t.TempDir()
+	cfgPath := filepath.Join(root, "localss.json")
+	_ = os.WriteFile(cfgPath, []byte(`{"images_dir":"`+outsideDir+`"}`), 0644)
+	defPhotos := filepath.Join(root, "screensavers")
+	if got := ResolvePhotosDir(cfgPath, defPhotos); got != defPhotos {
+		t.Fatalf("ResolvePhotosDir must reject outside path, got %q want %q", got, defPhotos)
 	}
 }

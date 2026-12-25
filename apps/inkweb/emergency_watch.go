@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -20,30 +21,69 @@ const (
 	cornerHoldDur   = 2 * time.Second
 )
 
+type touchAxisTransform struct {
+	swapXY bool
+	flipX  bool
+	flipY  bool
+}
+
+func loadTouchAxisTransform() touchAxisTransform {
+	return touchAxisTransform{
+		swapXY: os.Getenv("INK_TOUCH_SWAP_XY") == "1",
+		flipX:  os.Getenv("INK_TOUCH_FLIP_X") == "1",
+		flipY:  os.Getenv("INK_TOUCH_FLIP_Y") == "1",
+	}
+}
+
+func (t touchAxisTransform) normalize(rawX, rawY int32, xInfo, yInfo inputAbsInfo) (float64, float64) {
+	xSpan := float64(xInfo.Maximum - xInfo.Minimum)
+	ySpan := float64(yInfo.Maximum - yInfo.Minimum)
+	if xSpan <= 0 {
+		xSpan = 1
+	}
+	if ySpan <= 0 {
+		ySpan = 1
+	}
+	nx := float64(rawX-xInfo.Minimum) / xSpan
+	ny := float64(rawY-yInfo.Minimum) / ySpan
+	if t.swapXY {
+		nx, ny = ny, nx
+	}
+	if t.flipX {
+		nx = 1.0 - nx
+	}
+	if t.flipY {
+		ny = 1.0 - ny
+	}
+	return nx, ny
+}
+
 // startEmergencyWatch 独立被动监听触摸屏 /dev/input/event*（不抢占 EVIOCGRAB，无 X11 依赖）：
 // 在屏幕左下角区域持续长按 2 秒触发急停回调（不监听电源键，不干涉锁屏）。
-func startEmergencyWatch(onTrigger func(reason string)) {
+func startEmergencyWatch(stopCh <-chan struct{}, onTrigger func(reason string)) {
 	devs, _ := filepath.Glob("/dev/input/event*")
 	if len(devs) == 0 {
 		return
 	}
 
 	var (
-		mu        sync.Mutex
-		triggered bool
+		mu          sync.Mutex
+		lastTrigger time.Time
 	)
 	fire := func(reason string) {
 		mu.Lock()
-		if triggered {
+		// Allow re-triggering after 3s cooldown in case an exit attempt stalled.
+		if time.Since(lastTrigger) < 3*time.Second {
 			mu.Unlock()
 			return
 		}
-		triggered = true
+		lastTrigger = time.Now()
 		mu.Unlock()
 		log.Printf("emergency-watch: triggered (%s)", reason)
 		onTrigger(reason)
 	}
 
+	axis := loadTouchAxisTransform()
 	watched := 0
 	for _, dev := range devs {
 		f, err := os.Open(dev)
@@ -59,7 +99,15 @@ func startEmergencyWatch(onTrigger func(reason string)) {
 		log.Printf("emergency-watch: watching %s (%s) x=[%d..%d] y=[%d..%d] mt=%v (bottom-left hold 2s)",
 			dev, name, xInfo.Minimum, xInfo.Maximum, yInfo.Minimum, yInfo.Maximum, isMT)
 		watched++
-		go readCornerHoldEvents(f, xInfo, yInfo, fire)
+		go func(file *os.File, xi, yi inputAbsInfo) {
+			if stopCh != nil {
+				go func() {
+					<-stopCh
+					_ = file.Close()
+				}()
+			}
+			readCornerHoldEvents(file, xi, yi, axis, cornerHoldDur, fire)
+		}(f, xInfo, yInfo)
 	}
 	if watched == 0 {
 		log.Printf("emergency-watch: no touchscreen input device found")
@@ -75,98 +123,105 @@ func readInputName(devPath string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func readCornerHoldEvents(f *os.File, xInfo, yInfo inputAbsInfo, trigger func(reason string)) {
-	defer f.Close()
+type cornerSlotState struct {
+	active        bool
+	touchFresh    bool
+	inCornerStart bool
+	hasX          bool
+	hasY          bool
+	curX          int32
+	curY          int32
+	holdTimer     *time.Timer
+}
 
-	xSpan := float64(xInfo.Maximum - xInfo.Minimum)
-	ySpan := float64(yInfo.Maximum - yInfo.Minimum)
-	if xSpan <= 0 {
-		xSpan = 1
-	}
-	if ySpan <= 0 {
-		ySpan = 1
-	}
+func readCornerHoldEvents(r io.ReadCloser, xInfo, yInfo inputAbsInfo, axis touchAxisTransform, holdDur time.Duration, trigger func(reason string)) {
+	defer r.Close()
 
 	var (
-		slot          int32
-		active        bool
-		touchFresh    bool
-		inCornerStart bool
-		seenX         bool
-		seenY         bool
-		curX          int32 = xInfo.Value
-		curY          int32 = yInfo.Value
-
-		timerMu   sync.Mutex
-		holdTimer *time.Timer
+		curSlot int32
+		timerMu sync.Mutex
+		slots   = map[int32]*cornerSlotState{}
 	)
 
-	stopTimer := func() {
+	getSlot := func(id int32) *cornerSlotState {
+		st, ok := slots[id]
+		if !ok {
+			st = &cornerSlotState{curX: xInfo.Value, curY: yInfo.Value}
+			slots[id] = st
+		}
+		return st
+	}
+
+	stopSlotTimer := func(st *cornerSlotState) {
 		timerMu.Lock()
-		if holdTimer != nil {
-			holdTimer.Stop()
-			holdTimer = nil
+		if st.holdTimer != nil {
+			st.holdTimer.Stop()
+			st.holdTimer = nil
 		}
 		timerMu.Unlock()
 	}
-	defer stopTimer()
 
-	resetTouch := func() {
-		stopTimer()
-		active = false
-		touchFresh = false
-		inCornerStart = false
+	defer func() {
+		for _, st := range slots {
+			stopSlotTimer(st)
+		}
+	}()
+
+	resetTouch := func(st *cornerSlotState) {
+		stopSlotTimer(st)
+		st.active = false
+		st.touchFresh = false
+		st.inCornerStart = false
+		st.hasX = false
+		st.hasY = false
 	}
 
-	startTouch := func() {
-		stopTimer()
-		active = true
-		touchFresh = true
-		inCornerStart = false
+	startTouch := func(st *cornerSlotState) {
+		stopSlotTimer(st)
+		st.active = true
+		st.touchFresh = true
+		st.inCornerStart = false
+		st.hasX = false
+		st.hasY = false
 	}
 
 	evalSyn := func() {
-		if !active {
-			stopTimer()
-			return
-		}
-		if !seenX || !seenY {
-			return
-		}
-		xN := float64(curX-xInfo.Minimum) / xSpan
-		yN := float64(curY-yInfo.Minimum) / ySpan
-
-		if touchFresh {
-			touchFresh = false
-			if xN <= cornerStartMaxX && yN >= cornerStartMinY {
-				inCornerStart = true
-				sx, sy := xN, yN
-				timerMu.Lock()
-				if holdTimer != nil {
-					holdTimer.Stop()
-				}
-				holdTimer = time.AfterFunc(cornerHoldDur, func() {
-					trigger(fmt.Sprintf("bottom-left corner held >= 2s (x=%.2f, y=%.2f)", sx, sy))
-				})
-				timerMu.Unlock()
+		for _, st := range slots {
+			if !st.active {
+				stopSlotTimer(st)
+				continue
 			}
-			return
-		}
-
-		if inCornerStart && (xN > cornerHoldMaxX || yN < cornerHoldMinY) {
-			stopTimer()
-			inCornerStart = false
+			if !st.hasX || !st.hasY {
+				continue
+			}
+			xN, yN := axis.normalize(st.curX, st.curY, xInfo, yInfo)
+			if st.touchFresh {
+				st.touchFresh = false
+				if xN <= cornerStartMaxX && yN >= cornerStartMinY {
+					st.inCornerStart = true
+					sx, sy := xN, yN
+					timerMu.Lock()
+					if st.holdTimer != nil {
+						st.holdTimer.Stop()
+					}
+					st.holdTimer = time.AfterFunc(holdDur, func() {
+						trigger(fmt.Sprintf("bottom-left corner held >= %s (x=%.2f, y=%.2f)", holdDur, sx, sy))
+					})
+					timerMu.Unlock()
+				}
+				continue
+			}
+			if st.inCornerStart && (xN > cornerHoldMaxX || yN < cornerHoldMinY) {
+				stopSlotTimer(st)
+				st.inCornerStart = false
+			}
 		}
 	}
 
 	var buf [inputEventSize]byte
 	for {
-		n, err := f.Read(buf[:])
-		if err != nil {
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
 			return
-		}
-		if n < inputEventSize {
-			continue
 		}
 		evType, evCode, evVal := parseInputEvent(buf[:])
 
@@ -174,43 +229,38 @@ func readCornerHoldEvents(f *os.File, xInfo, yInfo inputAbsInfo, trigger func(re
 		case evAbs:
 			switch evCode {
 			case absMTSlot:
-				slot = evVal
+				curSlot = evVal
 			case absMTTrackID:
-				if slot != 0 {
-					continue
-				}
+				st := getSlot(curSlot)
 				if evVal >= 0 {
-					startTouch()
+					startTouch(st)
 				} else {
-					resetTouch()
+					resetTouch(st)
 				}
 			case absMTPosX, absX:
-				if slot != 0 {
-					continue
+				st := getSlot(curSlot)
+				if !st.active {
+					startTouch(st)
 				}
-				if !active {
-					startTouch()
-				}
-				curX = evVal
-				seenX = true
+				st.curX = evVal
+				st.hasX = true
 			case absMTPosY, absY:
-				if slot != 0 {
-					continue
+				st := getSlot(curSlot)
+				if !st.active {
+					startTouch(st)
 				}
-				if !active {
-					startTouch()
-				}
-				curY = evVal
-				seenY = true
+				st.curY = evVal
+				st.hasY = true
 			}
 		case evKey:
 			if evCode == btnTouch {
+				st := getSlot(0)
 				if evVal == 1 {
-					if !active {
-						startTouch()
+					if !st.active {
+						startTouch(st)
 					}
 				} else if evVal == 0 {
-					resetTouch()
+					resetTouch(st)
 				}
 			}
 		case evSyn:

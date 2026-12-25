@@ -10,23 +10,28 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
+	"time"
 )
+
+const maxX11ReplyWords = 65536 // 256 KiB cap prevents 32-bit ARM int overflow / OOM
 
 // 零外部依赖的精简纯 Go X11 协议客户端（专为 Kindle Xorg 8/16/24/32-bit 深度适配）
 type X11Client struct {
-	conn         net.Conn
-	writeMu      sync.Mutex
-	rootID       uint32
-	rootDepth    byte
-	rootBPP      byte
-	scanlinePad  int
-	rootVisual   uint32
-	screenW      uint16
-	screenH      uint16
-	ridBase      uint32
-	ridMask      uint32
-	ridNext      uint32
-	maxReqBytes  int
+	conn        net.Conn
+	writeMu     sync.Mutex
+	seq         uint16
+	rootID      uint32
+	rootDepth   byte
+	rootBPP     byte
+	scanlinePad int
+	rootVisual  uint32
+	screenW     uint16
+	screenH     uint16
+	ridBase     uint32
+	ridMask     uint32
+	ridNext     atomic.Uint32
+	maxReqBytes int
 }
 
 type X11Event struct {
@@ -45,15 +50,17 @@ const (
 )
 
 func dialX11() (*X11Client, error) {
-	conn, err := net.Dial("unix", "/tmp/.X11-unix/X0")
+	conn, err := net.DialTimeout("unix", "/tmp/.X11-unix/X0", 2*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("dial X11 unix socket: %w", err)
 	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	c := &X11Client{conn: conn}
 	if err := c.handshake(); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
 
@@ -65,10 +72,66 @@ func (c *X11Client) Close() error {
 }
 
 func (c *X11Client) writeReq(req []byte) error {
+	_, err := c.writeReqSeq(req)
+	return err
+}
+
+func (c *X11Client) writeReqSeq(req []byte) (uint16, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err := c.conn.Write(req)
-	return err
+	if _, err := c.conn.Write(req); err != nil {
+		return 0, err
+	}
+	c.seq++
+	return c.seq, nil
+}
+
+// readReply reads X11 replies until the reply (or error) matching wantSeq arrives,
+// draining any extra bytes for skipped replies/GenericEvents and bounding allocations.
+func (c *X11Client) readReply(wantSeq uint16) ([32]byte, []byte, error) {
+	var hdr [32]byte
+	for {
+		if _, err := io.ReadFull(c.conn, hdr[:]); err != nil {
+			return hdr, nil, err
+		}
+		pktType := hdr[0]
+		seq := binary.LittleEndian.Uint16(hdr[2:4])
+		switch pktType {
+		case 0: // X11 Error
+			if seq == wantSeq {
+				return hdr, nil, fmt.Errorf("X11 error code=%d major=%d seq=%d", hdr[1], hdr[10], seq)
+			}
+			// Stale error from an earlier async request; ignore and keep reading for wantSeq.
+			continue
+		case 1: // X11 Reply
+			extraWords := binary.LittleEndian.Uint32(hdr[4:8])
+			if extraWords > maxX11ReplyWords {
+				return hdr, nil, fmt.Errorf("X11 reply extra length too large: %d words", extraWords)
+			}
+			var extra []byte
+			if extraWords > 0 {
+				extra = make([]byte, int(extraWords)*4)
+				if _, err := io.ReadFull(c.conn, extra); err != nil {
+					return hdr, nil, err
+				}
+			}
+			if seq == wantSeq {
+				return hdr, extra, nil
+			}
+		default: // X11 Event (32 bytes; GenericEvent opcode 35 may carry extra words)
+			if (pktType & 0x7f) == 35 {
+				extraWords := binary.LittleEndian.Uint32(hdr[4:8])
+				if extraWords > maxX11ReplyWords {
+					return hdr, nil, fmt.Errorf("X11 generic event too large: %d words", extraWords)
+				}
+				if extraWords > 0 {
+					if _, err := io.CopyN(io.Discard, c.conn, int64(extraWords)*4); err != nil {
+						return hdr, nil, err
+					}
+				}
+			}
+		}
+	}
 }
 
 func pad4(n int) int {
@@ -77,6 +140,8 @@ func pad4(n int) int {
 
 func readXAuthCookie() (string, []byte) {
 	paths := []string{os.Getenv("XAUTHORITY"), "/var/tmp/.Xauthority", "/root/.Xauthority"}
+	var fallbackName string
+	var fallbackCookie []byte
 	for _, p := range paths {
 		if p == "" {
 			continue
@@ -97,7 +162,12 @@ func readXAuthCookie() (string, []byte) {
 				break
 			}
 			numLen := int(binary.BigEndian.Uint16(data[off : off+2]))
-			off += 2 + numLen
+			off += 2
+			if off+numLen > len(data) {
+				break
+			}
+			dispNum := string(data[off : off+numLen])
+			off += numLen
 			if off+2 > len(data) {
 				break
 			}
@@ -119,11 +189,16 @@ func readXAuthCookie() (string, []byte) {
 			cookie := data[off : off+cookieLen]
 			off += cookieLen
 			if name == "MIT-MAGIC-COOKIE-1" && len(cookie) > 0 {
-				return name, cookie
+				if dispNum == "0" || dispNum == "" {
+					return name, cookie
+				}
+				if fallbackCookie == nil {
+					fallbackName, fallbackCookie = name, cookie
+				}
 			}
 		}
 	}
-	return "", nil
+	return fallbackName, fallbackCookie
 }
 
 func (c *X11Client) handshake() error {
@@ -207,8 +282,8 @@ func (c *X11Client) handshake() error {
 }
 
 func (c *X11Client) newID() uint32 {
-	c.ridNext++
-	return c.ridBase | (c.ridNext & c.ridMask)
+	n := c.ridNext.Add(1)
+	return c.ridBase | (n & c.ridMask)
 }
 
 func (c *X11Client) CreateOverlayWindow(x, y int16, w, h uint16) (uint32, error) {
@@ -304,25 +379,16 @@ func (c *X11Client) RaiseWindow(wid uint32) error {
 	return c.writeReq(req)
 }
 
-// Sync 发送 GetInputFocus（opcode 43）并等待 32 字节回复，确保之前写入的请求已被 Xorg 处理完。
+// Sync 发送 GetInputFocus（opcode 43）并等待对应序列号回复，确保之前写入的请求已被 Xorg 处理完。
 // 仅限无事件循环的独立短连接调用。
 func (c *X11Client) Sync() error {
 	req := []byte{43, 0, 1, 0} // GetInputFocus, length=1
-	if err := c.writeReq(req); err != nil {
+	seq, err := c.writeReqSeq(req)
+	if err != nil {
 		return err
 	}
-	hdr := make([]byte, 32)
-	for {
-		if _, err := io.ReadFull(c.conn, hdr); err != nil {
-			return err
-		}
-		if hdr[0] == 1 {
-			return nil
-		}
-		if hdr[0] == 0 {
-			continue
-		}
-	}
+	_, _, err = c.readReply(seq)
+	return err
 }
 
 // PutGrayImage 将灰度图按 Xorg 根窗口位深编码并自动分条带发送（支持 8/16/24/32 bpp）

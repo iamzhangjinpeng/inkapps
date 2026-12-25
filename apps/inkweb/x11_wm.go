@@ -3,12 +3,12 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // QueryTree 返回 root 下的所有顶层窗口 ID（仅在独立短连接上调用，避免与事件循环并发读）
@@ -17,30 +17,16 @@ func (c *X11Client) QueryTree(win uint32) ([]uint32, error) {
 	req[0] = 15 // QueryTree
 	binary.LittleEndian.PutUint16(req[2:4], 2)
 	binary.LittleEndian.PutUint32(req[4:8], win)
-	if err := c.writeReq(req); err != nil {
+	seq, err := c.writeReqSeq(req)
+	if err != nil {
 		return nil, err
 	}
-	hdr := make([]byte, 32)
-	for {
-		if _, err := io.ReadFull(c.conn, hdr); err != nil {
-			return nil, err
-		}
-		if hdr[0] == 1 {
-			break
-		}
-		if hdr[0] == 0 {
-			return nil, io.ErrUnexpectedEOF
-		}
+	hdr, extra, err := c.readReply(seq)
+	if err != nil {
+		return nil, err
 	}
-	extraWords := int(binary.LittleEndian.Uint32(hdr[4:8]))
 	nChildren := int(binary.LittleEndian.Uint16(hdr[16:18]))
-	extra := make([]byte, extraWords*4)
-	if len(extra) > 0 {
-		if _, err := io.ReadFull(c.conn, extra); err != nil {
-			return nil, err
-		}
-	}
-	out := make([]uint32, 0, nChildren)
+	out := make([]uint32, 0, min(nChildren, len(extra)/4))
 	for i := 0; i < nChildren && (i+1)*4 <= len(extra); i++ {
 		out = append(out, binary.LittleEndian.Uint32(extra[i*4:(i+1)*4]))
 	}
@@ -58,30 +44,16 @@ func (c *X11Client) GetWMName(win uint32) (string, error) {
 	binary.LittleEndian.PutUint32(req[12:16], 0) // AnyPropertyType
 	binary.LittleEndian.PutUint32(req[16:20], 0) // long-offset
 	binary.LittleEndian.PutUint32(req[20:24], 64)
-	if err := c.writeReq(req); err != nil {
+	seq, err := c.writeReqSeq(req)
+	if err != nil {
 		return "", err
 	}
-	hdr := make([]byte, 32)
-	for {
-		if _, err := io.ReadFull(c.conn, hdr); err != nil {
-			return "", err
-		}
-		if hdr[0] == 1 {
-			break
-		}
-		if hdr[0] == 0 {
-			return "", nil
-		}
+	hdr, extra, err := c.readReply(seq)
+	if err != nil {
+		return "", nil
 	}
-	extraWords := int(binary.LittleEndian.Uint32(hdr[4:8]))
 	valLen := int(binary.LittleEndian.Uint32(hdr[16:20]))
-	extra := make([]byte, extraWords*4)
-	if len(extra) > 0 {
-		if _, err := io.ReadFull(c.conn, extra); err != nil {
-			return "", err
-		}
-	}
-	if valLen > len(extra) {
+	if valLen < 0 || valLen > len(extra) {
 		valLen = len(extra)
 	}
 	return string(extra[:valLen]), nil
@@ -97,21 +69,15 @@ func (c *X11Client) InternAtom(name string) (uint32, error) {
 	binary.LittleEndian.PutUint16(req[2:4], uint16(len(req)/4))
 	binary.LittleEndian.PutUint16(req[4:6], uint16(len(b)))
 	copy(req[8:], b)
-	if err := c.writeReq(req); err != nil {
+	seq, err := c.writeReqSeq(req)
+	if err != nil {
 		return 0, err
 	}
-	hdr := make([]byte, 32)
-	for {
-		if _, err := io.ReadFull(c.conn, hdr); err != nil {
-			return 0, err
-		}
-		if hdr[0] == 1 {
-			return binary.LittleEndian.Uint32(hdr[8:12]), nil
-		}
-		if hdr[0] == 0 {
-			return 0, nil
-		}
+	hdr, _, err := c.readReply(seq)
+	if err != nil {
+		return 0, nil
 	}
+	return binary.LittleEndian.Uint32(hdr[8:12]), nil
 }
 
 // GetWMClass 读取指定窗口的 WM_CLASS（atom 67）
@@ -124,30 +90,16 @@ func (c *X11Client) GetWMClass(win uint32) (string, error) {
 	binary.LittleEndian.PutUint32(req[12:16], 0) // AnyPropertyType
 	binary.LittleEndian.PutUint32(req[16:20], 0)
 	binary.LittleEndian.PutUint32(req[20:24], 64)
-	if err := c.writeReq(req); err != nil {
+	seq, err := c.writeReqSeq(req)
+	if err != nil {
 		return "", err
 	}
-	hdr := make([]byte, 32)
-	for {
-		if _, err := io.ReadFull(c.conn, hdr); err != nil {
-			return "", err
-		}
-		if hdr[0] == 1 {
-			break
-		}
-		if hdr[0] == 0 {
-			return "", nil
-		}
+	hdr, extra, err := c.readReply(seq)
+	if err != nil {
+		return "", nil
 	}
-	extraWords := int(binary.LittleEndian.Uint32(hdr[4:8]))
 	valLen := int(binary.LittleEndian.Uint32(hdr[16:20]))
-	extra := make([]byte, extraWords*4)
-	if len(extra) > 0 {
-		if _, err := io.ReadFull(c.conn, extra); err != nil {
-			return "", err
-		}
-	}
-	if valLen > len(extra) {
+	if valLen < 0 || valLen > len(extra) {
 		valLen = len(extra)
 	}
 	return strings.ReplaceAll(string(extra[:valLen]), "\x00", " "), nil
@@ -166,29 +118,15 @@ func (c *X11Client) GetWMPid(win uint32, pidAtom uint32) (int, error) {
 	binary.LittleEndian.PutUint32(req[12:16], 6) // CARDINAL
 	binary.LittleEndian.PutUint32(req[16:20], 0)
 	binary.LittleEndian.PutUint32(req[20:24], 1)
-	if err := c.writeReq(req); err != nil {
+	seq, err := c.writeReqSeq(req)
+	if err != nil {
 		return 0, err
 	}
-	hdr := make([]byte, 32)
-	for {
-		if _, err := io.ReadFull(c.conn, hdr); err != nil {
-			return 0, err
-		}
-		if hdr[0] == 1 {
-			break
-		}
-		if hdr[0] == 0 {
-			return 0, nil
-		}
+	hdr, extra, err := c.readReply(seq)
+	if err != nil {
+		return 0, nil
 	}
-	extraWords := int(binary.LittleEndian.Uint32(hdr[4:8]))
 	valLen := int(binary.LittleEndian.Uint32(hdr[16:20]))
-	extra := make([]byte, extraWords*4)
-	if len(extra) > 0 {
-		if _, err := io.ReadFull(c.conn, extra); err != nil {
-			return 0, err
-		}
-	}
 	if valLen >= 1 && len(extra) >= 4 {
 		return int(binary.LittleEndian.Uint32(extra[:4])), nil
 	}
@@ -199,12 +137,20 @@ func (c *X11Client) GetWMPid(win uint32, pidAtom uint32) (int, error) {
 func (c *X11Client) SetWMName(win uint32, name string) error {
 	b := []byte(name)
 	pad := pad4(len(b))
-	req := make([]byte, 24+len(b)+pad)
+	reqLen := 24 + len(b) + pad
+	maxLen := 65535 * 4
+	if c.maxReqBytes > 0 && c.maxReqBytes < maxLen {
+		maxLen = c.maxReqBytes
+	}
+	if reqLen > maxLen {
+		return fmt.Errorf("SetWMName payload too large (%d > %d)", reqLen, maxLen)
+	}
+	req := make([]byte, reqLen)
 	req[0] = 18 // ChangeProperty
 	req[1] = 0  // Replace
-	binary.LittleEndian.PutUint16(req[2:4], uint16(len(req)/4))
+	binary.LittleEndian.PutUint16(req[2:4], uint16(reqLen/4))
 	binary.LittleEndian.PutUint32(req[4:8], win)
-	binary.LittleEndian.PutUint32(req[8:12], 39) // WM_NAME
+	binary.LittleEndian.PutUint32(req[8:12], 39)  // WM_NAME
 	binary.LittleEndian.PutUint32(req[12:16], 31) // STRING
 	req[16] = 8
 	binary.LittleEndian.PutUint32(req[20:24], uint32(len(b)))
@@ -275,6 +221,7 @@ func fixKindleBrowserWindow(selfWID uint32, runDir string, targetPID int, cached
 		return false, 0
 	}
 	defer c.Close()
+	_ = c.conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	children, err := c.QueryTree(c.rootID)
 	if err != nil {
@@ -347,6 +294,7 @@ func restoreKindleTopBars(runDir string) {
 		return
 	}
 	defer c.Close()
+	_ = c.conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	remapped := false
 	for _, line := range strings.Split(string(b), "\n") {

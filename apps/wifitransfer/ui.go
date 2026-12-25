@@ -137,8 +137,19 @@ func RenderScreen(
 
 	urlBoxH := scale(42)
 	c.StrokeRoundedRect(cx, cy, cw, urlBoxH, scale(10), 2, grayBlack, grayBackdrop)
-	uw := ui.MeasureString(urlFace, serverURL)
-	c.DrawText(urlFace, serverURL, cx+(cw-uw)/2, cy+(urlBoxH-urlFace.Metrics().Height.Ceil())/2, grayBlack, 2)
+	uFace := urlFace
+	maxURLW := cw - scale(16)
+	for px := scale(17); px >= scale(9); px-- {
+		cand := ui.MustFace(fb, ui.FontSans, px)
+		if ui.MeasureString(cand, serverURL) <= maxURLW {
+			uFace = cand
+			break
+		}
+		uFace = cand
+	}
+	dispURL := truncateToWidth(uFace, serverURL, maxURLW)
+	uw := ui.MeasureString(uFace, dispURL)
+	c.DrawText(uFace, dispURL, cx+(cw-uw)/2, cy+(urlBoxH-uFace.Metrics().Height.Ceil())/2, grayBlack, 1)
 	cy += urlBoxH + scale(12)
 
 	pathInfo := fmt.Sprintf("传书 -> %s   ·   传图 -> %s", shortenKindlePath(booksDir), shortenKindlePath(photosDir))

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -11,12 +12,56 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 var kindleBgServices = []string{
 	"webreader", "kfxreader", "kfxview", "todo", "tmd", "rcm", "archive", "scanner", "stackdumpd",
+}
+
+var allowedKindleServices = func() map[string]bool {
+	m := make(map[string]bool, len(kindleBgServices)+1)
+	for _, s := range kindleBgServices {
+		m[s] = true
+	}
+	m["kppmainapp"] = true
+	return m
+}()
+
+func isAllowedKindleService(name string) bool {
+	return allowedKindleServices[strings.TrimSpace(name)]
+}
+
+func sanitizeCorePattern(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || len(v) > 128 {
+		return ""
+	}
+	if strings.ContainsAny(v, "\x00\r\n") {
+		return ""
+	}
+	return v
+}
+
+// ensurePrivateRunDir creates runDir with 0700 permissions and rejects symlinks.
+func ensurePrivateRunDir(runDir string) error {
+	if st, err := os.Lstat(runDir); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("runDir %q must not be a symlink", runDir)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("runDir %q is not a directory", runDir)
+		}
+		_ = os.Chmod(runDir, 0o700)
+		return nil
+	}
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(runDir, 0o700)
+	return nil
 }
 
 func memTotalMB() int {
@@ -123,13 +168,40 @@ func pidofFirst(name string) int {
 	return pid
 }
 
+func readFileTail(path string, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+		_, _ = f.Seek(-maxBytes, io.SeekEnd)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func kppLogShowsMainReturned(logText string, kp int) bool {
+	pidTag := fmt.Sprintf("[%d]", kp)
+	for _, line := range strings.Split(logText, "\n") {
+		if strings.Contains(line, pidTag) && strings.Contains(line, "main() returns") {
+			return true
+		}
+	}
+	return false
+}
+
 func stopKPPMainApp() {
 	kp := pidofFirst("KPPMainApp")
 	var flagFile string
 	if b, err := os.ReadFile("/etc/upstart/kppmainapp.conf"); err == nil {
 		for _, line := range strings.Split(string(b), "\n") {
 			if strings.HasPrefix(line, "env KPPMAINAPP_FLAG_FILE=") {
-				flagFile = strings.TrimSpace(strings.TrimPrefix(line, "env KPPMAINAPP_FLAG_FILE="))
+				v := strings.TrimSpace(strings.TrimPrefix(line, "env KPPMAINAPP_FLAG_FILE="))
+				flagFile = strings.Trim(v, `"'`)
 				break
 			}
 		}
@@ -148,7 +220,7 @@ func stopKPPMainApp() {
 
 	start := time.Now()
 	how := "exit"
-	ticker := time.NewTicker(50 * time.Millisecond)
+	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	deadline := time.After(10 * time.Second)
 
@@ -168,8 +240,8 @@ loop:
 			break loop
 		case <-ticker.C:
 			if how == "exit" && kp > 1 && syscall.Kill(kp, 0) == nil {
-				out, _ := runKillTimeout(1*time.Second, "tail", "-n", "40", "/var/log/messages")
-				if strings.Contains(out, fmt.Sprintf("[%d]", kp)) && strings.Contains(out, "main() returns") {
+				tail := readFileTail("/var/log/messages", 8192)
+				if kppLogShowsMainReturned(tail, kp) {
 					if flagFile != "" {
 						_ = os.Remove(flagFile)
 					}
@@ -182,23 +254,39 @@ loop:
 	log.Printf("ui: KPPMainApp stopped (%dms, %s)", time.Since(start).Milliseconds(), how)
 }
 
+var (
+	splashMu     sync.Mutex
+	activeSplash struct {
+		cmd  *exec.Cmd
+		done chan struct{}
+		mode string
+	}
+)
+
 func startSplashProcess(selfBin, runDir, mode, title, sub string) {
 	if runtime.GOOS != "linux" {
 		return
 	}
-	// If same mode splash is already alive, keep it.
-	if pidB, err := os.ReadFile(filepath.Join(runDir, "splash.pid")); err == nil {
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(pidB))); err == nil && pid > 1 && syscall.Kill(pid, 0) == nil {
-			if mB, err := os.ReadFile(filepath.Join(runDir, "splash.mode")); err == nil && strings.TrimSpace(string(mB)) == mode {
+	splashMu.Lock()
+	if activeSplash.cmd != nil {
+		select {
+		case <-activeSplash.done:
+			activeSplash.cmd = nil
+			activeSplash.done = nil
+			activeSplash.mode = ""
+		default:
+			if activeSplash.mode == mode {
+				splashMu.Unlock()
 				return
 			}
-			stopSplashProcess(runDir)
 		}
 	}
+	splashMu.Unlock()
+	stopSplashProcess(runDir)
 
 	readyFile := filepath.Join(runDir, "splash.ready")
 	_ = os.Remove(readyFile)
-	_ = os.WriteFile(filepath.Join(runDir, "splash.mode"), []byte(mode+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(runDir, "splash.mode"), []byte(mode+"\n"), 0o600)
 
 	cmd := exec.Command(selfBin, "-splash", "-splash-text", title, "-splash-sub", sub, "-ready-file", readyFile)
 	cmd.Env = append(os.Environ(), "DISPLAY=:0", "GOMEMLIMIT=8MiB", "GOGC=20")
@@ -207,15 +295,29 @@ func startSplashProcess(selfBin, runDir, mode, title, sub string) {
 		log.Printf("ui: start splash failed: %v", err)
 		return
 	}
-	_ = os.WriteFile(filepath.Join(runDir, "splash.pid"), []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o644)
-	go func() { _ = cmd.Wait() }()
+	done := make(chan struct{})
+	splashMu.Lock()
+	activeSplash.cmd = cmd
+	activeSplash.done = done
+	activeSplash.mode = mode
+	splashMu.Unlock()
+
+	_ = os.WriteFile(filepath.Join(runDir, "splash.pid"), []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600)
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
 
 	// Wait up to 5s for first frame painted + Sync
 	for i := 0; i < 100; i++ {
 		if _, err := os.Stat(readyFile); err == nil {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-done:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
 
@@ -247,12 +349,15 @@ func uiTakeover(runDir, reqMode string) string {
 		return mode
 	}
 
-	// Save original epdcMode & preventScreenSaver so exit always restores Kindle cleanly
+	// Save original epdcMode, preventScreenSaver & flAuto so exit always restores Kindle cleanly
 	if epdc, err := runKillTimeout(2*time.Second, "lipc-get-prop", "com.lab126.winmgr", "epdcMode"); err == nil && epdc != "" {
-		_ = os.WriteFile(filepath.Join(uiDir, "epdc_mode"), []byte(epdc+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(uiDir, "epdc_mode"), []byte(epdc+"\n"), 0o600)
 	}
 	if ss, err := runKillTimeout(2*time.Second, "lipc-get-prop", "com.lab126.powerd", "preventScreenSaver"); err == nil && (ss == "0" || ss == "1") {
-		_ = os.WriteFile(filepath.Join(uiDir, "prevent_ss"), []byte(ss+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(uiDir, "prevent_ss"), []byte(ss+"\n"), 0o600)
+	}
+	if fa, err := runKillTimeout(2*time.Second, "lipc-get-prop", "com.lab126.powerd", "flAuto"); err == nil && (fa == "0" || fa == "1") {
+		_ = os.WriteFile(filepath.Join(uiDir, "fl_auto"), []byte(fa+"\n"), 0o600)
 	}
 
 	var stopped []string
@@ -314,17 +419,17 @@ func uiRestore(selfBin, runDir string) {
 	var stopped []string
 	if b, err := os.ReadFile(filepath.Join(uiDir, "stopped.svcs")); err == nil {
 		for _, line := range strings.Split(string(b), "\n") {
-			if s := strings.TrimSpace(line); s != "" {
+			if s := strings.TrimSpace(line); isAllowedKindleService(s) {
 				stopped = append(stopped, s)
 			}
 		}
 	}
 	clearUpstartRestarts(stopped)
 
-	// 1. Restore core_pattern, epdcMode & preventScreenSaver synchronously so a quick
+	// 1. Restore core_pattern, epdcMode, preventScreenSaver & flAuto synchronously so a quick
 	// relaunch can never capture our sentinel as the "original" value.
 	if b, err := os.ReadFile(filepath.Join(uiDir, "core_pattern")); err == nil {
-		if orig := strings.TrimSpace(string(b)); orig != "" {
+		if orig := sanitizeCorePattern(string(b)); orig != "" {
 			_ = os.WriteFile("/proc/sys/kernel/core_pattern", []byte(orig+"\n"), 0o644)
 		}
 	}
@@ -335,11 +440,22 @@ func uiRestore(selfBin, runDir string) {
 			_, _ = runKillTimeout(2*time.Second, "lipc-set-prop", "-s", "com.lab126.winmgr", "epdcMode", orig)
 			log.Printf("ui: restored epdcMode=%s (was %s)", orig, cur)
 		}
+	} else if _, err := os.Stat(filepath.Join(uiDir, "hw_dark_touched")); err == nil {
+		// Fallback to Y8 if initial read timed out and dark mode was mutated during session.
+		_, _ = runKillTimeout(2*time.Second, "lipc-set-prop", "-s", "com.lab126.winmgr", "epdcMode", "Y8")
 	}
 	if b, err := os.ReadFile(filepath.Join(uiDir, "prevent_ss")); err == nil {
 		orig := strings.TrimSpace(string(b))
 		if orig == "0" || orig == "1" {
 			_, _ = runKillTimeout(2*time.Second, "lipc-set-prop", "-i", "com.lab126.powerd", "preventScreenSaver", orig)
+		}
+	} else if _, err := os.Stat(filepath.Join(uiDir, "hw_awake_touched")); err == nil {
+		_, _ = runKillTimeout(2*time.Second, "lipc-set-prop", "-i", "com.lab126.powerd", "preventScreenSaver", "0")
+	}
+	if b, err := os.ReadFile(filepath.Join(uiDir, "fl_auto")); err == nil {
+		orig := strings.TrimSpace(string(b))
+		if orig == "1" {
+			_, _ = runKillTimeout(2*time.Second, "lipc-set-prop", "-i", "com.lab126.powerd", "flAuto", "1")
 		}
 	}
 
@@ -396,12 +512,12 @@ func uiRestore(selfBin, runDir string) {
 	_ = os.RemoveAll(uiDir)
 	log.Printf("ui: restore complete (mode=%s)", mode)
 
-	// 5. Detached async restore of non-critical background services
+	// 5. Detached async restore of non-critical background services using positional args (zero shell interpolation)
 	if mode == "kpp_stop" && len(stopped) > 0 {
 		var bgList []string
 		hasStackdump := false
 		for _, s := range stopped {
-			if s == "kppmainapp" {
+			if !isAllowedKindleService(s) || s == "kppmainapp" {
 				continue
 			}
 			if s == "stackdumpd" {
@@ -410,19 +526,15 @@ func uiRestore(selfBin, runDir string) {
 			}
 			bgList = append(bgList, s)
 		}
-		var sb strings.Builder
-		if len(bgList) > 0 {
-			sb.WriteString("for s in " + strings.Join(bgList, " ") + "; do ")
-			sb.WriteString("[ -f '" + activeFile + "' ] && exit 0; ")
-			sb.WriteString("timeout -s KILL 4 start \"$s\" >/dev/null 2>&1 || timeout -t 4 -s KILL start \"$s\" >/dev/null 2>&1 || start \"$s\" >/dev/null 2>&1 || true; ")
-			sb.WriteString("done; ")
-		}
 		if hasStackdump {
-			sb.WriteString("[ -f '" + activeFile + "' ] && exit 0; ")
-			sb.WriteString("timeout -s KILL 4 start stackdumpd >/dev/null 2>&1 || timeout -t 4 -s KILL start stackdumpd >/dev/null 2>&1 || start stackdumpd >/dev/null 2>&1 || true; ")
+			bgList = append(bgList, "stackdumpd")
 		}
-		if sb.Len() > 0 {
-			bgCmd := exec.Command("sh", "-c", sb.String())
+		if len(bgList) > 0 {
+			const bgRestoreScript = `active="$1"; shift; for s in "$@"; do [ -f "$active" ] && exit 0; timeout -s KILL 4 start "$s" >/dev/null 2>&1 || timeout -t 4 -s KILL start "$s" >/dev/null 2>&1 || start "$s" >/dev/null 2>&1 || true; done`
+			args := make([]string, 0, len(bgList)+4)
+			args = append(args, "-c", bgRestoreScript, "_", activeFile)
+			args = append(args, bgList...)
+			bgCmd := exec.Command("sh", args...)
 			bgCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 			_ = bgCmd.Start()
 		}

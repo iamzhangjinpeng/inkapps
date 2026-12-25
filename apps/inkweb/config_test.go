@@ -293,3 +293,71 @@ func TestProbeHeadProtocolNoiseFallsBackToRangedGet(t *testing.T) {
 		t.Fatalf("expected connection refused after HEAD noise, got ok=%v reason=%q", ok, reason)
 	}
 }
+
+func TestConfigServerRejectsForeignHostOnGetAndRequiresPairToken(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cs := &ConfigServer{
+		cfgPath:   cfgPath,
+		url:       "http://192.168.1.50:8899/?k=deadbeef12345678",
+		host:      "192.168.1.50:8899",
+		pairToken: "deadbeef12345678",
+	}
+	h := cs.handler()
+
+	// Foreign Host on GET /api/config (DNS rebinding) must be rejected.
+	reqDNS := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8899/api/config", nil)
+	reqDNS.Host = "evil.example:8899"
+	reqDNS.Header.Set("X-Inkapps-Token", cs.pairToken)
+	recDNS := httptest.NewRecorder()
+	h.ServeHTTP(recDNS, reqDNS)
+	if recDNS.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on foreign Host GET /api/config, got %d", recDNS.Code)
+	}
+
+	// Missing pair token must be rejected on both / and /api/config.
+	reqNoTok := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8899/api/config", nil)
+	reqNoTok.Host = cs.host
+	recNoTok := httptest.NewRecorder()
+	h.ServeHTTP(recNoTok, reqNoTok)
+	if recNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without pair token, got %d", recNoTok.Code)
+	}
+
+	// Visiting /?k=<token> sets HttpOnly cookie and redirects to /.
+	reqPair := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8899/?k="+cs.pairToken, nil)
+	reqPair.Host = cs.host
+	recPair := httptest.NewRecorder()
+	h.ServeHTTP(recPair, reqPair)
+	if recPair.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect after pairing, got %d", recPair.Code)
+	}
+	cookies := recPair.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly pairing cookie, got %+v", cookies)
+	}
+
+	// Paired cookie grants GET /api/config and sets security headers.
+	reqOK := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8899/api/config", nil)
+	reqOK.Host = cs.host
+	reqOK.AddCookie(cookies[0])
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 with pairing cookie, got %d", recOK.Code)
+	}
+	if recOK.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options: DENY header")
+	}
+
+	// Cross-site Sec-Fetch-Site must be rejected even with cookie.
+	reqCSRF := httptest.NewRequest(http.MethodPost, "http://192.168.1.50:8899/api/open", bytes.NewBufferString(`{"url":"https://example.com"}`))
+	reqCSRF.Host = cs.host
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	reqCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCSRF.AddCookie(cookies[0])
+	recCSRF := httptest.NewRecorder()
+	h.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site Sec-Fetch-Site, got %d", recCSRF.Code)
+	}
+}

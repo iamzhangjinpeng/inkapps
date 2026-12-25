@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/lanhttp"
 )
 
 // ---------------------------------------------------------------------------
@@ -52,38 +53,45 @@ func (ts *TransferServer) resolveSafePath(raw string, allowRoot bool) (string, s
 		return "", "", fmt.Errorf("程序二进制目录受保护")
 	}
 
-	// NOTE: the checks above are purely lexical. Symlinks inside rootDir would be followed
-	// by os.Stat/Open below; on Kindle /mnt/us is VFAT (no symlink support) so this cannot
-	// be exploited there. If rootDir ever moves to a POSIX filesystem, add an EvalSymlinks
-	// containment check here.
 	abs := filepath.Join(ts.rootDir, filepath.FromSlash(cleaned))
 	relCheck, err := filepath.Rel(ts.rootDir, abs)
 	if err != nil || strings.HasPrefix(relCheck, "..") {
 		return "", "", fmt.Errorf("路径越界")
 	}
+	// Symlink containment check for POSIX filesystems (harmless no-op on Kindle VFAT).
+	if err := ensureWithinRootReal(ts.rootDir, abs); err != nil {
+		return "", "", err
+	}
 	return cleaned, abs, nil
 }
 
-// sameOriginBrowserRequest reports whether a request targets our advertised host and (when
-// driven by a browser) comes from our own web UI. Checking ts.host blocks DNS rebinding;
-// Origin/Referer checks block cross-site browser POSTs while still allowing header-less
-// clients such as curl.
-func (ts *TransferServer) sameOriginBrowserRequest(r *http.Request) bool {
-	if ts.host != "" && !strings.EqualFold(r.Host, ts.host) {
-		return false
+func ensureWithinRootReal(rootDir, targetAbs string) error {
+	realRoot, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		realRoot = filepath.Clean(rootDir)
 	}
-	want := "http://" + r.Host
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		return strings.EqualFold(origin, want)
-	}
-	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
-		u, err := url.Parse(ref)
-		if err != nil {
-			return false
+	probe := targetAbs
+	for {
+		realProbe, err := filepath.EvalSymlinks(probe)
+		if err == nil {
+			rel, rerr := filepath.Rel(realRoot, realProbe)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("禁止访问越界符号链接")
+			}
+			return nil
 		}
-		return strings.EqualFold(u.Scheme, "http") && strings.EqualFold(u.Host, r.Host)
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return nil
+		}
+		probe = parent
 	}
-	return true
+}
+
+// sameOriginBrowserRequest reports whether a request targets our advertised host and (when
+// driven by a browser) comes from our own web UI.
+func (ts *TransferServer) sameOriginBrowserRequest(r *http.Request) bool {
+	return lanhttp.SameOrigin(r, ts.host)
 }
 
 func (ts *TransferServer) requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
@@ -94,10 +102,13 @@ func (ts *TransferServer) requireSameOrigin(w http.ResponseWriter, r *http.Reque
 	return true
 }
 
-func (ts *TransferServer) ensureSafeSubdir(baseRel, subRel string) (string, string, error) {
+func (ts *TransferServer) resolveSafeSubdir(baseRel, subRel string) (string, string, error) {
 	parts := strings.Split(strings.Trim(subRel, "/"), "/")
 	curRel := baseRel
 	for _, p := range parts {
+		if p == ".." {
+			return "", "", fmt.Errorf("禁止跨目录上传")
+		}
 		cleanP := sanitizeFolderName(p)
 		if cleanP == "" {
 			continue
@@ -108,7 +119,11 @@ func (ts *TransferServer) ensureSafeSubdir(baseRel, subRel string) (string, stri
 			curRel = curRel + "/" + cleanP
 		}
 	}
-	rel, abs, err := ts.resolveSafePath(curRel, true)
+	return ts.resolveSafePath(curRel, true)
+}
+
+func (ts *TransferServer) ensureSafeSubdir(baseRel, subRel string) (string, string, error) {
+	rel, abs, err := ts.resolveSafeSubdir(baseRel, subRel)
 	if err != nil {
 		return "", "", err
 	}

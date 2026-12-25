@@ -60,6 +60,9 @@ type OverlayUI struct {
 	hwLightCh chan int
 	hwDarkCh  chan bool
 	hwAwakeCh chan bool
+	hwStop    chan struct{}
+	hwDone    chan struct{}
+	closeOnce sync.Once
 
 	expanded  bool
 	exiting   bool
@@ -95,21 +98,28 @@ func newOverlayUI(
 		hwLightCh:    make(chan int, 1),
 		hwDarkCh:     make(chan bool, 1),
 		hwAwakeCh:    make(chan bool, 1),
+		hwStop:       make(chan struct{}),
+		hwDone:       make(chan struct{}),
 		onSwitchSite: onSwitchSite,
 		onRequestEnd: onRequestEnd,
 	}
 
 	go func() {
+		defer close(u.hwDone)
 		for {
 			select {
+			case <-u.hwStop:
+				return
 			case val := <-u.hwLightCh:
 				u.mu.Lock()
 				maxVal := u.hw.LightMax
 				u.mu.Unlock()
 				setFrontlightLevel(val, maxVal)
 			case dark := <-u.hwDarkCh:
+				_ = os.WriteFile(filepath.Join(u.runDir, "ui", "hw_dark_touched"), []byte("1\n"), 0o600)
 				setDarkModeState(dark)
 			case awake := <-u.hwAwakeCh:
+				_ = os.WriteFile(filepath.Join(u.runDir, "ui", "hw_awake_touched"), []byte("1\n"), 0o600)
 				setKeepAwakeState(awake)
 			}
 		}
@@ -210,10 +220,19 @@ func (u *OverlayUI) ShowLoadError(site SitePreset, reason string) {
 }
 
 func (u *OverlayUI) Close() {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.stopConfigServerLocked()
-	_ = u.x11.UnmapWindow(u.wid)
+	u.closeOnce.Do(func() {
+		u.mu.Lock()
+		u.exiting = true
+		u.stopConfigServerLocked()
+		_ = u.x11.UnmapWindow(u.wid)
+		u.mu.Unlock()
+
+		close(u.hwStop)
+		select {
+		case <-u.hwDone:
+		case <-time.After(2 * time.Second):
+		}
+	})
 }
 
 func (u *OverlayUI) stopConfigServerLocked() {
@@ -261,6 +280,10 @@ func (u *OverlayUI) startConfigServerLocked() {
 			go func() {
 				time.Sleep(150 * time.Millisecond)
 				u.mu.Lock()
+				if u.exiting {
+					u.mu.Unlock()
+					return
+				}
 				u.cfg = loadConfig(u.cfgPath)
 				_ = u.closePanelLocked()
 				u.mu.Unlock()
@@ -504,11 +527,25 @@ type sitesCallbacks struct {
 
 func (u *OverlayUI) makeSitesCallbacks() sitesCallbacks {
 	return sitesCallbacks{
-		onClose:    func() { _ = u.closePanelLocked() },
-		onBack:     func() { u.switchViewLocked(viewMain) },
-		onOpenQR:   func() { u.switchViewLocked(viewQR) },
-		onPrevPage: func() { if u.sitesPage > 0 { u.sitesPage--; _ = u.redrawLocked() } },
-		onNextPage: func() { u.sitesPage++; _ = u.redrawLocked() },
+		onClose:  func() { _ = u.closePanelLocked() },
+		onBack:   func() { u.switchViewLocked(viewMain) },
+		onOpenQR: func() { u.switchViewLocked(viewQR) },
+		onPrevPage: func() {
+			if u.sitesPage > 0 {
+				u.sitesPage--
+				_ = u.redrawLocked()
+			}
+		},
+		onNextPage: func() {
+			totalPages := (len(u.cfg.Sites) + 4) / 5
+			if totalPages < 1 {
+				totalPages = 1
+			}
+			if u.sitesPage+1 < totalPages {
+				u.sitesPage++
+				_ = u.redrawLocked()
+			}
+		},
 		onSelect: func(site SitePreset) {
 			u.cfg.ActiveSiteID = site.ID
 			_ = saveConfig(u.cfgPath, u.cfg)
@@ -994,7 +1031,17 @@ func renderQRPanel(fb *ui.FontBook, w, h int, serverURL, errMsg string, onRetry,
 
 	urlH := sc(38)
 	c.StrokeRoundedRect(cx, cy, cw, urlH, btnRad, 2, grayBlack, grayBackdrop)
-	drawCenteredText(c, urlFace, image.Rect(cx, cy, cx+cw, cy+urlH), serverURL, grayBlack, 2)
+	uFace := urlFace
+	maxURLW := cw - sc(14)
+	for px := sc(15); px >= sc(9); px-- {
+		cand := ui.MustFace(fb, ui.FontSans, px)
+		if ui.MeasureString(cand, serverURL) <= maxURLW {
+			uFace = cand
+			break
+		}
+		uFace = cand
+	}
+	drawCenteredText(c, uFace, image.Rect(cx, cy, cx+cw, cy+urlH), truncateText(uFace, serverURL, maxURLW), grayBlack, 1)
 
 	backR := image.Rect(cx, footY, cx+cw, footY+footH)
 	c.StrokeRoundedRect(backR.Min.X, backR.Min.Y, backR.Dx(), backR.Dy(), btnRad, 2, grayBlack, grayBlack)
