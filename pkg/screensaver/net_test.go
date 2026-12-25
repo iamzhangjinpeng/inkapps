@@ -73,4 +73,10 @@ func TestFirewallPortBoundsGuard(t *testing.T) {
 	if OpenFirewallPort(70000) {
 		t.Fatalf("out-of-range port should never open firewall")
 	}
+	if validIfaceName("wlan0; rm -rf /") {
+		t.Fatalf("shell metacharacter in iface should be rejected")
+	}
+	if !validIfaceName("wlan0") {
+		t.Fatalf("expected wlan0 to be valid")
+	}
 }

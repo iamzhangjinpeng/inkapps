@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const sleepGuardStateFile = "/tmp/inkapps-sleepguard.state"
+
 // SleepGuard temporarily inhibits Kindle auto-sleep via LIPC and restores the
 // original preventScreenSaver setting on Release().
 type SleepGuard struct {
@@ -30,6 +32,8 @@ func resolveLipcBin(name string) string {
 }
 
 // AcquireSleepGuard enables preventScreenSaver=1 on Kindle Linux if not already enabled.
+// It persists the pre-existing state in /tmp so a SIGKILL/OOM crash can still be recovered
+// cleanly on the next run, and avoids clobbering user state when lipc-get-prop fails.
 func AcquireSleepGuard() *SleepGuard {
 	g := &SleepGuard{}
 	if runtime.GOOS != "linux" {
@@ -43,13 +47,21 @@ func AcquireSleepGuard() *SleepGuard {
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
 	out, err := exec.CommandContext(ctx1, getProp, "com.lab126.powerd", "preventScreenSaver").Output()
 	cancel1()
-	prev := "0"
-	if err == nil {
-		if v := strings.TrimSpace(string(out)); v == "0" || v == "1" {
-			prev = v
-		}
+	if err != nil {
+		return g
+	}
+	prev := strings.TrimSpace(string(out))
+	if prev != "0" && prev != "1" {
+		return g
 	}
 	if prev == "1" {
+		// Check if a crashed inkapps instance left preventScreenSaver=1 behind.
+		if b, rerr := os.ReadFile(sleepGuardStateFile); rerr == nil {
+			if saved := strings.TrimSpace(string(b)); saved == "0" {
+				g.changed = true
+				g.prevVal = "0"
+			}
+		}
 		return g
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
@@ -58,6 +70,7 @@ func AcquireSleepGuard() *SleepGuard {
 	if err == nil {
 		g.changed = true
 		g.prevVal = prev
+		_ = os.WriteFile(sleepGuardStateFile, []byte(prev+"\n"), 0600)
 	}
 	return g
 }
@@ -69,7 +82,9 @@ func (g *SleepGuard) Release() {
 	}
 	if setProp := resolveLipcBin("lipc-set-prop"); setProp != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = exec.CommandContext(ctx, setProp, "com.lab126.powerd", "preventScreenSaver", g.prevVal).Run()
+		if exec.CommandContext(ctx, setProp, "com.lab126.powerd", "preventScreenSaver", g.prevVal).Run() == nil {
+			_ = os.Remove(sleepGuardStateFile)
+		}
 		cancel()
 	}
 	g.changed = false

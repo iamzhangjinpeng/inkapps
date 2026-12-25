@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -195,6 +196,7 @@ type mxcfbUpdateDataV1 struct {
 
 // FBDisplay writes directly to Linux /dev/fb0 and triggers i.MX EPDC refreshes.
 type FBDisplay struct {
+	mu         sync.Mutex
 	file       *os.File
 	mem        []byte
 	vinfo      fbVarScreenInfo
@@ -240,6 +242,8 @@ func (d *FBDisplay) Width() int  { return int(d.vinfo.Xres) }
 func (d *FBDisplay) Height() int { return int(d.vinfo.Yres) }
 
 func (d *FBDisplay) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	var firstErr error
 	if d.mem != nil {
 		if err := syscall.Munmap(d.mem); err != nil && firstErr == nil {
@@ -258,6 +262,8 @@ func (d *FBDisplay) Close() error {
 
 // Blit copies img to /dev/fb0 and submits an EPDC refresh ioctl.
 func (d *FBDisplay) Blit(img *image.Gray, rect image.Rectangle, mode RefreshMode) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.mem == nil {
 		return fmt.Errorf("framebuffer closed")
 	}

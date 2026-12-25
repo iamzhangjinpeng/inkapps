@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
@@ -27,6 +28,7 @@ type faceKey struct {
 
 // FontBook manages parsed system TrueType/OpenType fonts and caches sized faces.
 type FontBook struct {
+	mu        sync.Mutex
 	serif     *opentype.Font
 	sans      *opentype.Font
 	serifPath string
@@ -162,6 +164,11 @@ func (fb *FontBook) Face(role FontRole, sizePx int) (font.Face, error) {
 	if sizePx < 8 {
 		sizePx = 8
 	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if fb.faces == nil {
+		return nil, fmt.Errorf("font book is closed")
+	}
 	key := faceKey{role: role, size: sizePx}
 	if f, ok := fb.faces[key]; ok {
 		return f, nil
@@ -183,6 +190,8 @@ func (fb *FontBook) Face(role FontRole, sizePx int) (font.Face, error) {
 }
 
 func (fb *FontBook) Close() {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
 	for _, f := range fb.faces {
 		_ = f.Close()
 	}

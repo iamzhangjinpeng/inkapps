@@ -631,10 +631,15 @@ func readAlivePID() (int, bool) {
 	if err != nil {
 		return 0, false
 	}
-	// Staged binaries live at /tmp/inkapps-<app>; a replaced binary shows up as " (deleted)".
+	// Staged binaries live at /tmp/inkapps-<app> (a replaced binary shows up as " (deleted)").
+	// Also allow direct invocation (/mnt/us/inkapps/bin/<app>) when OwnerFile confirms the app name and PID.
 	exe = strings.TrimSuffix(exe, " (deleted)")
-	if !strings.HasPrefix(filepath.Base(exe), "inkapps-") {
-		return 0, false
+	base := filepath.Base(exe)
+	if !strings.HasPrefix(base, "inkapps-") {
+		owner, oerr := readOwnerFile()
+		if oerr != nil || owner.PID != pid || owner.App == "" || base != owner.App {
+			return 0, false
+		}
 	}
 	return pid, true
 }

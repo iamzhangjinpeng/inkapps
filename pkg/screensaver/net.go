@@ -1,8 +1,11 @@
 package screensaver
 
 import (
+	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -43,9 +46,15 @@ type ifaceAddr struct {
 // LocalIPv4 returns the best non-loopback, non-link-local LAN IPv4 address.
 // It skips Kindle USB gadget interfaces (usb*) and prefers Wi-Fi/Ethernet interfaces (wlan*, wl*, en*).
 func LocalIPv4() string {
+	ip, _ := LocalIPv4WithIface()
+	return ip
+}
+
+// LocalIPv4WithIface returns both the best LAN IPv4 address and its network interface name.
+func LocalIPv4WithIface() (string, string) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	var cands []ifaceAddr
 	for _, iface := range ifaces {
@@ -64,11 +73,16 @@ func LocalIPv4() string {
 			cands = append(cands, ifaceAddr{name: iface.Name, ip: ipNet.IP})
 		}
 	}
-	return pickBestIPv4(cands)
+	return pickBestIPv4WithIface(cands)
 }
 
 func pickBestIPv4(cands []ifaceAddr) string {
-	var fallback string
+	ip, _ := pickBestIPv4WithIface(cands)
+	return ip
+}
+
+func pickBestIPv4WithIface(cands []ifaceAddr) (string, string) {
+	var fallbackIP, fallbackIface string
 	for _, c := range cands {
 		name := strings.ToLower(c.name)
 		if strings.HasPrefix(name, "usb") {
@@ -81,18 +95,51 @@ func pickBestIPv4(cands []ifaceAddr) string {
 		}
 		ipStr := v4.String()
 		if strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wl") || strings.HasPrefix(name, "en") {
-			return ipStr
+			return ipStr, c.name
 		}
-		if fallback == "" {
-			fallback = ipStr
+		if fallbackIP == "" {
+			fallbackIP = ipStr
+			fallbackIface = c.name
 		}
 	}
-	return fallback
+	return fallbackIP, fallbackIface
 }
 
-// OpenFirewallPort temporarily inserts an INPUT ACCEPT rule for tcp/port on Linux (Kindle).
-// Returns true only if this call actually inserted the rule (so CloseFirewallPort won't remove pre-existing rules).
+func firewallMarkerPath(port int) string {
+	return filepath.Join("/tmp", fmt.Sprintf("inkapps-fw-%d.owned", port))
+}
+
+func validIfaceName(iface string) bool {
+	if iface == "" || len(iface) > 16 {
+		return false
+	}
+	for _, r := range iface {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func firewallRuleArgs(port int, iface string) []string {
+	p := strconv.Itoa(port)
+	if validIfaceName(iface) {
+		return []string{"-i", iface, "-p", "tcp", "--dport", p, "-j", "ACCEPT"}
+	}
+	return []string{"-p", "tcp", "--dport", p, "-j", "ACCEPT"}
+}
+
+// OpenFirewallPort temporarily inserts an INPUT ACCEPT rule for tcp/port on Linux (Kindle),
+// scoped to the active Wi-Fi interface when detected, and records ownership in /tmp so a rule
+// leaked by SIGKILL/OOM is still cleaned up on the next clean exit.
+// Returns true if this process owns closing the port (either newly inserted or adopted from a crash marker).
 func OpenFirewallPort(port int) bool {
+	_, iface := LocalIPv4WithIface()
+	return OpenFirewallPortOnIface(port, iface)
+}
+
+// OpenFirewallPortOnIface opens tcp/port optionally scoped to iface (empty means any interface).
+func OpenFirewallPortOnIface(port int, iface string) bool {
 	if runtime.GOOS != "linux" || port <= 0 || port > 65535 {
 		return false
 	}
@@ -100,14 +147,27 @@ func OpenFirewallPort(port int) bool {
 	if err != nil {
 		return false
 	}
-	p := strconv.Itoa(port)
-	if exec.Command(ipt, "-C", "INPUT", "-p", "tcp", "--dport", p, "-j", "ACCEPT").Run() == nil {
+	if !validIfaceName(iface) {
+		iface = ""
+	}
+	marker := firewallMarkerPath(port)
+	_, hadMarker := os.Stat(marker)
+	ruleArgs := firewallRuleArgs(port, iface)
+
+	checkArgs := append([]string{"-C", "INPUT"}, ruleArgs...)
+	if exec.Command(ipt, checkArgs...).Run() == nil {
+		// If a crash marker exists, adopt ownership so CloseFirewallPort cleans up the leaked rule.
+		return hadMarker == nil
+	}
+	insArgs := append([]string{"-I", "INPUT", "1"}, ruleArgs...)
+	if exec.Command(ipt, insArgs...).Run() != nil {
 		return false
 	}
-	return exec.Command(ipt, "-I", "INPUT", "1", "-p", "tcp", "--dport", p, "-j", "ACCEPT").Run() == nil
+	_ = os.WriteFile(marker, []byte(iface+"\n"), 0600)
+	return true
 }
 
-// CloseFirewallPort removes a temporary INPUT ACCEPT rule for tcp/port on Linux.
+// CloseFirewallPort removes temporary INPUT ACCEPT rules for tcp/port on Linux and clears its crash marker.
 func CloseFirewallPort(port int) {
 	if runtime.GOOS != "linux" || port <= 0 || port > 65535 {
 		return
@@ -116,6 +176,17 @@ func CloseFirewallPort(port int) {
 	if err != nil {
 		return
 	}
-	p := strconv.Itoa(port)
-	_ = exec.Command(ipt, "-D", "INPUT", "-p", "tcp", "--dport", p, "-j", "ACCEPT").Run()
+	marker := firewallMarkerPath(port)
+	savedIface := ""
+	if b, err := os.ReadFile(marker); err == nil {
+		savedIface = strings.TrimSpace(string(b))
+	}
+	if validIfaceName(savedIface) {
+		delArgs := append([]string{"-D", "INPUT"}, firewallRuleArgs(port, savedIface)...)
+		_ = exec.Command(ipt, delArgs...).Run()
+	}
+	// Also clean up any unscoped rule (e.g. from older versions or fallback).
+	delAny := append([]string{"-D", "INPUT"}, firewallRuleArgs(port, "")...)
+	_ = exec.Command(ipt, delAny...).Run()
+	_ = os.Remove(marker)
 }

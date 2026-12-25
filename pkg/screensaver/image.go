@@ -125,8 +125,9 @@ func RenderImageToGray(src image.Image, dstW, dstH int, fitMode string, dither b
 
 // Dither16 applies in-place Floyd-Steinberg error diffusion quantized to 16 e-ink grayscale levels (0, 17, ..., 255).
 func Dither16(img *image.Gray) {
-	w := img.Bounds().Dx()
-	h := img.Bounds().Dy()
+	b := img.Bounds()
+	w := b.Dx()
+	h := b.Dy()
 	if w <= 0 || h <= 0 {
 		return
 	}
@@ -135,7 +136,7 @@ func Dither16(img *image.Gray) {
 	next := make([]float32, w)
 
 	for y := 0; y < h; y++ {
-		off := y * img.Stride
+		off := img.PixOffset(b.Min.X, b.Min.Y+y)
 		for x := 0; x < w; x++ {
 			cur[x] = float32(img.Pix[off+x]) + next[x]
 			next[x] = 0
@@ -177,11 +178,12 @@ func Dither16(img *image.Gray) {
 // Rotate90CW rotates a grayscale image 90 degrees clockwise.
 // Used when the Kindle framebuffer is in landscape so portrait screensavers stay upright.
 func Rotate90CW(src *image.Gray) *image.Gray {
-	sw := src.Bounds().Dx()
-	sh := src.Bounds().Dy()
+	b := src.Bounds()
+	sw := b.Dx()
+	sh := b.Dy()
 	dst := image.NewGray(image.Rect(0, 0, sh, sw))
 	for y := 0; y < sh; y++ {
-		sOff := y * src.Stride
+		sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 		dstX := sh - 1 - y
 		for x := 0; x < sw; x++ {
 			dst.Pix[x*dst.Stride+dstX] = src.Pix[sOff+x]

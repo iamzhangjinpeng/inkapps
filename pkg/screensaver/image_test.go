@@ -110,3 +110,30 @@ func TestDecodeImageFileValidAndInvalid(t *testing.T) {
 		t.Fatalf("expected error for corrupt image file")
 	}
 }
+
+func TestDither16AndRotate90CWSubImage(t *testing.T) {
+	parent := image.NewGray(image.Rect(0, 0, 20, 20))
+	for y := 0; y < 20; y++ {
+		for x := 0; x < 20; x++ {
+			parent.SetGray(x, y, color.Gray{Y: uint8((x*7 + y*13) % 256)})
+		}
+	}
+	sub := parent.SubImage(image.Rect(4, 5, 12, 11)).(*image.Gray)
+	Dither16(sub)
+	for y := 5; y < 11; y++ {
+		for x := 4; x < 12; x++ {
+			if px := sub.GrayAt(x, y).Y; px%17 != 0 {
+				t.Fatalf("sub(%d,%d) not quantized to 16 levels: %d", x, y, px)
+			}
+		}
+	}
+
+	rot := Rotate90CW(sub)
+	if rot.Bounds().Dx() != 6 || rot.Bounds().Dy() != 8 {
+		t.Fatalf("unexpected rotated sub-image bounds: %v", rot.Bounds())
+	}
+	// Top-left of sub (4,5) rotates to (sh-1, 0) = (5, 0)
+	if got, want := rot.GrayAt(5, 0).Y, sub.GrayAt(4, 5).Y; got != want {
+		t.Fatalf("rot(5,0) = %d, want %d", got, want)
+	}
+}
