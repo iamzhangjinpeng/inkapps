@@ -851,6 +851,156 @@ func cleanAuthorName(s string) string {
 	return s
 }
 
+// cleanBookCloudTitle strips edition/series parentheticals and subtitles so
+// book titles render cleanly as prominent serif words inside the cloud.
+func cleanBookCloudTitle(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, "《》")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	orig := s
+
+	// Strip trailing or inline edition/series notes in parentheses or brackets.
+	for _, pair := range [][2]string{{"（", "）"}, {"(", ")"}, {"【", "】"}, {"[", "]"}} {
+		for {
+			start := strings.Index(s, pair[0])
+			if start < 0 {
+				break
+			}
+			end := strings.Index(s[start+len(pair[0]):], pair[1])
+			if end < 0 {
+				break
+			}
+			cand := strings.TrimSpace(s[:start] + s[start+len(pair[0])+end+len(pair[1]):])
+			if cand == "" {
+				break
+			}
+			s = cand
+		}
+	}
+
+	// Trim subtitles after colon/dash when the main title before it is meaningful.
+	for _, sep := range []string{"：", ": ", "——", " — ", " - "} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			prefix := strings.TrimSpace(s[:idx])
+			if len([]rune(prefix)) >= 2 {
+				s = prefix
+			}
+		}
+	}
+
+	s = strings.TrimSpace(s)
+	if s == "" {
+		s = orig
+	}
+	if rs := []rune(s); len(rs) > 12 {
+		trimmed := strings.TrimRight(string(rs[:12]), " 、，,·:：-—")
+		if trimmed != "" {
+			s = trimmed
+		} else {
+			s = string(rs[:12])
+		}
+	}
+	return s
+}
+
+// BuildPeriodBookWeights extracts sorted book weights from /readdata/detail ReadLongest.
+func BuildPeriodBookWeights(d *ReadDataDetail) []AuthorWeight {
+	if d == nil || len(d.ReadLongest) == 0 {
+		return nil
+	}
+	byTitle := make(map[string]*AuthorWeight, len(d.ReadLongest))
+	for idx, item := range d.ReadLongest {
+		title := cleanBookCloudTitle(item.DisplayTitle())
+		if title == "" || title == "未命名书籍" {
+			continue
+		}
+		w := float64(item.ReadTime)
+		if w <= 0 {
+			w = float64(maxInt(1, 24-idx)) * 1800
+		}
+		if cur, ok := byTitle[title]; ok {
+			if w > cur.Weight {
+				cur.Weight = w
+				cur.ReadTime = FormatDurationCN(item.ReadTime)
+			}
+			continue
+		}
+		byTitle[title] = &AuthorWeight{
+			Name:     title,
+			Weight:   w,
+			Count:    1,
+			ReadTime: FormatDurationCN(item.ReadTime),
+		}
+	}
+	out := make([]AuthorWeight, 0, len(byTitle))
+	for _, bw := range byTitle {
+		out = append(out, *bw)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Weight != out[j].Weight {
+			return out[i].Weight > out[j].Weight
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// BuildBookshelfBookWeights extracts sorted book weights from /shelf/sync or /book/recommend entries.
+func BuildBookshelfBookWeights(books []BookshelfBook, source string) []AuthorWeight {
+	if len(books) == 0 {
+		return nil
+	}
+	n := len(books)
+	byTitle := make(map[string]*AuthorWeight, n)
+	for idx, b := range books {
+		title := cleanBookCloudTitle(b.Title)
+		if title == "" {
+			continue
+		}
+		var w float64
+		rank := maxInt(1, n-idx)
+		if source == BookCloudSourceRecommend {
+			// Recommendations have no read time; keep strict monotonic decay across all items.
+			w = math.Pow(float64(rank), 1.45) * 100
+		} else {
+			// Personal bookshelf: blend actual read duration with shelf recency rank and pinned/finished flags.
+			w = float64(b.ReadTime) + math.Pow(float64(rank), 1.35)*120
+			if b.Pinned {
+				w *= 1.25
+			}
+			if b.Finished {
+				w *= 1.10
+			}
+		}
+		if cur, ok := byTitle[title]; ok {
+			if w > cur.Weight {
+				cur.Weight = w
+			}
+			continue
+		}
+		byTitle[title] = &AuthorWeight{
+			Name:     title,
+			Weight:   w,
+			Count:    1,
+			ReadTime: FormatDurationCN(b.ReadTime),
+		}
+	}
+	out := make([]AuthorWeight, 0, len(byTitle))
+	for _, bw := range byTitle {
+		out = append(out, *bw)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Weight != out[j].Weight {
+			return out[i].Weight > out[j].Weight
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
 // DrawAuthorWordCloud renders a WeRead-inspired monochrome serif author word cloud inside rect.
 // Uses deterministic Archimedean spiral collision packing with weight-mapped font sizes,
 // 16-level e-ink ink depth, and a soft outer-rim echo halo so the cloud forms an organic oval.
@@ -862,11 +1012,27 @@ func DrawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 // Fullscreen lockscreen panels pass scale > 1 so the cloud fills the taller hero area
 // instead of looking cramped at card-sized font limits.
 func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, authors []AuthorWeight, title string, scale float64) {
+	drawWordCloud(c, fb, rect, authors, title, "暂无该周期的偏好作者数据", scale, 18)
+}
+
+// drawBookWordCloud renders a monochrome serif book title word cloud inside rect
+// and returns the number of unique book titles placed.
+func drawBookWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, books []AuthorWeight, title, emptyMsg string, scale float64) int {
+	if emptyMsg == "" {
+		emptyMsg = "暂无可展示的书籍数据"
+	}
+	return drawWordCloud(c, fb, rect, books, title, emptyMsg, scale, 20)
+}
+
+func drawWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, items []AuthorWeight, title, emptyMsg string, scale float64, maxPrimary int) int {
 	if rect.Dx() < 160 || rect.Dy() < 120 {
-		return
+		return 0
 	}
 	if scale <= 0 {
 		scale = 1.0
+	}
+	if maxPrimary <= 0 {
+		maxPrimary = 18
 	}
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 	cloudTop := y0
@@ -877,17 +1043,18 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 	}
 
 	cloudRect := image.Rect(x0, cloudTop, x0+w, y0+h)
-	if len(authors) == 0 {
+	if len(items) == 0 {
 		emptyFace := mustFace(fb, ui.FontSans, clampInt(w/40, 16, 22))
-		msg := "暂无该周期的偏好作者数据"
-		mw := ui.MeasureString(emptyFace, msg)
-		c.DrawText(emptyFace, msg, cloudRect.Min.X+(cloudRect.Dx()-mw)/2, cloudRect.Min.Y+cloudRect.Dy()/2-12, 0x77, 0)
-		return
+		mw := ui.MeasureString(emptyFace, emptyMsg)
+		c.DrawText(emptyFace, emptyMsg, cloudRect.Min.X+(cloudRect.Dx()-mw)/2, cloudRect.Min.Y+cloudRect.Dy()/2-12, 0x77, 0)
+		return 0
 	}
 
-	primary := authors
-	if len(primary) > 18 {
-		primary = primary[:18]
+	primary := items
+	var extras []AuthorWeight
+	if len(primary) > maxPrimary {
+		extras = primary[maxPrimary:]
+		primary = primary[:maxPrimary]
 	}
 	maxW := primary[0].Weight
 	minW := primary[len(primary)-1].Weight
@@ -900,15 +1067,16 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 	minPx := clampInt(roundInt(float64(baseDim)/28*scale), roundInt(18*scale), roundInt(28*scale))
 
 	type cloudWord struct {
-		text  string
-		px    int
-		gray  uint8
-		bold  int
-		echo  bool
-		phase float64
+		text      string
+		px        int
+		gray      uint8
+		bold      int
+		echo      bool
+		startStep int
+		phase     float64
 	}
 
-	words := make([]cloudWord, 0, len(primary)+24)
+	words := make([]cloudWord, 0, len(primary)+36)
 	for i, a := range primary {
 		var norm float64
 		if maxW > minW {
@@ -919,14 +1087,16 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 		scaled := math.Pow(clampFloat(norm, 0, 1), 0.72)
 		px := minPx + roundInt(float64(maxPx-minPx)*scaled)
 		runeLen := len([]rune(a.Name))
-		if runeLen >= 7 {
+		if runeLen >= 9 {
+			px = roundInt(float64(px) * 0.70)
+		} else if runeLen >= 7 {
 			px = roundInt(float64(px) * 0.78)
 		} else if runeLen >= 5 {
 			px = roundInt(float64(px) * 0.88)
 		}
 		px = clampInt(px, minPx, maxPx)
 		// Guard against overly long names: shrink further (allowing emergency shrink
-		// down to 14px) so narrow 600px fullscreen panels don't drop primary authors.
+		// down to 14px) so narrow 600px fullscreen panels don't drop primary entries.
 		// Only overly long names are shrunk; short names keep the enlarged size.
 		px = fitAuthorNameSize(fb, a.Name, px, minInt(minPx, 14), cloudRect.Dx()-32)
 
@@ -946,33 +1116,85 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			gray = 0x70
 			bold = 0
 		}
+		st := 12
+		if i == 0 {
+			st = 0
+		}
 		words = append(words, cloudWord{
-			text:  a.Name,
-			px:    px,
-			gray:  gray,
-			bold:  bold,
-			phase: float64(i) * 1.15,
+			text:      a.Name,
+			px:        px,
+			gray:      gray,
+			bold:      bold,
+			startStep: st,
+			phase:     float64(i) * 1.15,
 		})
 	}
 
-	// Soft outer-rim echo halo (smaller, lighter repeats) matching WeRead's organic oval silhouette.
-	echoLimit := minInt(len(primary), roundInt(12*scale))
-	for pass := 0; pass < 2; pass++ {
-		for i := 0; i < echoLimit; i++ {
-			a := primary[i]
-			px := clampInt(minPx-2-pass*4, roundInt(13*scale), roundInt(20*scale))
-			gray := uint8(0xA4)
-			if pass == 1 {
-				gray = 0xC2
+	// Outer rim: prefer additional unique items (e.g. books #21..#52 in shelf/recommend)
+	// so large collections show 25-40+ distinct titles; when the extra pool is empty or
+	// very small (< 6), top up the outer halo with soft echo repeats so the transition
+	// from 20 -> 21 items stays visually balanced.
+	if len(extras) > 0 {
+		maxExtras := minInt(len(extras), roundInt(32*scale))
+		half := (maxExtras + 1) / 2
+		for i := 0; i < maxExtras; i++ {
+			a := extras[i]
+			pass := 0
+			gray := uint8(0x88)
+			st := 45
+			if i >= half && maxExtras >= 6 {
+				pass = 1
+				gray = 0xAE
+				st = 85
 			}
+			px := clampInt(minPx-2-pass*3, roundInt(14*scale), roundInt(22*scale))
+			px = fitAuthorNameSize(fb, a.Name, px, minInt(px, 14), cloudRect.Dx()-32)
 			words = append(words, cloudWord{
-				text:  a.Name,
-				px:    px,
-				gray:  gray,
-				bold:  0,
-				echo:  true,
-				phase: float64(i*3+pass*7) * 0.85,
+				text:      a.Name,
+				px:        px,
+				gray:      gray,
+				bold:      0,
+				echo:      false,
+				startStep: st,
+				phase:     float64(i*3+pass*7) * 0.85,
 			})
+		}
+		if maxExtras < 6 {
+			topUp := minInt(len(primary), roundInt(10*scale))
+			for i := 0; i < topUp; i++ {
+				a := primary[i]
+				px := clampInt(minPx-6, roundInt(13*scale), roundInt(18*scale))
+				words = append(words, cloudWord{
+					text:      a.Name,
+					px:        px,
+					gray:      0xC2,
+					bold:      0,
+					echo:      true,
+					startStep: 95,
+					phase:     float64(i*3+7) * 0.85,
+				})
+			}
+		}
+	} else {
+		echoLimit := minInt(len(primary), roundInt(12*scale))
+		for pass := 0; pass < 2; pass++ {
+			for i := 0; i < echoLimit; i++ {
+				a := primary[i]
+				px := clampInt(minPx-2-pass*4, roundInt(13*scale), roundInt(20*scale))
+				gray := uint8(0xA4)
+				if pass == 1 {
+					gray = 0xC2
+				}
+				words = append(words, cloudWord{
+					text:      a.Name,
+					px:        px,
+					gray:      gray,
+					bold:      0,
+					echo:      true,
+					startStep: 90,
+					phase:     float64(i*3+pass*7) * 0.85,
+				})
+			}
 		}
 	}
 
@@ -987,9 +1209,12 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 	}
 
 	var placed []image.Rectangle
-	placedByText := make(map[string][]image.Point, len(primary))
+	placedByText := make(map[string][]image.Point, len(items))
 	minSameDist := float64(minInt(cloudRect.Dx(), cloudRect.Dy())) * 0.28
 	padX, padY := roundInt(10*scale), roundInt(6*scale)
+	if len(extras) > 0 {
+		padX, padY = roundInt(8*scale), roundInt(5*scale)
+	}
 	innerBounds := image.Rect(cloudRect.Min.X+8, cloudRect.Min.Y+6, cloudRect.Max.X-8, cloudRect.Max.Y-6)
 
 	overlaps := func(r image.Rectangle) bool {
@@ -1009,7 +1234,7 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 		return false
 	}
 
-	for idx, wd := range words {
+	for _, wd := range words {
 		face := mustFace(fb, ui.FontSerif, wd.px)
 		tw := ui.MeasureString(face, wd.text)
 		th := face.Metrics().Height.Ceil()
@@ -1017,15 +1242,8 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			continue
 		}
 
-		startStep := 0
-		if wd.echo {
-			startStep = 90
-		} else if idx > 0 {
-			startStep = 12
-		}
-
 		maxSteps := roundInt(560 * scale * scale)
-		for step := startStep; step < maxSteps; step++ {
+		for step := wd.startStep; step < maxSteps; step++ {
 			t := float64(step) * 0.22
 			r := 2.4 * t
 			angle := t + wd.phase
@@ -1049,6 +1267,7 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			break
 		}
 	}
+	return len(placedByText)
 }
 
 // fitAuthorNameSize shrinks an over-wide author name to the largest size that

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -1681,7 +1682,7 @@ func TestSyncAllPrioritizesBookshelfTemplate(t *testing.T) {
 	if err := store2.UpdateConfig(func(c *AppConfig) {
 		c.Content = ContentAuto
 		c.QuoteRefresh = QuoteRefreshRandom
-		c.SleepSeq = 4
+		c.SleepSeq = 5
 		c.BookshelfSource = ShelfSourceMine
 	}); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
@@ -1865,8 +1866,8 @@ func TestSettingsContentButtonsUseUniformWidths(t *testing.T) {
 				rects = append(rects, hit.Rect)
 			}
 		}
-		if len(rects) != 8 {
-			t.Fatalf("%dx%d expected 8 content buttons, got %d", dim[0], dim[1], len(rects))
+		if len(rects) != 9 {
+			t.Fatalf("%dx%d expected 9 content buttons, got %d", dim[0], dim[1], len(rects))
 		}
 		width := rects[0].Dx()
 		rowY := map[int]bool{}
@@ -1876,8 +1877,8 @@ func TestSettingsContentButtonsUseUniformWidths(t *testing.T) {
 			}
 			rowY[r.Min.Y] = true
 		}
-		if len(rowY) != 2 {
-			t.Fatalf("%dx%d expected content buttons in 2 even rows, got rows %v", dim[0], dim[1], rowY)
+		if len(rowY) != 3 {
+			t.Fatalf("%dx%d expected content buttons in 3 even rows, got rows %v", dim[0], dim[1], rowY)
 		}
 	}
 }
@@ -2040,7 +2041,7 @@ func TestSettingsOverlayFiltersByContentAndMode(t *testing.T) {
 	}
 
 	// Ensure every content/mode combination fits smaller Kindle screens too.
-	for _, content := range []string{ContentAuto, ContentHeatmap, ContentBookshelf, ContentOverview, ContentCover} {
+	for _, content := range []string{ContentAuto, ContentHeatmap, ContentBookCloud, ContentBookshelf, ContentOverview, ContentCover} {
 		for _, mode := range []string{DisplayFullscreen, DisplayOneFullscreen, DisplayOneCard} {
 			for _, dim := range [][2]int{{758, 1024}, {600, 800}} {
 				actionsFor(content, mode, dim[0], dim[1])
@@ -2245,7 +2246,7 @@ func TestSettingsSheetAndButtonsAreTallOnKPW4(t *testing.T) {
 
 	contents := []string{
 		ContentAuto, ContentHeatmap, ContentBar, ContentClock,
-		ContentAuthor, ContentBookshelf, ContentOverview, ContentCover,
+		ContentAuthor, ContentBookCloud, ContentBookshelf, ContentOverview, ContentCover,
 	}
 	modes := []string{DisplayFullscreen, DisplayOneFullscreen, DisplayOneCard}
 	for _, content := range contents {
@@ -2925,5 +2926,218 @@ func TestSmallScreenEdgeCasesAndCopyGrayAtNegativeX(t *testing.T) {
 		if layout == nil || layout.Canvas.Img.Bounds().Dx() != 600 {
 			t.Fatalf("unexpected render on 600x800 for %+v", st)
 		}
+	}
+}
+
+func TestBookCloudTitleCleaningAndWeights(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"《三体（全三册）》", "三体"},
+		{"置身事内：中国政府与经济发展", "置身事内"},
+		{"原则: 生活和工作", "原则"},
+		{"红楼梦（原书第3版）", "红楼梦"},
+		{"（仅括号标题）", "（仅括号标题）"},
+		{"这是一本名字特别特别长的测试书籍标题示例", "这是一本名字特别特别长的"},
+		{"甲乙丙丁戊己庚辛壬癸子、后续说明", "甲乙丙丁戊己庚辛壬癸子"},
+	}
+	for _, tc := range cases {
+		if got := cleanBookCloudTitle(tc.in); got != tc.want {
+			t.Errorf("cleanBookCloudTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Period weights sort by ReadTime desc and deduplicate cleaned titles.
+	detail := &ReadDataDetail{
+		ReadLongest: []ReadLongestItem{
+			{Book: &BookBrief{BookID: "1", Title: "三体（全三册）"}, ReadTime: 7200},
+			{Book: &BookBrief{BookID: "2", Title: "三体"}, ReadTime: 3600},
+			{Book: &BookBrief{BookID: "3", Title: "置身事内：中国政府与经济发展"}, ReadTime: 10800},
+		},
+	}
+	pWeights := BuildPeriodBookWeights(detail)
+	if len(pWeights) != 2 || pWeights[0].Name != "置身事内" || pWeights[1].Name != "三体" || pWeights[1].Weight != 7200 {
+		t.Fatalf("unexpected period book weights: %+v", pWeights)
+	}
+
+	// Bookshelf & recommend weights preserve distinct books and boost pinned/top entries.
+	shelf := []BookshelfBook{
+		{BookID: "s1", Title: "平凡的世界", ReadTime: 1800},
+		{BookID: "s2", Title: "百年孤独（50周年纪念版）", ReadTime: 5400, Pinned: true},
+	}
+	sWeights := BuildBookshelfBookWeights(shelf, BookCloudSourceShelf)
+	if len(sWeights) != 2 || sWeights[0].Name != "百年孤独" {
+		t.Fatalf("unexpected shelf book weights: %+v", sWeights)
+	}
+	recs := []BookshelfBook{
+		{BookID: "r1", Title: "人类简史：从动物到上帝"},
+		{BookID: "r2", Title: "瓦尔登湖"},
+	}
+	rWeights := BuildBookshelfBookWeights(recs, BookCloudSourceRecommend)
+	if len(rWeights) != 2 || rWeights[0].Name != "人类简史" || rWeights[0].Weight <= rWeights[1].Weight {
+		t.Fatalf("unexpected recommend book weights: %+v", rWeights)
+	}
+}
+
+func TestBookCloudConfigSyncAndRenderAllModes(t *testing.T) {
+	// Config normalization & rotation
+	cfg := AppConfig{Content: ContentBookCloud, BookCloudSource: BookCloudSourceRecommend}
+	cfg.normalize()
+	if cfg.Content != ContentBookCloud || cfg.BookCloudSource != BookCloudSourceRecommend {
+		t.Fatalf("normalize dropped book cloud fields: %+v", cfg)
+	}
+	badCfg := AppConfig{Content: ContentBookCloud, BookCloudSource: "unknown"}
+	badCfg.normalize()
+	if badCfg.BookCloudSource != BookCloudSourcePeriod {
+		t.Fatalf("expected invalid book_cloud_source to normalize to period, got %q", badCfg.BookCloudSource)
+	}
+	if got := ResolveActiveContent(ContentBookCloud, QuoteRefreshDaily, time.Now(), 0); got != ContentBookCloud {
+		t.Fatalf("ResolveActiveContent(book_cloud) = %q", got)
+	}
+	sawBookCloud := false
+	for seq := 0; seq < 10; seq++ {
+		if ResolveActiveContent(ContentAuto, QuoteRefreshRandom, time.Now(), seq) == ContentBookCloud {
+			sawBookCloud = true
+			break
+		}
+	}
+	if !sawBookCloud {
+		t.Fatalf("expected ContentBookCloud in ContentAuto rotation")
+	}
+
+	// SyncAll must fetch /book/recommend when BookCloudSource == recommend even if BookshelfSource == shelf.
+	store := NewWeReadStore(t.TempDir())
+	if err := store.SetAPIKey("wrk-bookcloud-rec"); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.UpdateConfig(func(c *AppConfig) {
+		c.Content = ContentBookCloud
+		c.BookshelfSource = ShelfSourceMine
+		c.BookCloudSource = BookCloudSourceRecommend
+	})
+	recFetched := false
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["api_name"] {
+		case "/book/recommend":
+			recFetched = true
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookInfo":{"bookId":"r1","title":"瓦尔登湖","author":"梭罗"}}]}`))
+		case "/shelf/sync":
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookId":"s1","title":"三体","author":"刘慈欣"}]}`))
+		case "/user/notebooks":
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{"errcode":0,"readDays":5,"totalReadTime":3600}`))
+		}
+	}))
+	if _, err := store.SyncAll(context.Background(), false); err != nil {
+		t.Fatalf("SyncAll failed: %v", err)
+	}
+	if !recFetched {
+		t.Fatalf("expected SyncAll to fetch /book/recommend for BookCloudSourceRecommend")
+	}
+
+	// Render all 3 sources x 3 display modes & verify settings dynamic controls.
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, beijingLoc)
+	sample := buildSampleStore(now)
+	for _, src := range []string{BookCloudSourcePeriod, BookCloudSourceShelf, BookCloudSourceRecommend} {
+		for _, mode := range []string{DisplayFullscreen, DisplayOneFullscreen, DisplayOneCard} {
+			_ = sample.UpdateConfig(func(c *AppConfig) {
+				c.Content = ContentBookCloud
+				c.BookCloudSource = src
+				c.DisplayMode = mode
+			})
+			wp := RenderWallpaper(fb, wallpaperDataFor(sample, now, 0), 1072, 1448)
+			if wp == nil || wp.Bounds().Dx() != 1072 || wp.Bounds().Dy() != 1448 {
+				t.Fatalf("RenderWallpaper failed for book_cloud/%s/%s", src, mode)
+			}
+			// Settings overlay must expose all 3 bookcloudsrc options and hide lockmode in fullscreen non-period.
+			layout := RenderDashboard(fb, 1072, 1448, sample, screensaver.Status{}, UIState{
+				ShowMenu: true, Now: now,
+			})
+			acts := map[string]bool{}
+			for _, hit := range layout.Hits {
+				acts[hit.Action] = true
+			}
+			for _, wantSrc := range []string{BookCloudSourcePeriod, BookCloudSourceShelf, BookCloudSourceRecommend} {
+				if !acts["bookcloudsrc:"+wantSrc] {
+					t.Fatalf("missing bookcloudsrc:%s for %s/%s", wantSrc, src, mode)
+				}
+			}
+			wantPeriod := !(mode == DisplayFullscreen && src != BookCloudSourcePeriod)
+			if acts["lockmode:"+ModeMonthly] != wantPeriod {
+				t.Fatalf("book_cloud/%s/%s lockmode visible=%v, want %v", src, mode, acts["lockmode:"+ModeMonthly], wantPeriod)
+			}
+		}
+	}
+
+	// SyncAll(force=true) must NOT call /book/recommend when neither shelf nor book cloud uses recommend.
+	storeNoRec := NewWeReadStore(t.TempDir())
+	if err := storeNoRec.SetAPIKey("wrk-no-rec"); err != nil {
+		t.Fatal(err)
+	}
+	_ = storeNoRec.UpdateConfig(func(c *AppConfig) {
+		c.Content = ContentBookCloud
+		c.BookshelfSource = ShelfSourceMine
+		c.BookCloudSource = BookCloudSourcePeriod
+	})
+	unexpectedRec := false
+	storeNoRec.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] == "/book/recommend" {
+			unexpectedRec = true
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"books":[]}`))
+	}))
+	if _, err := storeNoRec.SyncAll(context.Background(), true); err != nil {
+		t.Fatalf("SyncAll(force=true) without recommend failed: %v", err)
+	}
+	if unexpectedRec {
+		t.Fatalf("SyncAll(force=true) must not call /book/recommend when user has not selected recommend source")
+	}
+
+	// Verify 64 unique recommendations keep strict monotonic weight ordering across all 64 entries,
+	// fill outer rim with distinct books (>= 25 unique titles), and rotate across Seq in random mode.
+	var manyRecs []BookshelfBook
+	for i := 0; i < 64; i++ {
+		manyRecs = append(manyRecs, BookshelfBook{
+			BookID: fmt.Sprintf("r-%d", i),
+			Title:  fmt.Sprintf("推荐好书%02d", i+1),
+		})
+	}
+	recWeights := BuildBookshelfBookWeights(manyRecs, BookCloudSourceRecommend)
+	for i := 1; i < len(recWeights); i++ {
+		if recWeights[i-1].Weight <= recWeights[i].Weight {
+			t.Fatalf("expected strictly decreasing weights across all 64 recs, failed at idx %d: %.2f <= %.2f", i, recWeights[i-1].Weight, recWeights[i].Weight)
+		}
+	}
+	c := ui.NewCanvas(1072, 1448, 0xFF)
+	placed := drawBookWordCloud(c, fb, image.Rect(58, 86, 1014, 1382), recWeights, "", "", 1.20)
+	if placed < 25 {
+		t.Fatalf("expected >= 25 distinct recommended books placed on fullscreen KPW4, got %d", placed)
+	}
+
+	d0 := WallpaperData{
+		Now:             now,
+		Config:          AppConfig{Content: ContentBookCloud, BookCloudSource: BookCloudSourceRecommend, QuoteRefresh: QuoteRefreshRandom},
+		BookCloudBooks:  manyRecs,
+		BookCloudSynced: true,
+		Seq:             0,
+	}
+	d1 := d0
+	d1.Seq = 1
+	w0, _, _ := effectiveBookCloudData(d0)
+	w1, _, _ := effectiveBookCloudData(d1)
+	if len(w0) == 0 || len(w1) == 0 || w0[0].Name == w1[0].Name {
+		t.Fatalf("expected recommend book cloud batch to rotate across Seq: seq0=%v seq1=%v", w0[0].Name, w1[0].Name)
 	}
 }

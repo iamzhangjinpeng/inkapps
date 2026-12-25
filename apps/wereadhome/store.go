@@ -32,6 +32,7 @@ const (
 	ContentBar       = "bar"
 	ContentClock     = "clock"
 	ContentAuthor    = "author"
+	ContentBookCloud = "book_cloud"
 	ContentBookshelf = "bookshelf"
 	ContentOverview  = "overview"
 	ContentCover     = "cover"
@@ -61,6 +62,13 @@ const (
 const (
 	ShelfSourceMine      = "shelf"     // /shelf/sync (personal bookshelf)
 	ShelfSourceRecommend = "recommend" // /book/recommend (personalized recommendations)
+)
+
+// Book cloud data sources (all strictly via official WeRead Skill read-only endpoints).
+const (
+	BookCloudSourcePeriod    = "period"    // /readdata/detail ReadLongest (period reading duration)
+	BookCloudSourceShelf     = "shelf"     // /shelf/sync (personal bookshelf)
+	BookCloudSourceRecommend = "recommend" // /book/recommend (personalized recommendations)
 )
 
 // Frame styles (matching onepage visual language).
@@ -116,7 +124,8 @@ type AppConfig struct {
 	FavoritesOnly    bool     `json:"favorites_only,omitempty"`
 	HeatmapHideKPI   bool     `json:"heatmap_hide_kpi,omitempty"`
 	HeatmapHideBar   bool     `json:"heatmap_hide_bar,omitempty"`
-	BookshelfSource  string   `json:"bookshelf_source,omitempty"` // shelf / recommend
+	BookshelfSource  string   `json:"bookshelf_source,omitempty"`  // shelf / recommend
+	BookCloudSource  string   `json:"book_cloud_source,omitempty"` // period / shelf / recommend
 	SleepSeq         int      `json:"sleep_seq"`
 	LastSyncAt       int64    `json:"last_sync_at"`
 }
@@ -132,6 +141,7 @@ func defaultConfig() AppConfig {
 		QuoteRefresh:    QuoteRefreshDaily,
 		QuoteSource:     QuoteSourceAll,
 		BookshelfSource: ShelfSourceMine,
+		BookCloudSource: BookCloudSourcePeriod,
 	}
 }
 
@@ -171,7 +181,7 @@ func (c *AppConfig) normalize() {
 	}
 	c.Template = ""
 	switch c.Content {
-	case ContentAuto, ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookshelf, ContentOverview, ContentCover:
+	case ContentAuto, ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookCloud, ContentBookshelf, ContentOverview, ContentCover:
 	default:
 		c.Content = ContentAuto
 	}
@@ -182,6 +192,11 @@ func (c *AppConfig) normalize() {
 	}
 	if c.BookshelfSource != ShelfSourceRecommend {
 		c.BookshelfSource = ShelfSourceMine
+	}
+	switch c.BookCloudSource {
+	case BookCloudSourcePeriod, BookCloudSourceShelf, BookCloudSourceRecommend:
+	default:
+		c.BookCloudSource = BookCloudSourcePeriod
 	}
 	// The legacy card/poster frame split is folded into the unified ONE card
 	// presentation mode; keep the field only for old config.json compatibility.
@@ -885,6 +900,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	content := s.cfg.Content
 	quoteRefresh := s.cfg.QuoteRefresh
 	shelfSource := s.cfg.BookshelfSource
+	bookCloudSource := s.cfg.BookCloudSource
 	sleepSeq := s.cfg.SleepSeq
 	client := s.client
 	qUpdated := s.qcache.UpdatedAt
@@ -950,8 +966,9 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		}
 	}
 
+	wantRecommend := shelfSource == ShelfSourceRecommend || bookCloudSource == BookCloudSourceRecommend
 	needShelf := force || shelfUpdated == 0 || now.Sub(time.Unix(shelfUpdated, 0)) >= defaultSyncTTL
-	needRecommend := force || (shelfSource == ShelfSourceRecommend && (recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= recommendSyncTTL))
+	needRecommend := wantRecommend && (force || recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= recommendSyncTTL)
 	if !force {
 		allFresh := true
 		for _, m := range modes {
@@ -971,7 +988,8 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	quotesSynced := false
 	shelfSynced := false
 	needQuotes := force || qUpdated == 0 || now.Sub(time.Unix(qUpdated, 0)) >= defaultSyncTTL
-	bookshelfPriority := activeContent == ContentBookshelf
+	bookshelfPriority := activeContent == ContentBookshelf ||
+		(activeContent == ContentBookCloud && (bookCloudSource == BookCloudSourceShelf || bookCloudSource == BookCloudSourceRecommend))
 
 	syncShelfIfNeeded := func() {
 		if (needShelf || needRecommend) && ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
@@ -1422,10 +1440,10 @@ func (s *WeReadStore) SelectQuote(now time.Time, seq int) *QuoteEntry {
 // contents. Presentation mode is intentionally not involved.
 func ResolveActiveContent(content, quoteRefresh string, now time.Time, seq int) string {
 	switch content {
-	case ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookshelf, ContentOverview, ContentCover:
+	case ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookCloud, ContentBookshelf, ContentOverview, ContentCover:
 		return content
 	case ContentAuto:
-		variants := []string{ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookshelf}
+		variants := []string{ContentHeatmap, ContentBar, ContentClock, ContentAuthor, ContentBookCloud, ContentBookshelf}
 		if quoteRefresh == QuoteRefreshRandom {
 			if seq < 0 {
 				seq = 0
@@ -1435,6 +1453,18 @@ func ResolveActiveContent(content, quoteRefresh string, now time.Time, seq int) 
 		return variants[now.In(beijingLoc).YearDay()%len(variants)]
 	default:
 		return ContentHeatmap
+	}
+}
+
+// BookCloudSourceLabelCN returns the localized display name for a book cloud data source.
+func BookCloudSourceLabelCN(source string) string {
+	switch source {
+	case BookCloudSourceShelf:
+		return "我的书架"
+	case BookCloudSourceRecommend:
+		return "推荐书籍"
+	default:
+		return "周期阅读"
 	}
 }
 

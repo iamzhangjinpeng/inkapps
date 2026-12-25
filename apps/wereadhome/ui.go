@@ -59,6 +59,7 @@ var previewContentOrder = []string{
 	ContentBar,
 	ContentClock,
 	ContentAuthor,
+	ContentBookCloud,
 	ContentBookshelf,
 	ContentOverview,
 	ContentCover,
@@ -76,6 +77,8 @@ func contentLabelCN(content string) string {
 		return "24h 时钟"
 	case ContentAuthor:
 		return "作者词云"
+	case ContentBookCloud:
+		return "书籍词云"
 	case ContentBookshelf:
 		return "我的书架"
 	case ContentOverview:
@@ -981,21 +984,26 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		},
 	})
 
-	// Eight content options in a uniform 4x2 grid: a trailing 2-button row used to
-	// stretch buttons to half width, making them inconsistent with the 3-column rows.
+	// Nine content options in a uniform 3x3 grid for balanced button widths.
 	rows = append(rows, settingsRow{
 		label: "展示内容",
 		opts: []settingsOpt{
 			{"自动轮换", "content:" + ContentAuto, cfg.Content == ContentAuto},
 			{"年度热力", "content:" + ContentHeatmap, cfg.Content == ContentHeatmap},
 			{"周期柱图", "content:" + ContentBar, cfg.Content == ContentBar},
-			{"24h 时钟", "content:" + ContentClock, cfg.Content == ContentClock},
 		},
 	})
 	rows = append(rows, settingsRow{
 		label: "",
 		opts: []settingsOpt{
+			{"24h 时钟", "content:" + ContentClock, cfg.Content == ContentClock},
 			{"作者词云", "content:" + ContentAuthor, cfg.Content == ContentAuthor},
+			{"书籍词云", "content:" + ContentBookCloud, cfg.Content == ContentBookCloud},
+		},
+	})
+	rows = append(rows, settingsRow{
+		label: "",
+		opts: []settingsOpt{
 			{"我的书架", "content:" + ContentBookshelf, cfg.Content == ContentBookshelf},
 			{"数据总览", "content:" + ContentOverview, cfg.Content == ContentOverview},
 			{"阅读封面", "content:" + ContentCover, cfg.Content == ContentCover},
@@ -1028,6 +1036,15 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 				{barLbl, "heatbar:toggle", !cfg.HeatmapHideBar},
 			},
 		})
+	case ContentBookCloud:
+		rows = append(rows, settingsRow{
+			label: "书籍词云来源",
+			opts: []settingsOpt{
+				{"周期阅读", "bookcloudsrc:" + BookCloudSourcePeriod, cfg.BookCloudSource == BookCloudSourcePeriod},
+				{"我的书架", "bookcloudsrc:" + BookCloudSourceShelf, cfg.BookCloudSource == BookCloudSourceShelf},
+				{"推荐书籍", "bookcloudsrc:" + BookCloudSourceRecommend, cfg.BookCloudSource == BookCloudSourceRecommend},
+			},
+		})
 	case ContentBookshelf:
 		rows = append(rows, settingsRow{
 			label: "书架来源",
@@ -1038,9 +1055,10 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 		})
 	}
 
-	// Fullscreen heatmap always renders annual data, so the period control would
-	// have no visible effect there. Fullscreen clock does follow the selected period.
-	showPeriodControls := !(cfg.DisplayMode == DisplayFullscreen && cfg.Content == ContentHeatmap)
+	// Fullscreen heatmap always renders annual data, and fullscreen book cloud with
+	// shelf/recommend sources does not depend on period stats, so hide period controls there.
+	showPeriodControls := !(cfg.DisplayMode == DisplayFullscreen && cfg.Content == ContentHeatmap) &&
+		!(cfg.DisplayMode == DisplayFullscreen && cfg.Content == ContentBookCloud && cfg.BookCloudSource != BookCloudSourcePeriod)
 	if showPeriodControls {
 		rows = append(rows, settingsRow{
 			label: "统计周期",

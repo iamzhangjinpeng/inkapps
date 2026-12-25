@@ -38,15 +38,17 @@ func wpPaletteFor(contrast string) wpPalette {
 
 // WallpaperData bundles all pre-fetched inputs needed to render any 微信读书 lockscreen.
 type WallpaperData struct {
-	Now         time.Time
-	Config      AppConfig
-	PeriodStat  *ReadDataDetail // For cfg.LockMode (weekly/monthly/annually/overall)
-	AnnualStat  *ReadDataDetail // For annual heatmap
-	Quote       *QuoteEntry
-	TopCover    image.Image
-	ShelfBooks  []BookshelfBook
-	ShelfSynced bool
-	Seq         int
+	Now             time.Time
+	Config          AppConfig
+	PeriodStat      *ReadDataDetail // For cfg.LockMode (weekly/monthly/annually/overall)
+	AnnualStat      *ReadDataDetail // For annual heatmap
+	Quote           *QuoteEntry
+	TopCover        image.Image
+	ShelfBooks      []BookshelfBook
+	ShelfSynced     bool
+	BookCloudBooks  []BookshelfBook
+	BookCloudSynced bool
+	Seq             int
 	// PreviewTopInset reserves space for the interactive home badges so full-screen
 	// templates do not draw titles under the top-left exit/top-right menu controls.
 	// Daemon-rendered lockscreens leave this at zero.
@@ -111,6 +113,9 @@ func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, conte
 			stat, mode = data.AnnualStat, ModeAnnually
 		}
 		drawOneAuthorPanel(c, fb, rect, BuildAuthorWeights(stat), mode, true, false)
+	case ContentBookCloud:
+		items, scope, emptyMsg := effectiveBookCloudData(data)
+		drawOneBookCloudPanel(c, fb, rect, items, scope, emptyMsg, true, false)
 	default: // ContentHeatmap
 		drawOneHeatmapPanel(c, fb, rect, data.AnnualStat, data.Now, data.Config.HeatmapHideKPI, data.Config.HeatmapHideBar)
 	}
@@ -210,6 +215,17 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 		catLabel = fmt.Sprintf("偏好作者 · %s阅读词云", ModeLabelCN(mode))
 		if len(authors) > 0 {
 			catLabel += " · 最常读 " + authors[0].Name
+		}
+	case ContentBookCloud:
+		books, scope, emptyMsg := effectiveBookCloudData(data)
+		drawOneBookCloudPanel(content, fb, chartRect, books, scope, emptyMsg, !isCard, true)
+		catLabel = fmt.Sprintf("书籍词云 · %s", scope)
+		if len(books) > 0 {
+			if cfg.BookCloudSource == BookCloudSourcePeriod {
+				catLabel += " · 最常读 《" + books[0].Name + "》"
+			} else {
+				catLabel += " · 《" + books[0].Name + "》"
+			}
 		}
 	case ContentBookshelf:
 		drawOneBookshelfPanel(content, fb, chartRect, data.ShelfBooks, cfg.BookshelfSource, data.ShelfSynced, bookshelfSeed(data), cfg.Contrast)
@@ -585,6 +601,82 @@ func drawOneAuthorPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, aut
 		scale = 1.35
 	}
 	drawAuthorWordCloud(c, fb, cloudRect, authors, "", scale)
+}
+
+func rotateBookSlice(books []BookshelfBook, seed uint64) []BookshelfBook {
+	n := len(books)
+	if n <= 1 || seed == 0 {
+		return books
+	}
+	off := int((seed * 7) % uint64(n))
+	if off == 0 {
+		return books
+	}
+	out := make([]BookshelfBook, n)
+	copy(out, books[off:])
+	copy(out[n-off:], books[:off])
+	return out
+}
+
+func effectiveBookCloudData(data WallpaperData) (items []AuthorWeight, scopeLabel, emptyMsg string) {
+	switch data.Config.BookCloudSource {
+	case BookCloudSourceShelf:
+		books := data.BookCloudBooks
+		synced := data.BookCloudSynced
+		if len(books) == 0 && !synced && data.Config.BookshelfSource == ShelfSourceMine {
+			books = data.ShelfBooks
+			synced = data.ShelfSynced
+		}
+		return BuildBookshelfBookWeights(books, BookCloudSourceShelf),
+			"我的书架",
+			bookshelfEmptyMessage(ShelfSourceMine, synced)
+	case BookCloudSourceRecommend:
+		books := data.BookCloudBooks
+		synced := data.BookCloudSynced
+		if len(books) == 0 && !synced && data.Config.BookshelfSource == ShelfSourceRecommend {
+			books = data.ShelfBooks
+			synced = data.ShelfSynced
+		}
+		rotated := rotateBookSlice(books, bookshelfSeed(data))
+		return BuildBookshelfBookWeights(rotated, BookCloudSourceRecommend),
+			"推荐书籍",
+			bookshelfEmptyMessage(ShelfSourceRecommend, synced)
+	default: // BookCloudSourcePeriod
+		stat, mode := data.PeriodStat, data.Config.LockMode
+		items = BuildPeriodBookWeights(stat)
+		if len(items) == 0 {
+			stat, mode = data.AnnualStat, ModeAnnually
+			items = BuildPeriodBookWeights(stat)
+		}
+		return items, ModeLabelCN(mode) + "阅读", "暂无该周期的阅读书籍数据"
+	}
+}
+
+func drawOneBookCloudPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, books []AuthorWeight, scopeLabel, emptyMsg string, fullscreen, showHeader bool) {
+	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
+	cloudRect := image.Rect(x0, y0, x0+w, y0+h)
+	if showHeader {
+		titleFace := mustFace(fb, ui.FontSans, clampInt(w/28, 22, 34))
+		statFace := mustFace(fb, ui.FontSans, clampInt(w/40, 16, 23))
+		title := scopeLabel + " · 书籍词云"
+		c.DrawText(titleFace, title, x0, y0, 0x11, 1)
+
+		if len(books) > 0 {
+			right := fmt.Sprintf("共 %d 本书", len(books))
+			rw := ui.MeasureString(statFace, right)
+			c.DrawText(statFace, right, x0+w-rw, y0+(titleFace.Metrics().Height.Ceil()-statFace.Metrics().Height.Ceil())/2, 0x55, 0)
+		}
+		curY := y0 + titleFace.Metrics().Height.Ceil() + 12
+		cloudRect = image.Rect(x0, curY, x0+w, y0+h)
+	}
+
+	scale := 1.0
+	if fullscreen {
+		// Slightly trimmer than author cloud (1.35) because book titles are longer,
+		// allowing 25-40+ distinct titles to pack cleanly into the fullscreen hero.
+		scale = 1.20
+	}
+	drawBookWordCloud(c, fb, cloudRect, books, "", emptyMsg, scale)
 }
 
 // effectiveCoverData picks the period data used by reading-cover views. If the

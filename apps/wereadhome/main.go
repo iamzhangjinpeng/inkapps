@@ -454,6 +454,15 @@ func main() {
 			}
 			resetIdle()
 
+			needsRecommendSync := func(content string) bool {
+				if !store.HasAPIKey() || store.BookshelfSynced(ShelfSourceRecommend) {
+					return false
+				}
+				curCfg := store.Config()
+				return (content == ContentBookCloud && curCfg.BookCloudSource == BookCloudSourceRecommend) ||
+					(content == ContentBookshelf && curCfg.BookshelfSource == ShelfSourceRecommend)
+			}
+
 			// Horizontal swipe cycles lockscreen templates on the lockscreen home,
 			// or switches dashboard tabs when viewing the 5-tab reading dashboard.
 			if !st.ShowMenu && !st.ShowQR {
@@ -465,8 +474,16 @@ func main() {
 						}
 						nextContent := cyclePreviewContent(store.Config().Content, delta)
 						_ = store.UpdateConfig(func(c *AppConfig) { c.Content = nextContent })
-						st.Notice = ""
+						needRec := needsRecommendSync(nextContent)
+						if needRec {
+							st.Notice = "正在拉取推荐书籍..."
+						} else {
+							st.Notice = ""
+						}
 						layout = redraw(true)
+						if needRec {
+							startAsyncSync(false)
+						}
 						continue
 					}
 				} else {
@@ -729,10 +746,34 @@ func main() {
 					if canSync {
 						startAsyncSync(false)
 					}
+				case strings.HasPrefix(hit.Action, "bookcloudsrc:"):
+					v := strings.TrimPrefix(hit.Action, "bookcloudsrc:")
+					_ = store.UpdateConfig(func(c *AppConfig) { c.BookCloudSource = v })
+					canSync := store.HasAPIKey()
+					label := BookCloudSourceLabelCN(v)
+					needFetch := canSync && (v == BookCloudSourceShelf || v == BookCloudSourceRecommend)
+					if needFetch && st.Syncing {
+						st.Notice = "书籍词云来源已切为「" + label + "」，将在当前同步完成后刷新"
+					} else if needFetch && v == BookCloudSourceRecommend {
+						st.Notice = "书籍词云来源已切为「推荐书籍」，正在刷新推荐..."
+					} else {
+						st.Notice = "书籍词云来源已切为「" + label + "」"
+					}
+					layout = redraw(false)
+					if needFetch {
+						startAsyncSync(false)
+					}
 				case strings.HasPrefix(hit.Action, "content:"):
 					v := strings.TrimPrefix(hit.Action, "content:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.Content = v })
+					needRecFetch := needsRecommendSync(v)
+					if needRecFetch {
+						st.Notice = "正在拉取推荐书籍..."
+					}
 					layout = redraw(true)
+					if needRecFetch {
+						startAsyncSync(false)
+					}
 				case strings.HasPrefix(hit.Action, "display:"):
 					v := strings.TrimPrefix(hit.Action, "display:")
 					_ = store.UpdateConfig(func(c *AppConfig) { c.DisplayMode = v })
@@ -798,18 +839,30 @@ func wallpaperDataFor(store *WeReadStore, now time.Time, seq int) WallpaperData 
 	if store.HasAPIKey() && !store.HasCachedData() {
 		emptySummary = "已配置 API Key，正在等待首次阅读数据同步。"
 	}
+	var bookCloudBooks []BookshelfBook
+	bookCloudSynced := false
+	switch cfg.BookCloudSource {
+	case BookCloudSourceShelf:
+		bookCloudBooks = store.BookshelfBooks(ShelfSourceMine)
+		bookCloudSynced = store.BookshelfSynced(ShelfSourceMine)
+	case BookCloudSourceRecommend:
+		bookCloudBooks = store.BookshelfBooks(ShelfSourceRecommend)
+		bookCloudSynced = store.BookshelfSynced(ShelfSourceRecommend)
+	}
 	return WallpaperData{
-		Now:          now,
-		Config:       cfg,
-		PeriodStat:   periodStat,
-		AnnualStat:   annualStat,
-		OverallStat:  overallStat,
-		Quote:        store.SelectQuote(now, seq),
-		TopCover:     topCover,
-		ShelfBooks:   store.BookshelfBooks(cfg.BookshelfSource),
-		ShelfSynced:  store.BookshelfSynced(cfg.BookshelfSource),
-		Seq:          seq,
-		EmptySummary: emptySummary,
+		Now:             now,
+		Config:          cfg,
+		PeriodStat:      periodStat,
+		AnnualStat:      annualStat,
+		OverallStat:     overallStat,
+		Quote:           store.SelectQuote(now, seq),
+		TopCover:        topCover,
+		ShelfBooks:      store.BookshelfBooks(cfg.BookshelfSource),
+		ShelfSynced:     store.BookshelfSynced(cfg.BookshelfSource),
+		BookCloudBooks:  bookCloudBooks,
+		BookCloudSynced: bookCloudSynced,
+		Seq:             seq,
+		EmptySummary:    emptySummary,
 	}
 }
 
@@ -928,10 +981,28 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		}, w, h)
 	}
 
+	mkBookCloudWP := func(src, display string) *image.Gray {
+		d := wallpaperDataFor(store, now, 0)
+		d.Config.Content = ContentBookCloud
+		d.Config.DisplayMode = display
+		d.Config.BookCloudSource = src
+		switch src {
+		case BookCloudSourceShelf:
+			d.BookCloudBooks = store.BookshelfBooks(ShelfSourceMine)
+			d.BookCloudSynced = store.BookshelfSynced(ShelfSourceMine)
+		case BookCloudSourceRecommend:
+			d.BookCloudBooks = store.BookshelfBooks(ShelfSourceRecommend)
+			d.BookCloudSynced = store.BookshelfSynced(ShelfSourceRecommend)
+		}
+		return RenderWallpaper(fb, d, w, h)
+	}
+
 	shelfStore := buildSampleStore(now)
 	_ = shelfStore.UpdateConfig(func(c *AppConfig) { c.Content = ContentBookshelf; c.DisplayMode = DisplayFullscreen })
 	authorStore := buildSampleStore(now)
 	_ = authorStore.UpdateConfig(func(c *AppConfig) { c.Content = ContentAuthor; c.DisplayMode = DisplayFullscreen })
+	bookCloudStore := buildSampleStore(now)
+	_ = bookCloudStore.UpdateConfig(func(c *AppConfig) { c.Content = ContentBookCloud; c.DisplayMode = DisplayFullscreen })
 
 	stInactive := screensaver.Status{}
 	samples := []struct {
@@ -946,6 +1017,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-ui-settings.png", RenderDashboard(fb, w, h, store, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
 		{"wereadhome-ui-settings-bookshelf.png", RenderDashboard(fb, w, h, shelfStore, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
 		{"wereadhome-ui-settings-author-fullscreen.png", RenderDashboard(fb, w, h, authorStore, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
+		{"wereadhome-ui-settings-bookcloud.png", RenderDashboard(fb, w, h, bookCloudStore, stActive, UIState{ShowMenu: true, Now: now}).Canvas.Img},
 		{"wereadhome-lock-preview.png", RenderDashboard(fb, w, h, store, stActive, UIState{Now: now}).Canvas.Img},
 		{"wereadhome-lock-preview-bookshelf.png", RenderDashboard(fb, w, h, shelfStore, stActive, UIState{Now: now}).Canvas.Img},
 		{"wereadhome-onboarding.png", RenderDashboard(fb, w, h, NewWeReadStore(""), stInactive, UIState{Now: now}).Canvas.Img},
@@ -960,6 +1032,10 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		{"wereadhome-lock-one-author.png", mkWP(ContentAuthor, DisplayOneCard)},
 		{"wereadhome-lock-one-author-fullscreen.png", mkWP(ContentAuthor, DisplayOneFullscreen)},
 		{"wereadhome-lock-author-fullscreen.png", mkWP(ContentAuthor, DisplayFullscreen)},
+		{"wereadhome-lock-one-bookcloud.png", mkBookCloudWP(BookCloudSourcePeriod, DisplayOneCard)},
+		{"wereadhome-lock-bookcloud-fullscreen.png", mkBookCloudWP(BookCloudSourcePeriod, DisplayFullscreen)},
+		{"wereadhome-lock-bookcloud-shelf.png", mkBookCloudWP(BookCloudSourceShelf, DisplayFullscreen)},
+		{"wereadhome-lock-one-bookcloud-recommend.png", mkBookCloudWP(BookCloudSourceRecommend, DisplayOneFullscreen)},
 		{"wereadhome-lock-one-bookshelf.png", mkWP(ContentBookshelf, DisplayOneCard)},
 		{"wereadhome-lock-one-overview.png", mkWP(ContentOverview, DisplayOneCard)},
 		{"wereadhome-lock-one-cover.png", mkWP(ContentCover, DisplayOneCard)},
@@ -1019,6 +1095,14 @@ func buildSampleStore(now time.Time) *WeReadStore {
 		{Book: &BookBrief{BookID: "b2", Title: "长安的荔枝", Author: "马伯庸"}, ReadTime: 6*3600 + 15*60},
 		{Book: &BookBrief{BookID: "b3", Title: "百年孤独", Author: "加西亚·马尔克斯"}, ReadTime: 5*3600 + 20*60},
 		{Book: &BookBrief{BookID: "b4", Title: "活着", Author: "余华"}, ReadTime: 3*3600 + 50*60},
+		{Book: &BookBrief{BookID: "b5", Title: "局外人", Author: "阿尔贝·加缪"}, ReadTime: 3*3600 + 10*60},
+		{Book: &BookBrief{BookID: "b6", Title: "置身事内：中国政府与经济发展", Author: "兰小欢"}, ReadTime: 2*3600 + 45*60},
+		{Book: &BookBrief{BookID: "b7", Title: "太白金星有点烦", Author: "马伯庸"}, ReadTime: 2*3600 + 20*60},
+		{Book: &BookBrief{BookID: "b8", Title: "红楼梦（全二册）", Author: "曹雪芹"}, ReadTime: 1*3600 + 55*60},
+		{Book: &BookBrief{BookID: "b9", Title: "人类简史", Author: "尤瓦尔·赫拉利"}, ReadTime: 1*3600 + 35*60},
+		{Book: &BookBrief{BookID: "b10", Title: "瓦尔登湖", Author: "亨利·戴维·梭罗"}, ReadTime: 1*3600 + 15*60},
+		{Book: &BookBrief{BookID: "b11", Title: "明朝那些事儿", Author: "当年明月"}, ReadTime: 55 * 60},
+		{Book: &BookBrief{BookID: "b12", Title: "当我谈跑步时我谈些什么", Author: "村上春树"}, ReadTime: 40 * 60},
 	}
 
 	cats := []PreferCategoryItem{
