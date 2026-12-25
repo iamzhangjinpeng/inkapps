@@ -12,11 +12,12 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/netutil"
 )
 
 const (
@@ -51,7 +52,7 @@ func NewGatewayClient(timeout time.Duration) *GatewayClient {
 	return &GatewayClient{
 		Endpoint:   wereadGatewayURL,
 		SkillVer:   wereadSkillVer,
-		HTTPClient: &http.Client{Timeout: timeout},
+		HTTPClient: &http.Client{Timeout: timeout, Transport: netutil.NewSharedTransport()},
 	}
 }
 
@@ -547,17 +548,11 @@ func (a ShelfAlbum) ResolvedUpdateTime() int64 {
 }
 
 func (a ShelfAlbum) IsPrivate() bool {
-	if a.AlbumInfoExtra != nil {
-		return a.AlbumInfoExtra.Secret == 1
-	}
-	return a.Secret == 1
+	return a.Secret != 0 || (a.AlbumInfoExtra != nil && a.AlbumInfoExtra.Secret != 0)
 }
 
 func (a ShelfAlbum) IsPinned() bool {
-	if a.AlbumInfoExtra != nil {
-		return a.AlbumInfoExtra.IsTop == 1
-	}
-	return a.IsTop == 1
+	return a.IsTop != 0 || (a.AlbumInfoExtra != nil && a.AlbumInfoExtra.IsTop != 0)
 }
 
 func (a ShelfAlbum) IsFinished() bool {
@@ -663,54 +658,13 @@ func (c *GatewayClient) FetchRecommend(ctx context.Context, apiKey string, count
 // HTTP is allowed because the official read API may return legacy cover URLs;
 // cover requests carry no API Key or cookies.
 func validateCoverURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, errors.New("empty cover url")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("invalid cover url: %w", err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, errors.New("cover url must use http or https")
-	}
-	if u.User != nil {
-		return nil, errors.New("cover url must not contain credentials")
-	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "" {
-		return nil, errors.New("cover url missing host")
-	}
-	if strings.Contains(host, "%") || host == "localhost" ||
-		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return nil, errors.New("cover url host is not public")
-	}
-	if ip := net.ParseIP(host); ip != nil && !isPublicCoverIP(ip) {
-		return nil, errors.New("cover url host is not public")
-	}
-	return u, nil
-}
-
-func isPublicCoverIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil {
-		if v4[0] == 0 || (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) {
-			return false
-		}
-	}
-	return true
+	return netutil.ValidatePublicURL(raw)
 }
 
 // coverHTTPClient clones the client with redirect validation and a dialer that only
 // connects to public IPs, preventing DNS rebinding into local/private networks.
-func coverHTTPClient(base *http.Client) *http.Client {
+// It returns a cleanup hook that closes any idle connections on the cloned transport.
+func coverHTTPClient(base *http.Client) (*http.Client, func()) {
 	if base == nil {
 		base = &http.Client{Timeout: httpTimeout}
 	}
@@ -731,53 +685,18 @@ func coverHTTPClient(base *http.Client) *http.Client {
 	var tr *http.Transport
 	switch t := base.Transport.(type) {
 	case nil:
-		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-			tr = dt.Clone()
-		}
+		tr = netutil.NewSharedTransport()
 	case *http.Transport:
 		tr = t.Clone()
 	}
+	cleanup := func() {}
 	if tr != nil {
-		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			if ip := net.ParseIP(host); ip != nil {
-				if !isPublicCoverIP(ip) {
-					return nil, fmt.Errorf("cover host %s is not public", host)
-				}
-				return dialer.DialContext(ctx, network, addr)
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			var lastErr error
-			rejected := 0
-			for _, rec := range ips {
-				if !isPublicCoverIP(rec.IP) {
-					rejected++
-					continue
-				}
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(rec.IP.String(), port))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			if rejected > 0 {
-				return nil, fmt.Errorf("cover host %s only resolves to %d non-public address(es)", host, rejected)
-			}
-			return nil, fmt.Errorf("cover host %s has no public address", host)
-		}
+		tr.DialContext = netutil.PublicDialContext(10 * time.Second)
+		tr.DisableKeepAlives = true
 		cp.Transport = tr
+		cleanup = tr.CloseIdleConnections
 	}
-	return &cp
+	return &cp, cleanup
 }
 
 // DownloadCover downloads and decodes a book cover image with a strict size cap.
@@ -791,10 +710,17 @@ func (c *GatewayClient) DownloadCover(ctx context.Context, rawURL string) (image
 	upgraded := strings.Replace(rawURL, "/s_", "/t6_", 1)
 	if upgraded != rawURL {
 		if _, err := validateCoverURL(upgraded); err == nil {
-			if img, err := c.downloadCoverURL(ctx, upgraded); err == nil {
+			img, err := c.downloadCoverURL(ctx, upgraded)
+			if err == nil {
 				return img, nil
 			}
+			if ctx.Err() != nil {
+				return nil, err
+			}
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return c.downloadCoverURL(ctx, rawURL)
 }
@@ -808,7 +734,8 @@ func (c *GatewayClient) downloadCoverURL(ctx context.Context, targetURL string) 
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "WeReadHome-Kindle/1.0")
-	client := coverHTTPClient(c.HTTPClient)
+	client, cleanup := coverHTTPClient(c.HTTPClient)
+	defer cleanup()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -841,7 +768,7 @@ func (c *GatewayClient) downloadCoverURL(ctx context.Context, targetURL string) 
 
 const (
 	maxCoverImageDimension = 4096
-	maxCoverImagePixels    = 16_000_000
+	maxCoverImagePixels    = 8_000_000
 )
 
 // validateCoverImageConfig rejects oversized decoded images before allocating

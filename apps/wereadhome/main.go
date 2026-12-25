@@ -38,6 +38,9 @@ func syncNeedsFullRedraw(isFull, isStartup, menuOpen, qrOpen bool) bool {
 // budget (for example during long notebook scrolling), the second resumes from the
 // remaining stale sources instead of starving bookshelf/recommend until the next sleep.
 func syncDaemonCache(store *WeReadStore, timeout time.Duration) {
+	if store.usesProductionGateway() && !screensaver.HasActiveNetwork() {
+		return
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		_, _ = store.SyncAll(ctx, false)
@@ -76,7 +79,7 @@ func main() {
 			}
 			defer dfb.Close()
 
-			now := time.Now()
+			now := time.Now().In(beijingLoc)
 			seq := store.NextSleepSeq()
 			img := RenderWallpaper(dfb, wallpaperDataFor(store, now, seq), w, h)
 			// Cache-first: draw the lockscreen immediately from local data, then refresh
@@ -143,7 +146,7 @@ func main() {
 	st := UIState{
 		Tab:  TabOverview,
 		Mode: ModeMonthly,
-		Now:  time.Now(),
+		Now:  time.Now().In(beijingLoc),
 	}
 
 	type syncMsg struct {
@@ -282,7 +285,7 @@ func main() {
 	}
 
 	redraw := func(full bool) *ScreenLayout {
-		st.Now = time.Now()
+		st.Now = time.Now().In(beijingLoc)
 		status := screensaver.QueryStatus()
 		layout := RenderDashboard(fb, disp.Width(), disp.Height(), store, status, st)
 		mode := epd.RefreshPartial
@@ -366,6 +369,10 @@ func main() {
 			closeWeb()
 			st.Notice = msg
 			if strings.HasPrefix(msg, "API Key 已保存") {
+				pendingForce = false
+				pendingQueuedSync = false
+				pendingPeriodMode = ""
+				cancelActiveSync()
 				st.SyncErr = false
 				st.AuthFailed = false
 				layout = redraw(true)
@@ -555,14 +562,16 @@ func main() {
 					if !store.HasCachedData() {
 						// Content-first: never enable a blank lockscreen. Guide the user through
 						// Key configuration + sync, then continue enabling automatically.
-						pendingEnable = true
 						if !store.HasAPIKey() {
 							if msg := openQR(); msg != "" {
+								pendingEnable = false
 								st.Notice = msg
 							} else {
+								pendingEnable = true
 								st.Notice = "请扫码配置 API Key，完成后将自动同步并开启锁屏"
 							}
 						} else {
+							pendingEnable = true
 							st.Notice = "正在同步微信读书数据，完成后将自动开启锁屏..."
 							startAsyncSync(true)
 						}
@@ -591,9 +600,19 @@ func main() {
 					m := strings.TrimPrefix(hit.Action, "mode:")
 					st.Mode = m
 					st.BaseTime = 0
+					pendingPeriodMode = ""
+					if store.GetStat(m, 0) == nil && store.HasAPIKey() {
+						if st.Syncing {
+							pendingPeriodMode = m
+							st.Notice = "正在同步，完成后拉取" + ModeLabelCN(m) + "数据..."
+						} else {
+							st.Notice = "正在拉取" + ModeLabelCN(m) + "数据..."
+							startAsyncPeriod(m, 0, true)
+						}
+					}
 					layout = redraw(false)
 				case hit.Action == "period:prev":
-					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, -1, time.Now())
+					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, -1, time.Now().In(beijingLoc))
 					if store.GetStat(st.Mode, st.BaseTime) == nil && store.HasAPIKey() {
 						if st.Syncing {
 							st.Notice = "正在同步数据，完成后再查看该历史周期"
@@ -604,7 +623,7 @@ func main() {
 					}
 					layout = redraw(false)
 				case hit.Action == "period:next":
-					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, +1, time.Now())
+					st.BaseTime = shiftPeriodBase(st.Mode, st.BaseTime, +1, time.Now().In(beijingLoc))
 					if st.BaseTime > 0 && store.GetStat(st.Mode, st.BaseTime) == nil && store.HasAPIKey() {
 						if st.Syncing {
 							st.Notice = "正在同步数据，完成后再查看该历史周期"
@@ -798,31 +817,32 @@ func shiftPeriodBase(mode string, currentBase int64, delta int, now time.Time) i
 	if mode == ModeOverall {
 		return 0
 	}
+	now = now.In(beijingLoc)
 	t := now
 	if currentBase > 0 {
-		t = time.Unix(currentBase, 0).In(now.Location())
+		t = time.Unix(currentBase, 0).In(beijingLoc)
 	}
 	var next time.Time
 	switch mode {
 	case ModeWeekly:
 		wd := (int(t.Weekday()) + 6) % 7
-		mon := time.Date(t.Year(), t.Month(), t.Day()-wd, 0, 0, 0, 0, now.Location())
+		mon := time.Date(t.Year(), t.Month(), t.Day()-wd, 0, 0, 0, 0, beijingLoc)
 		next = mon.AddDate(0, 0, delta*7)
-		curMon := time.Date(now.Year(), now.Month(), now.Day()-((int(now.Weekday())+6)%7), 0, 0, 0, 0, now.Location())
+		curMon := time.Date(now.Year(), now.Month(), now.Day()-((int(now.Weekday())+6)%7), 0, 0, 0, 0, beijingLoc)
 		if !next.Before(curMon) {
 			return 0
 		}
 	case ModeMonthly:
-		m1 := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, now.Location())
+		m1 := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, beijingLoc)
 		next = m1.AddDate(0, delta, 0)
-		curM1 := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		curM1 := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, beijingLoc)
 		if !next.Before(curM1) {
 			return 0
 		}
 	case ModeAnnually:
-		y1 := time.Date(t.Year(), 1, 1, 0, 0, 0, 0, now.Location())
+		y1 := time.Date(t.Year(), 1, 1, 0, 0, 0, 0, beijingLoc)
 		next = y1.AddDate(delta, 0, 0)
-		curY1 := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
+		curY1 := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, beijingLoc)
 		if !next.Before(curY1) {
 			return 0
 		}
@@ -837,7 +857,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return err
 	}
-	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.Local)
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, beijingLoc)
 	store := buildSampleStore(now)
 	stActive := screensaver.Status{Active: true, OwnerApp: appID, OwnerName: appName}
 
@@ -969,6 +989,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 }
 
 func buildSampleStore(now time.Time) *WeReadStore {
+	now = now.In(beijingLoc)
 	store := NewWeReadStore("")
 	_ = store.SetAPIKey("wrk-sample-preview-only")
 	_ = store.UpdateConfig(func(c *AppConfig) { c.LastSyncAt = now.Unix() })

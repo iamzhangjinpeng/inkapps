@@ -32,7 +32,7 @@ func BuildBarPoints(d *ReadDataDetail, mode string, loc *time.Location) []BarPoi
 		return nil
 	}
 	if loc == nil {
-		loc = time.Local
+		loc = beijingLoc
 	}
 	type kv struct {
 		ts  int64
@@ -93,24 +93,25 @@ func DrawBarChart(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, pts []Bar
 		return
 	}
 
-	maxSec := int64(0)
+	peakSec := int64(0)
 	for _, p := range pts {
-		if p.Seconds > maxSec {
-			maxSec = p.Seconds
+		if p.Seconds > peakSec {
+			peakSec = p.Seconds
 		}
 	}
-	if maxSec < 1800 {
-		maxSec = 1800 // Minimum 30m Y scale for readability.
+	scaleMax := peakSec
+	if scaleMax < 1800 {
+		scaleMax = 1800 // Minimum 30m Y scale for readability.
 	}
 	// Round Y ceiling nicely to 30m or 1h step.
 	stepSec := int64(1800)
-	if maxSec > 7200 {
+	if scaleMax > 7200 {
 		stepSec = 3600
 	}
-	if maxSec > 21600 {
+	if scaleMax > 21600 {
 		stepSec = 7200
 	}
-	yMax := ((maxSec + stepSec - 1) / stepSec) * stepSec
+	yMax := ((scaleMax + stepSec - 1) / stepSec) * stepSec
 
 	gridLevels := 3
 	axisLabels := make([]string, gridLevels+1)
@@ -181,7 +182,7 @@ func DrawBarChart(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, pts []Bar
 			}
 			by := plotY + plotH - bh
 			gray := uint8(0x28)
-			if p.Seconds == maxSec {
+			if peakSec > 0 && p.Seconds == peakSec {
 				gray = 0x08
 			}
 			c.FillRoundedRect(bx, by, barW, bh, barRad, gray)
@@ -224,7 +225,7 @@ func DrawAnnualHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, year
 		return
 	}
 	if loc == nil {
-		loc = time.Local
+		loc = beijingLoc
 	}
 	if year <= 0 {
 		year = time.Now().In(loc).Year()
@@ -290,6 +291,7 @@ func DrawAnnualHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, year
 
 	// Draw month labels above first column of each month.
 	lastMonth := 0
+	lastLabelEnd := -1
 	for col := 0; col < numCols; col++ {
 		colDate := gridStart.AddDate(0, 0, col*7)
 		// Pick first day in column belonging to target year for month header.
@@ -300,7 +302,11 @@ func DrawAnnualHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, year
 				if d.Day() <= 7 {
 					lastMonth = m
 					cx := ox + col*(cell+gap)
-					c.DrawText(lblFace, monthAbbr[m], cx, oy-lblH-6, 0x55, 0)
+					if lastLabelEnd < 0 || cx >= lastLabelEnd+4 {
+						lbl := monthAbbr[m]
+						c.DrawText(lblFace, lbl, cx, oy-lblH-6, 0x55, 0)
+						lastLabelEnd = cx + ui.MeasureString(lblFace, lbl)
+					}
 				}
 				break
 			}
@@ -362,7 +368,7 @@ func DrawAnnualHeatmapWrapped(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangl
 		rows = 2
 	}
 	if loc == nil {
-		loc = time.Local
+		loc = beijingLoc
 	}
 	if year <= 0 {
 		year = time.Now().In(loc).Year()
@@ -443,6 +449,7 @@ func DrawAnnualHeatmapWrapped(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangl
 
 		// Month labels at the first column where each month appears in this row.
 		lastMonth := 0
+		lastLabelEnd := -1
 		for local := 0; local < rowCols; local++ {
 			col := rowStartCol + local
 			colDate := gridStart.AddDate(0, 0, col*7)
@@ -457,7 +464,11 @@ func DrawAnnualHeatmapWrapped(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangl
 			if firstMonth != 0 && firstMonth != lastMonth {
 				lastMonth = firstMonth
 				cx := ox + local*(cell+gap)
-				c.DrawText(lblFace, monthAbbr[firstMonth], cx, rowTop, 0x55, 0)
+				if lastLabelEnd < 0 || cx >= lastLabelEnd+4 {
+					lbl := monthAbbr[firstMonth]
+					c.DrawText(lblFace, lbl, cx, rowTop, 0x55, 0)
+					lastLabelEnd = cx + ui.MeasureString(lblFace, lbl)
+				}
 			}
 		}
 
@@ -588,22 +599,28 @@ func DrawPolarClock24(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, hours
 	// Cardinal & intermediate hour ticks + labels (00, 03, 06, 09, 12, 15, 18, 21).
 	majorFace := mustFace(fb, ui.FontSans, clampInt(outerR/11, 15, 24))
 	minorFace := mustFace(fb, ui.FontSans, clampInt(outerR/15, 11, 16))
+	tickIn := float64(outerR) + clampFloat(float64(outerR)*0.03, 2, 4)
+	tickOut := float64(outerR) + clampFloat(float64(outerR)*0.09, 5, 10)
+	majorHalf := float64(maxInt(ui.MeasureString(majorFace, "00"), majorFace.Metrics().Height.Ceil())) / 2.0
+	maxLabelDist := math.Max(tickOut+4, float64(maxD)/2.0-majorHalf-2)
+	minorOffset := clampFloat(float64(outerR)*0.18, 12, 24)
+	majorOffset := clampFloat(float64(outerR)*0.23, 15, 30)
 	for h := 0; h < 24; h += 3 {
 		ang := (-90.0 + float64(h)*stepDeg) * math.Pi / 180.0
 		cosA, sinA := math.Cos(ang), math.Sin(ang)
-		drawLine(c, cx+int(math.Round(cosA*float64(outerR+3))), cy+int(math.Round(sinA*float64(outerR+3))),
-			cx+int(math.Round(cosA*float64(outerR+10))), cy+int(math.Round(sinA*float64(outerR+10))), 0x88)
+		drawLine(c, cx+int(math.Round(cosA*tickIn)), cy+int(math.Round(sinA*tickIn)),
+			cx+int(math.Round(cosA*tickOut)), cy+int(math.Round(sinA*tickOut)), 0x88)
 
 		lbl := fmt.Sprintf("%02d", h)
 		f := minorFace
 		gray := uint8(0x77)
 		bold := 0
-		labelDist := float64(outerR + 24)
+		labelDist := math.Min(float64(outerR)+minorOffset, maxLabelDist)
 		if h%6 == 0 {
 			f = majorFace
 			gray = 0x11
 			bold = 1
-			labelDist = float64(outerR + 30)
+			labelDist = math.Min(float64(outerR)+majorOffset, maxLabelDist)
 		}
 		lw := ui.MeasureString(f, lbl)
 		lh := f.Metrics().Height.Ceil()
@@ -899,7 +916,7 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 		} else {
 			norm = 1.0 - float64(i)/float64(maxInt(1, len(primary)))*0.75
 		}
-		scaled := math.Pow(clampFloatVal(norm, 0, 1), 0.72)
+		scaled := math.Pow(clampFloat(norm, 0, 1), 0.72)
 		px := minPx + roundInt(float64(maxPx-minPx)*scaled)
 		runeLen := len([]rune(a.Name))
 		if runeLen >= 7 {
@@ -908,9 +925,10 @@ func drawAuthorWordCloud(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, au
 			px = roundInt(float64(px) * 0.88)
 		}
 		px = clampInt(px, minPx, maxPx)
-		// Guard against overly long names: shrink further so the text width stays inside the box.
+		// Guard against overly long names: shrink further (allowing emergency shrink
+		// down to 14px) so narrow 600px fullscreen panels don't drop primary authors.
 		// Only overly long names are shrunk; short names keep the enlarged size.
-		px = fitAuthorNameSize(fb, a.Name, px, minPx, cloudRect.Dx()-32)
+		px = fitAuthorNameSize(fb, a.Name, px, minInt(minPx, 14), cloudRect.Dx()-32)
 
 		gray := uint8(0x68)
 		bold := 0
@@ -1055,7 +1073,7 @@ func fitAuthorNameSize(fb *ui.FontBook, name string, px, minPx, maxWidth int) in
 	return px
 }
 
-func clampFloatVal(v, lo, hi float64) float64 {
+func clampFloat(v, lo, hi float64) float64 {
 	if v < lo {
 		return lo
 	}

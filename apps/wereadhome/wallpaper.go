@@ -66,6 +66,7 @@ func RenderWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *image.Gray 
 	if data.Now.IsZero() {
 		data.Now = time.Now()
 	}
+	data.Now = data.Now.In(beijingLoc)
 	cfg := data.Config
 	cfg.normalize()
 	cfg.Content = ResolveActiveContent(cfg.Content, cfg.QuoteRefresh, data.Now, data.Seq)
@@ -92,7 +93,7 @@ func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, conte
 	c := ui.NewCanvas(w, h, 0xFF)
 	padX := roundInt(float64(w) * 0.055)
 	top := roundInt(float64(h) * 0.06)
-	if data.PreviewTopInset > top {
+	if data.PreviewTopInset > top && data.PreviewTopInset < h/4 {
 		top = data.PreviewTopInset
 	}
 	bottom := h - roundInt(float64(h)*0.045)
@@ -100,7 +101,7 @@ func renderContentFullscreenWallpaper(fb *ui.FontBook, data WallpaperData, conte
 	switch content {
 	case ContentBar:
 		stat, mode := effectivePeriodData(data)
-		drawOneBarPanel(c, fb, rect, stat, mode, data.Now.Location())
+		drawOneBarPanel(c, fb, rect, stat, mode, beijingLoc)
 	case ContentClock:
 		stat, mode, fallback := clockPeriodData(data)
 		drawOneClockPanel(c, fb, rect, stat, clockScopeLabel(data.Config.LockMode, mode, fallback))
@@ -185,7 +186,7 @@ func renderOneCalendarWallpaper(fb *ui.FontBook, data WallpaperData, contentType
 	switch contentType {
 	case ContentBar:
 		stat, mode := effectivePeriodData(data)
-		drawOneBarPanel(content, fb, chartRect, stat, mode, data.Now.Location())
+		drawOneBarPanel(content, fb, chartRect, stat, mode, beijingLoc)
 		catLabel = fmt.Sprintf("阅读趋势 · %s统计", ModeLabelCN(mode))
 		if stat != nil {
 			catLabel += " · " + FormatDurationCN(stat.TotalReadTime)
@@ -327,6 +328,7 @@ func computeOneHeatmapLayout(availH, panelH int, showKPI, showBars bool) (hmH, k
 }
 
 func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, now time.Time, hideKPI, hideBar bool) {
+	now = now.In(beijingLoc)
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 
 	// Top row: Year title on left, total hours & active days on right.
@@ -358,7 +360,7 @@ func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, an
 	// Heatmap-only: wrap the long annual strip into two half-year rows inside the
 	// fixed top panel (bottom quote/date block stays untouched).
 	if !showKPI && !showBars {
-		DrawAnnualHeatmapWrapped(c, fb, image.Rect(x0, curY, x0+w, bottom), now.Year(), daily, gears, now.Location(), 2)
+		DrawAnnualHeatmapWrapped(c, fb, image.Rect(x0, curY, x0+w, bottom), now.Year(), daily, gears, beijingLoc, 2)
 		return
 	}
 
@@ -403,7 +405,7 @@ func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, an
 	}
 
 	curY = startY
-	DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), now.Year(), daily, gears, now.Location())
+	DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), now.Year(), daily, gears, beijingLoc)
 	curY += hmH
 	if showKPI {
 		curY += gap
@@ -412,7 +414,7 @@ func drawOneHeatmapPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, an
 	}
 	if showBars {
 		curY += gap
-		pts := BuildBarPoints(annual, ModeAnnually, now.Location())
+		pts := BuildBarPoints(annual, ModeAnnually, beijingLoc)
 		DrawBarChart(c, fb, image.Rect(x0, curY, x0+w, curY+barH), pts, "月度阅读分布")
 	}
 }
@@ -759,14 +761,15 @@ func drawOneOverviewPanel(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d
 		daily = data.AnnualStat.DailyReadTimes
 		gears = data.AnnualStat.ReadTimeGears
 	}
-	pts := BuildBarPoints(stat, mode, data.Now.Location())
+	now := data.Now.In(beijingLoc)
+	pts := BuildBarPoints(stat, mode, beijingLoc)
 	if avail >= 300 {
 		hmTitleFace := mustFace(fb, ui.FontSans, clampInt(w/48, 14, 19))
-		c.DrawText(hmTitleFace, fmt.Sprintf("%d 年度阅读热力图", data.Now.Year()), x0, curY, 0x11, 1)
+		c.DrawText(hmTitleFace, fmt.Sprintf("%d 年度阅读热力图", now.Year()), x0, curY, 0x11, 1)
 		curY += hmTitleFace.Metrics().Height.Ceil() + 8
 		avail = y0 + h - curY
 		hmH := maxInt(110, roundInt(float64(avail)*0.42))
-		DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), data.Now.Year(), daily, gears, data.Now.Location())
+		DrawAnnualHeatmap(c, fb, image.Rect(x0, curY, x0+w, curY+hmH), now.Year(), daily, gears, beijingLoc)
 		curY += hmH + 16
 		avail = y0 + h - curY
 		if avail >= 110 {
@@ -855,7 +858,8 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 	cy += kpiH + gap
 
 	// Annual heatmap block
-	c.DrawText(hmTitle, fmt.Sprintf("%d 年度阅读热力图", data.Now.Year()), pad, cy, 0x11, 1)
+	now := data.Now.In(beijingLoc)
+	c.DrawText(hmTitle, fmt.Sprintf("%d 年度阅读热力图", now.Year()), pad, cy, 0x11, 1)
 	cy += hmTitleH
 	var daily map[string]int64
 	var gears []int64
@@ -863,11 +867,11 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 		daily = data.AnnualStat.DailyReadTimes
 		gears = data.AnnualStat.ReadTimeGears
 	}
-	DrawAnnualHeatmap(c, fb, image.Rect(pad, cy, pad+cw, cy+hmH), data.Now.Year(), daily, gears, data.Now.Location())
+	DrawAnnualHeatmap(c, fb, image.Rect(pad, cy, pad+cw, cy+hmH), now.Year(), daily, gears, beijingLoc)
 	cy += hmH + gap
 
 	// Period trend bar chart
-	pts := BuildBarPoints(stat, mode, data.Now.Location())
+	pts := BuildBarPoints(stat, mode, beijingLoc)
 	DrawBarChart(c, fb, image.Rect(pad, cy, pad+cw, cy+barsH), pts, ModeLabelCN(mode)+"阅读趋势")
 	cy += barsH + gap
 
@@ -893,7 +897,7 @@ func renderDataPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *i
 
 	// Footer
 	footFace := mustFace(fb, ui.FontSans, 16)
-	foot := fmt.Sprintf("%s · %s  ·  微信读书", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
+	foot := fmt.Sprintf("%s · %s  ·  微信读书", now.Format("2006.01.02"), weekdayCN[int(now.Weekday())])
 	fw := ui.MeasureString(footFace, foot)
 	c.DrawText(footFace, foot, (w-fw)/2, h-pad-18, 0x77, 0)
 	return c.Img
@@ -944,7 +948,8 @@ func renderBookCoverWallpaper(fb *ui.FontBook, data WallpaperData, w, h int) *im
 	titleFace := mustFace(fb, ui.FontSerif, 30)
 	metaFace := mustFace(fb, ui.FontSans, 19)
 	bookTitle := "最久阅读"
-	bookSub := fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])
+	now := data.Now.In(beijingLoc)
+	bookSub := fmt.Sprintf("%s · %s", now.Format("2006.01.02"), weekdayCN[int(now.Weekday())])
 	if coverStat != nil && len(coverStat.ReadLongest) > 0 {
 		top := coverStat.ReadLongest[0]
 		bookTitle = "《" + top.DisplayTitle() + "》"
@@ -1043,6 +1048,7 @@ func drawAutoFitQuote(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, quote
 }
 
 func drawOneDateColumn(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, now time.Time, pal wpPalette) {
+	now = now.In(beijingLoc)
 	cx := rect.Min.X + rect.Dx()/2
 	dayOfYear := fmt.Sprintf("DAY %d", now.YearDay())
 	dayStr := fmt.Sprintf("%02d", now.Day())
@@ -1067,7 +1073,7 @@ func drawOneDateColumn(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, now 
 }
 
 func buildWallpaperFooter(data WallpaperData) string {
-	parts := []string{data.Now.Format("2006.01.02")}
+	parts := []string{data.Now.In(beijingLoc).Format("2006.01.02")}
 	if stat, mode := effectivePeriodData(data); stat != nil {
 		parts = append(parts, ModeLabelCN(mode)+" "+FormatDurationShort(stat.TotalReadTime))
 		parts = append(parts, fmt.Sprintf("有效 %d天", stat.ReadDays))
@@ -1109,21 +1115,32 @@ func rowInset(yInCard, cardH, radius int) int {
 }
 
 func copyGrayAt(dst, src *image.Gray, dstX, dstY int) {
+	if dst == nil || src == nil {
+		return
+	}
 	sb := src.Bounds()
+	db := dst.Bounds()
 	for y := 0; y < sb.Dy(); y++ {
 		dy := dstY + y
-		if dy < 0 || dy >= dst.Bounds().Dy() {
+		if dy < 0 || dy >= db.Dy() {
 			continue
 		}
+		dx := dstX
+		srcX := sb.Min.X
 		w := sb.Dx()
-		if dstX+w > dst.Bounds().Dx() {
-			w = dst.Bounds().Dx() - dstX
+		if dx < 0 {
+			srcX += -dx
+			w += dx
+			dx = 0
+		}
+		if dx+w > db.Dx() {
+			w = db.Dx() - dx
 		}
 		if w <= 0 {
 			continue
 		}
-		dOff := dst.PixOffset(dstX, dy)
-		sOff := src.PixOffset(sb.Min.X, sb.Min.Y+y)
+		dOff := dst.PixOffset(dx, dy)
+		sOff := src.PixOffset(srcX, sb.Min.Y+y)
 		copy(dst.Pix[dOff:dOff+w], src.Pix[sOff:sOff+w])
 	}
 }

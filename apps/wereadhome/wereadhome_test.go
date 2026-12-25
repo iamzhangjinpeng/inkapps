@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
+	"github.com/iamzhangjinpeng/inkapps/pkg/lanhttp"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 	"github.com/iamzhangjinpeng/inkapps/pkg/ui"
 )
@@ -388,7 +390,7 @@ func TestReloadClearsDeletedCacheAndCredentials(t *testing.T) {
 		Quotes:         []QuoteEntry{{ID: "q1", BookID: "b1", Text: "缓存中的个人信息测试句子内容足够长", Kind: "highlight"}},
 		UpdatedAt:      time.Now().Unix(),
 	}
-	if err := writeJSONAtomic(uiStore.quotesCachePath(), uiStore.qcache, 0600); err != nil {
+	if err := fsutil.AtomicWriteJSON(uiStore.quotesCachePath(), uiStore.qcache, 0600); err != nil {
 		t.Fatalf("write quotes cache: %v", err)
 	}
 	uiStore.mu.Unlock()
@@ -786,7 +788,7 @@ func TestSamplePreviewStoreKeepsSampleCaches(t *testing.T) {
 func TestWebPageShowsCacheAndSyncStatus(t *testing.T) {
 	store := NewWeReadStore("")
 	_ = store.UpdateConfig(func(c *AppConfig) {
-		c.LastSyncAt = time.Date(2026, 12, 24, 14, 32, 0, 0, time.Local).Unix()
+		c.LastSyncAt = time.Date(2026, 12, 24, 14, 32, 0, 0, beijingLoc).Unix()
 	})
 	store.mu.Lock()
 	store.qcache.Quotes = []QuoteEntry{{ID: "q1", Text: "用于显示本地缓存状态的测试句子"}}
@@ -1235,6 +1237,7 @@ func TestCoverImageConfigLimits(t *testing.T) {
 	for _, cfg := range []image.Config{
 		{Width: 0, Height: 100},
 		{Width: maxCoverImageDimension + 1, Height: 100},
+		{Width: 3000, Height: 3000},
 		{Width: 4000, Height: 4001},
 	} {
 		if err := validateCoverImageConfig(cfg); err == nil {
@@ -1984,6 +1987,7 @@ func TestSettingsOverlayFiltersByContentAndMode(t *testing.T) {
 	shelfActs := actionsFor(ContentBookshelf, DisplayFullscreen, 1072, 1448)
 	if !shelfActs["content:"+ContentBookshelf] || !shelfActs["display:"+DisplayFullscreen] ||
 		!shelfActs["shelfsrc:"+ShelfSourceMine] || !shelfActs["lockmode:"+ModeMonthly] ||
+		!shelfActs["contrast:"+ContrastHigh] ||
 		shelfActs["qref:"+QuoteRefreshDaily] || shelfActs["heatkpi:toggle"] {
 		t.Fatalf("bookshelf fullscreen settings mismatch: %v", shelfActs)
 	}
@@ -1991,27 +1995,29 @@ func TestSettingsOverlayFiltersByContentAndMode(t *testing.T) {
 	posterActs := actionsFor(ContentOverview, DisplayFullscreen, 1072, 1448)
 	if !posterActs["content:"+ContentOverview] || !posterActs["display:"+DisplayFullscreen] ||
 		!posterActs["lockmode:"+ModeMonthly] || posterActs["shelfsrc:"+ShelfSourceMine] ||
+		posterActs["contrast:"+ContrastHigh] ||
 		posterActs["qref:"+QuoteRefreshDaily] || posterActs["qsrc:"+QuoteSourceAll] {
 		t.Fatalf("overview fullscreen settings leaked irrelevant controls: %v", posterActs)
 	}
 
 	hmActs := actionsFor(ContentHeatmap, DisplayOneCard, 1072, 1448)
 	if !hmActs["heatkpi:toggle"] || !hmActs["heatbar:toggle"] || !hmActs["lockmode:"+ModeMonthly] ||
+		!hmActs["contrast:"+ContrastHigh] ||
 		!hmActs["qref:"+QuoteRefreshDaily] || !hmActs["qsrc:"+QuoteSourceAll] || hmActs["shelfsrc:"+ShelfSourceMine] {
 		t.Fatalf("ONE card heatmap settings mismatch: %v", hmActs)
 	}
 
-	// Fullscreen heatmap is annual-only and hides the period control; fullscreen
-	// clock follows the selected period, so its period control must stay visible.
+	// Fullscreen heatmap is annual-only and hides period and contrast controls; fullscreen
+	// clock follows the selected period (so period stays visible) while hiding contrast.
 	hmFullActs := actionsFor(ContentHeatmap, DisplayFullscreen, 1072, 1448)
 	if !hmFullActs["heatkpi:toggle"] || !hmFullActs["heatbar:toggle"] || hmFullActs["lockmode:"+ModeMonthly] ||
-		hmFullActs["qref:"+QuoteRefreshDaily] {
+		hmFullActs["contrast:"+ContrastHigh] || hmFullActs["qref:"+QuoteRefreshDaily] {
 		t.Fatalf("fullscreen heatmap settings mismatch: %v", hmFullActs)
 	}
 	clockFullActs := actionsFor(ContentClock, DisplayFullscreen, 1072, 1448)
 	if !clockFullActs["lockmode:"+ModeMonthly] || !clockFullActs["lockmode:"+ModeOverall] ||
 		!clockFullActs["lockmode:"+ModeWeekly] || !clockFullActs["lockmode:"+ModeAnnually] ||
-		clockFullActs["qref:"+QuoteRefreshDaily] {
+		clockFullActs["contrast:"+ContrastHigh] || clockFullActs["qref:"+QuoteRefreshDaily] {
 		t.Fatalf("fullscreen clock settings mismatch: %v", clockFullActs)
 	}
 
@@ -2481,5 +2487,443 @@ func TestRecommendHonorsLargeCountInOneRequest(t *testing.T) {
 	}
 	if askedCount < 60 {
 		t.Fatalf("expected count >= 60, asked %d", askedCount)
+	}
+}
+
+func TestUTCTimezoneConsistency(t *testing.T) {
+	// WeRead API timestamps are CST (UTC+8) midnights.
+	// 2026-12-24 00:00:00 CST == 2026-12-23 16:00:00 UTC.
+	cstDec22 := time.Date(2026, 12, 22, 0, 0, 0, 0, beijingLoc).Unix()
+	cstDec23 := time.Date(2026, 12, 23, 0, 0, 0, 0, beijingLoc).Unix()
+	cstDec24 := time.Date(2026, 12, 24, 0, 0, 0, 0, beijingLoc).Unix()
+
+	// BuildBarPoints with nil loc must decode CST midnight to 24日 (not 23日 under UTC).
+	pts := BuildBarPoints(&ReadDataDetail{
+		ReadTimes: map[string]int64{jsonNumber(cstDec24): 1800},
+	}, ModeMonthly, nil)
+	if len(pts) != 1 || pts[0].Label != "24日" {
+		t.Fatalf("expected 24日 in CST, got %+v", pts)
+	}
+
+	// ComputeStreaks with a UTC "now" corresponding to 2026-12-24 01:00 CST (= Dec 23 17:00 UTC)
+	// must recognize the CST Dec 22-24 streak as 3 days.
+	utcNow := time.Date(2026, 12, 23, 17, 0, 0, 0, time.UTC)
+	daily := map[string]int64{
+		jsonNumber(cstDec22): 600,
+		jsonNumber(cstDec23): 600,
+		jsonNumber(cstDec24): 600,
+	}
+	cur, longest := ComputeStreaks(daily, utcNow)
+	if cur != 3 || longest != 3 {
+		t.Fatalf("UTC now should still compute 3-day CST streak, got cur=%d longest=%d", cur, longest)
+	}
+
+	// shiftPeriodBase with UTC now (= 2026-12-24 01:00 CST) must return CST month-start Unix timestamps.
+	prevMonth := shiftPeriodBase(ModeMonthly, 0, -1, utcNow)
+	wantNov1CST := time.Date(2026, 11, 1, 0, 0, 0, 0, beijingLoc).Unix()
+	if prevMonth != wantNov1CST {
+		t.Fatalf("shiftPeriodBase(monthly,-1) = %d, want Nov 1 CST %d", prevMonth, wantNov1CST)
+	}
+
+	// syncStatusLabel and web renderPage must display CST clock time even with UTC now.
+	store := NewWeReadStore("")
+	syncAt := time.Date(2026, 12, 24, 0, 30, 0, 0, beijingLoc).Unix() // Dec 23 16:30 UTC
+	_ = store.UpdateConfig(func(c *AppConfig) { c.LastSyncAt = syncAt })
+	lbl, _ := syncStatusLabel(store, store.Config(), UIState{}, utcNow)
+	if lbl != "今日 00:30" {
+		t.Fatalf("syncStatusLabel under UTC = %q, want 今日 00:30", lbl)
+	}
+	ws, err := newConfigWebServer(store, nil)
+	if err != nil {
+		t.Fatalf("newConfigWebServer: %v", err)
+	}
+	ws.host = "192.168.1.50:8901"
+	rec := httptest.NewRecorder()
+	ws.renderPage(rec, "")
+	if !strings.Contains(rec.Body.String(), "2026-12-24 00:30") {
+		t.Fatalf("renderPage should format LastSyncAt in CST, got: %s", rec.Body.String())
+	}
+
+	// Daily quote & auto rotation keys must agree between UTC instant and CST instant.
+	store.mu.Lock()
+	store.cfg.QuoteRefresh = QuoteRefreshDaily
+	store.qcache.Quotes = []QuoteEntry{
+		{ID: "q1", Text: "第一条测试金句用于验证时区一致性"},
+		{ID: "q2", Text: "第二条测试金句用于验证时区一致性"},
+		{ID: "q3", Text: "第三条测试金句用于验证时区一致性"},
+		{ID: "q4", Text: "第四条测试金句用于验证时区一致性"},
+	}
+	store.mu.Unlock()
+	cstNow := utcNow.In(beijingLoc)
+	if q1, q2 := store.SelectQuote(utcNow, 0), store.SelectQuote(cstNow, 0); q1 == nil || q2 == nil || q1.ID != q2.ID {
+		t.Fatalf("SelectQuote differed between UTC and CST instant: %+v vs %+v", q1, q2)
+	}
+	if c1, c2 := ResolveActiveContent(ContentAuto, QuoteRefreshDaily, utcNow, 0), ResolveActiveContent(ContentAuto, QuoteRefreshDaily, cstNow, 0); c1 != c2 {
+		t.Fatalf("ResolveActiveContent differed between UTC and CST instant: %q vs %q", c1, c2)
+	}
+}
+
+func TestConfigWebServerPairAuthAndSecurityHeaders(t *testing.T) {
+	store := NewWeReadStore(t.TempDir())
+	ws, err := newConfigWebServer(store, nil)
+	if err != nil {
+		t.Fatalf("newConfigWebServer: %v", err)
+	}
+	ws.host = "192.168.1.50:8901"
+	ws.pairToken = "0123456789abcdef"
+	ws.lastActivity.Store(time.Now().Add(-5 * time.Minute).UnixNano())
+	beforeTouch := ws.lastActivity.Load()
+	h := ws.handler()
+	base := "http://" + ws.host
+
+	// Missing pair token -> 403 and must NOT touch lastActivity.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, base+"/", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without pair token, got %d", rec.Code)
+	}
+	if ws.lastActivity.Load() != beforeTouch {
+		t.Fatalf("unauthenticated request must not touch lastActivity")
+	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" ||
+		rec.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" ||
+		rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing security headers on response: %+v", rec.Header())
+	}
+
+	// Cross-site Sec-Fetch-Site must be rejected even with valid token.
+	reqCross := httptest.NewRequest(http.MethodGet, base+"/?k="+ws.pairToken, nil)
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqCross)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d", rec.Code)
+	}
+	if ws.lastActivity.Load() != beforeTouch {
+		t.Fatalf("cross-site request must not touch lastActivity")
+	}
+
+	// Valid ?k= redirects to / to strip secret from URL, sets HttpOnly cookie, and touches lastActivity.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, base+"/?k="+ws.pairToken, nil))
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
+		t.Fatalf("expected 303 redirect to /, got %d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if ws.lastActivity.Load() == beforeTouch {
+		t.Fatalf("authenticated request should touch lastActivity")
+	}
+	var pairCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == lanhttp.PairCookieName {
+			pairCookie = c
+		}
+	}
+	if pairCookie == nil || pairCookie.Value != ws.pairToken || !pairCookie.HttpOnly {
+		t.Fatalf("expected HttpOnly pair cookie, got %+v", pairCookie)
+	}
+
+	// Subsequent GET / with cookie succeeds and includes hardened template markup.
+	req := httptest.NewRequest(http.MethodGet, base+"/", nil)
+	req.AddCookie(pairCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / with pair cookie status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `rel="noopener noreferrer"`) {
+		t.Fatalf("external link should have rel=noopener noreferrer")
+	}
+	if strings.Contains(body, "权限 0600") || !strings.Contains(body, "FAT32") {
+		t.Fatalf("privacy note should clarify FAT32 USB storage instead of promising 0600")
+	}
+}
+
+func TestShelfPrivateAlbumAndBookFailClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		a    ShelfAlbum
+		priv bool
+		pin  bool
+	}{
+		{"top-level secret with non-nil extra", ShelfAlbum{Secret: 1, AlbumInfoExtra: &ShelfAlbumExtra{Secret: 0}}, true, false},
+		{"extra secret non-one", ShelfAlbum{AlbumInfoExtra: &ShelfAlbumExtra{Secret: 2}}, true, false},
+		{"top-level pinned with non-nil extra", ShelfAlbum{IsTop: 1, AlbumInfoExtra: &ShelfAlbumExtra{IsTop: 0}}, false, true},
+		{"public unpinned", ShelfAlbum{AlbumInfoExtra: &ShelfAlbumExtra{}}, false, false},
+	}
+	for _, tc := range cases {
+		if got := tc.a.IsPrivate(); got != tc.priv {
+			t.Fatalf("%s: IsPrivate()=%v, want %v", tc.name, got, tc.priv)
+		}
+		if got := tc.a.IsPinned(); got != tc.pin {
+			t.Fatalf("%s: IsPinned()=%v, want %v", tc.name, got, tc.pin)
+		}
+	}
+
+	store := NewWeReadStore(t.TempDir())
+	_ = store.SetAPIKey("wrk-priv")
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"errcode":0,"books":[` +
+			`{"bookId":"b1","title":"公开书","secret":0},` +
+			`{"bookId":"b2","title":"私密书2","secret":2}],` +
+			`"albums":[{"albumId":"a1","name":"顶层私密专辑","secret":1,"albumInfoExtra":{"secret":0}}]}`))
+	}))
+	store.mu.RLock()
+	gen := store.clearGen
+	store.mu.RUnlock()
+	if ok, err := store.syncBookshelf(context.Background(), store.client, "wrk-priv", gen, true, false); !ok || err != nil {
+		t.Fatalf("syncBookshelf: ok=%v err=%v", ok, err)
+	}
+	books := store.BookshelfBooks(ShelfSourceMine)
+	if len(books) != 1 || books[0].Title != "公开书" {
+		t.Fatalf("non-zero secret book/album leaked: %+v", books)
+	}
+}
+
+func TestSyncAllCoverCacheOnFreshAndAnnualFallbackAndSyncPeriod(t *testing.T) {
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, image.NewGray(image.Rect(0, 0, 4, 4)))
+
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	_ = store.SetAPIKey("wrk-cover-sync")
+	now := time.Now().Unix()
+	// Pre-populate fresh stats where monthly has no ReadLongest but annual does.
+	store.mu.Lock()
+	for _, m := range []string{ModeWeekly, ModeMonthly, ModeOverall} {
+		store.stats[m] = &ReadDataDetail{FetchedAt: now}
+	}
+	store.stats[ModeAnnually] = &ReadDataDetail{
+		FetchedAt: now,
+		ReadLongest: []ReadLongestItem{{
+			Book:     &BookBrief{BookID: "b-fallback", Title: "年度书", Cover: "https://cdn.example.com/cover/s_fb.png"},
+			ReadTime: 3600,
+		}},
+	}
+	store.qcache = QuoteCache{UpdatedAt: now, BookSortMap: map[string]int64{}}
+	store.shelf = BookshelfCache{ShelfUpdatedAt: now, UpdatedAt: now}
+	store.mu.Unlock()
+
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(pngBuf.Bytes())
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] == "/readdata/detail" {
+			_, _ = w.Write([]byte(`{"errcode":0,"readLongest":[{"book":{"bookId":"b-period","title":"周期书","cover":"https://cdn.example.com/cover/s_p.png"},"readTime":1800}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0}`))
+	}))
+
+	if _, err := store.SyncAll(context.Background(), false); err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if store.LoadBookCover("b-fallback") == nil {
+		t.Fatalf("SyncAll did not cache annual fallback cover when stats were fresh")
+	}
+
+	if _, err := store.SyncPeriod(context.Background(), ModeWeekly, 0); err != nil {
+		t.Fatalf("SyncPeriod: %v", err)
+	}
+	if store.LoadBookCover("b-period") == nil {
+		t.Fatalf("SyncPeriod(baseTime=0) did not cache top cover")
+	}
+}
+
+func TestSyncQuotesFilteredBookAndEmptyIDs(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	_ = store.SetAPIKey("wrk-q-edge")
+	var bmCalls int
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["api_name"] {
+		case "/user/notebooks":
+			_, _ = w.Write([]byte(`{"errcode":0,"totalBookCount":2,"totalNoteCount":4,"books":[` +
+				`{"bookId":"short-only","book":{"bookId":"short-only","title":"短句书"},"noteCount":1,"sort":100},` +
+				`{"bookId":"empty-ids","book":{"bookId":"empty-ids","title":"无ID书"},"noteCount":2,"reviewCount":2,"sort":200}]}`))
+		case "/book/bookmarklist":
+			if body["bookId"] == "short-only" {
+				bmCalls++
+				_, _ = w.Write([]byte(`{"errcode":0,"updated":[{"bookmarkId":"s1","markText":"太短","createTime":10}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"errcode":0,"updated":[` +
+				`{"bookmarkId":"","markText":"第一条没有书签编号但足够长的个人划线内容","createTime":10},` +
+				`{"bookmarkId":"","markText":"第二条没有书签编号但足够长的个人划线内容","createTime":20}]}`))
+		case "/review/list/mine":
+			_, _ = w.Write([]byte(`{"errcode":0,"reviews":[` +
+				`{"review":{"reviewId":"","content":"第一条没有想法编号但足够长的个人想法内容","createTime":30}},` +
+				`{"review":{"reviewId":"","content":"第二条没有想法编号但足够长的个人想法内容","createTime":40}}]}`))
+		}
+	}))
+	store.mu.RLock()
+	gen := store.clearGen
+	store.mu.RUnlock()
+
+	if err := store.syncQuotesIncremental(context.Background(), store.client, "wrk-q-edge", gen); err != nil {
+		t.Fatalf("first syncQuotesIncremental: %v", err)
+	}
+	if _, _, qs := store.QuoteSummary(); len(qs) != 4 {
+		t.Fatalf("empty IDs should hash distinctly instead of colliding, got %d: %+v", len(qs), qs)
+	}
+	// Second sync with unchanged sort must NOT re-fetch short-only book.
+	if err := store.syncQuotesIncremental(context.Background(), store.client, "wrk-q-edge", gen); err != nil {
+		t.Fatalf("second syncQuotesIncremental: %v", err)
+	}
+	if bmCalls != 1 {
+		t.Fatalf("expected short-only book to be fetched once, got %d", bmCalls)
+	}
+}
+
+func TestSyncAllEmptyRecommendRespectsTTLAndCancelPreservesTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	_ = store.SetAPIKey("wrk-rec-ttl")
+	_ = store.UpdateConfig(func(c *AppConfig) { c.BookshelfSource = ShelfSourceRecommend })
+
+	var recCalls int
+	now := time.Now().Unix()
+	store.mu.Lock()
+	for _, m := range []string{ModeWeekly, ModeMonthly, ModeAnnually, ModeOverall} {
+		store.stats[m] = &ReadDataDetail{FetchedAt: now}
+	}
+	store.qcache = QuoteCache{UpdatedAt: now, BookSortMap: map[string]int64{}}
+	store.shelf = BookshelfCache{ShelfUpdatedAt: now, RecommendUpdatedAt: now, UpdatedAt: now}
+	store.mu.Unlock()
+
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] == "/book/recommend" {
+			recCalls++
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"books":[]}`))
+	}))
+
+	if _, err := store.SyncAll(context.Background(), false); err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if recCalls != 0 {
+		t.Fatalf("fresh empty recommend cache should not re-fetch within TTL, recCalls=%d", recCalls)
+	}
+
+	// Context cancellation during recommend pagination must preserve old RecommendUpdatedAt.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const oldRecAt int64 = 111111
+	store.mu.Lock()
+	store.shelf.RecommendUpdatedAt = oldRecAt
+	gen := store.clearGen
+	store.mu.Unlock()
+	store.SetClient(newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_name"] == "/book/recommend" {
+			if body["maxIdx"] == nil {
+				_, _ = w.Write([]byte(`{"errcode":0,"books":[{"bookId":"r1","title":"推荐1","searchIdx":10}]}`))
+				return
+			}
+			cancel()
+			_, _ = w.Write([]byte(`{"errcode":0,"books":[]}`))
+		}
+	}))
+	_, _ = store.syncBookshelf(ctx, store.client, "wrk-rec-ttl", gen, false, true)
+	store.mu.RLock()
+	gotRecAt := store.shelf.RecommendUpdatedAt
+	store.mu.RUnlock()
+	if gotRecAt != oldRecAt {
+		t.Fatalf("canceled recommend pagination should preserve old RecommendUpdatedAt %d, got %d", oldRecAt, gotRecAt)
+	}
+}
+
+func TestDownloadCoverStopsFallbackOnCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls int
+	client := newMockGatewayClient(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		cancel()
+		http.Error(w, "canceled", http.StatusRequestTimeout)
+	})
+	if _, err := client.DownloadCover(ctx, "https://cdn.example.com/cover/s_123.png"); err == nil {
+		t.Fatalf("expected error on canceled context")
+	}
+	if calls != 1 {
+		t.Fatalf("should not fall back to /s_ after ctx canceled, calls=%d", calls)
+	}
+}
+
+func TestResetAccountCacheCleansStaleTmpFiles(t *testing.T) {
+	dir := t.TempDir()
+	store := NewWeReadStore(dir)
+	_ = store.SetAPIKey("wrk-tmp-clean")
+	staleTmp := filepath.Join(dir, ".config.json.stale.tmp")
+	if err := os.WriteFile(staleTmp, []byte("leftover"), 0600); err != nil {
+		t.Fatalf("write stale tmp: %v", err)
+	}
+	if err := store.ClearCredentialsAndCache(); err != nil {
+		t.Fatalf("ClearCredentialsAndCache: %v", err)
+	}
+	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected stale tmp file cleaned up, err=%v", err)
+	}
+}
+
+func TestSmallScreenEdgeCasesAndCopyGrayAtNegativeX(t *testing.T) {
+	// copyGrayAt with negative dstX must clip instead of panicking.
+	dst := image.NewGray(image.Rect(0, 0, 10, 10))
+	src := image.NewGray(image.Rect(0, 0, 6, 6))
+	src.SetGray(5, 2, color.Gray{Y: 0x33})
+	copyGrayAt(dst, src, -3, 1)
+	if got := dst.GrayAt(2, 3).Y; got != 0x33 {
+		t.Fatalf("copyGrayAt negative dstX clipped wrong pixel: got %#x, want 0x33", got)
+	}
+
+	fb, err := ui.LoadSystemFonts()
+	if err != nil {
+		t.Skipf("system fonts unavailable: %v", err)
+	}
+	defer fb.Close()
+
+	// DrawBarChart highlights peak bar even when peakSec < 1800s.
+	barCanvas := ui.NewCanvas(320, 200, 0xFF)
+	DrawBarChart(barCanvas, fb, image.Rect(0, 0, 320, 200), []BarPoint{
+		{Label: "1日", Seconds: 300},
+		{Label: "2日", Seconds: 900},
+	}, "测试")
+	hasPeakInk := false
+	for _, v := range barCanvas.Img.Pix {
+		if v == 0x08 {
+			hasPeakInk = true
+			break
+		}
+	}
+	if !hasPeakInk {
+		t.Fatalf("DrawBarChart should highlight peak bar (0x08) even when max < 1800s")
+	}
+
+	// Compact DrawPolarClock24 and DrawAnnualHeatmapWrapped must render without panic.
+	compact := ui.NewCanvas(240, 200, 0xFF)
+	var hrs [24]int64
+	hrs[21] = 3600
+	DrawPolarClock24(compact, fb, image.Rect(20, 10, 180, 170), hrs, "夜间")
+	DrawAnnualHeatmapWrapped(compact, fb, image.Rect(0, 0, 240, 180), 2026, nil, nil, nil, 2)
+
+	// 600x800 dashboard views for TabNotes (with hidden quotes), TabRhythm, and ModeOverall.
+	now := time.Date(2026, 12, 24, 21, 30, 0, 0, beijingLoc)
+	sample := buildSampleStore(now)
+	_ = sample.UpdateConfig(func(c *AppConfig) { c.HiddenQuoteIDs = []string{"hidden-1"} })
+	for _, st := range []UIState{
+		{ShowDashboard: true, Tab: TabNotes, Mode: ModeOverall, Now: now},
+		{ShowDashboard: true, Tab: TabRhythm, Mode: ModeOverall, Now: now},
+	} {
+		layout := RenderDashboard(fb, 600, 800, sample, screensaver.Status{}, st)
+		if layout == nil || layout.Canvas.Img.Bounds().Dx() != 600 {
+			t.Fatalf("unexpected render on 600x800 for %+v", st)
+		}
 	}
 }

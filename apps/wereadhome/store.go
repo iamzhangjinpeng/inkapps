@@ -15,10 +15,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/iamzhangjinpeng/inkapps/pkg/fsutil"
+	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
+
+// WeRead API timestamps (readTimes, dailyReadTimes, baseTime) use China Standard Time (UTC+8).
+var beijingLoc = time.FixedZone("CST", 8*3600)
 
 // Lockscreen content types (what data to show), independent from presentation mode.
 const (
@@ -457,66 +462,13 @@ func statKey(mode string, baseTime int64) string {
 	return mode
 }
 
-func writeJSONAtomic(path string, v any, perm os.FileMode) error {
-	if path == "" {
-		return nil
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	cleanup := func() {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-	}
-	if _, err := f.Write(raw); err != nil {
-		cleanup()
-		return err
-	}
-	if err := f.Chmod(perm); err != nil {
-		cleanup()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
 // withConfigLock serializes read-modify-write transactions on config.json across
 // the interactive UI, the lockscreen daemon, and the temporary web server.
 func (s *WeReadStore) withConfigLock(fn func() error) error {
-	var lockFile *os.File
-	if s.dir != "" {
-		if f, err := os.OpenFile(s.configPath()+".lock", os.O_CREATE|os.O_RDWR, 0600); err == nil {
-			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err == nil {
-				lockFile = f
-			} else {
-				_ = f.Close()
-			}
-		}
+	if s.dir == "" {
+		return fn()
 	}
-	defer func() {
-		if lockFile != nil {
-			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-			_ = lockFile.Close()
-		}
-	}()
-	return fn()
+	return fsutil.WithLock("wereadhome-config", fn)
 }
 
 // readDiskConfig returns the current on-disk config without env fallback, so
@@ -537,8 +489,8 @@ func (s *WeReadStore) writeConfigLocked(cfg AppConfig) error {
 	if s.dir == "" {
 		return nil
 	}
-	// Strictly 0600 because config.json holds the user's personal API Key.
-	return writeJSONAtomic(s.configPath(), cfg, 0600)
+	// Request 0600 (best-effort on FAT32 USB storage; fsutil ignores unsupported chmod).
+	return fsutil.AtomicWriteJSON(s.configPath(), cfg, 0600)
 }
 
 func (s *WeReadStore) saveConfigLocked() error {
@@ -570,8 +522,10 @@ func (s *WeReadStore) resetAccountCacheLocked() {
 	}
 	_ = os.Remove(s.quotesCachePath())
 	_ = os.Remove(s.bookshelfCachePath())
+	_ = os.Remove(s.configPath() + ".lock")
 	_ = os.RemoveAll(filepath.Join(s.dir, coverCacheSubdir))
 	_ = os.MkdirAll(filepath.Join(s.dir, coverCacheSubdir), 0755)
+	fsutil.CleanupStaleTmpFiles(s.dir, 0)
 }
 
 func (s *WeReadStore) Config() AppConfig {
@@ -683,7 +637,7 @@ func (s *WeReadStore) SetAPIKeyWithStat(key string, d *ReadDataDetail) error {
 		if d != nil && key != "" {
 			s.stats[statKey(ModeMonthly, 0)] = d
 			if s.dir != "" {
-				_ = writeJSONAtomic(s.statCachePath(ModeMonthly, 0), d, 0600)
+				_ = fsutil.AtomicWriteJSON(s.statCachePath(ModeMonthly, 0), d, 0600)
 			}
 		}
 		return nil
@@ -736,7 +690,7 @@ func (s *WeReadStore) PutStat(mode string, baseTime int64, d *ReadDataDetail) {
 	defer s.mu.Unlock()
 	s.stats[statKey(mode, baseTime)] = d
 	if s.dir != "" {
-		_ = writeJSONAtomic(s.statCachePath(mode, baseTime), d, 0600)
+		_ = fsutil.AtomicWriteJSON(s.statCachePath(mode, baseTime), d, 0600)
 		if baseTime > 0 && mode != ModeOverall {
 			s.pruneHistoricalStatsLocked()
 		}
@@ -756,7 +710,7 @@ func (s *WeReadStore) putStatIfGen(gen uint64, apiKey, mode string, baseTime int
 	}
 	s.stats[statKey(mode, baseTime)] = d
 	if s.dir != "" {
-		_ = writeJSONAtomic(s.statCachePath(mode, baseTime), d, 0600)
+		_ = fsutil.AtomicWriteJSON(s.statCachePath(mode, baseTime), d, 0600)
 		if baseTime > 0 && mode != ModeOverall {
 			s.pruneHistoricalStatsLocked()
 		}
@@ -912,6 +866,17 @@ func (s *WeReadStore) UnhideAllQuotes() error {
 	return s.UpdateConfig(func(c *AppConfig) { c.HiddenQuoteIDs = nil })
 }
 
+func isProductionGateway(client *GatewayClient) bool {
+	return client == nil || client.Endpoint == "" || client.Endpoint == wereadGatewayURL
+}
+
+func (s *WeReadStore) usesProductionGateway() bool {
+	s.mu.RLock()
+	client := s.client
+	s.mu.RUnlock()
+	return isProductionGateway(client)
+}
+
 // SyncAll fetches active reading statistics and incrementally refreshes personal highlights.
 func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	s.mu.RLock()
@@ -925,15 +890,17 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	qUpdated := s.qcache.UpdatedAt
 	shelfUpdated := s.shelf.ShelfUpdatedAt
 	recUpdated := s.shelf.RecommendUpdatedAt
-	hasRec := len(s.shelf.RecommendBooks) > 0
 	gen := s.clearGen
 	s.mu.RUnlock()
 
 	if apiKey == "" {
 		return "请先在菜单中扫码配置微信读书 API Key", fmt.Errorf("missing api key")
 	}
+	if isProductionGateway(client) && !screensaver.HasActiveNetwork() {
+		return "当前未连接 Wi-Fi，显示本地缓存", errors.New("network offline")
+	}
 
-	now := time.Now()
+	now := time.Now().In(beijingLoc)
 	activeContent := content
 	if activeContent == ContentAuto {
 		resolveSeq := 0
@@ -962,8 +929,29 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 		modes = append(modes, m)
 	}
 
+	topCoverItem := func() (ReadLongestItem, bool) {
+		coverStat, _ := effectiveCoverData(WallpaperData{
+			Config:     AppConfig{LockMode: lockMode},
+			PeriodStat: s.GetStat(lockMode, 0),
+			AnnualStat: s.GetStat(ModeAnnually, 0),
+		})
+		if coverStat != nil && len(coverStat.ReadLongest) > 0 {
+			return coverStat.ReadLongest[0], true
+		}
+		return ReadLongestItem{}, false
+	}
+
+	needCover := false
+	if s.dir != "" {
+		if item, ok := topCoverItem(); ok && item.CoverKey() != "" && item.CoverURL() != "" {
+			if _, err := os.Stat(s.coverFilePath(item.CoverKey())); err != nil {
+				needCover = true
+			}
+		}
+	}
+
 	needShelf := force || shelfUpdated == 0 || now.Sub(time.Unix(shelfUpdated, 0)) >= defaultSyncTTL
-	needRecommend := force || (shelfSource == ShelfSourceRecommend && (recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= recommendSyncTTL || !hasRec))
+	needRecommend := force || (shelfSource == ShelfSourceRecommend && (recUpdated == 0 || now.Sub(time.Unix(recUpdated, 0)) >= recommendSyncTTL))
 	if !force {
 		allFresh := true
 		for _, m := range modes {
@@ -973,7 +961,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 			}
 		}
 		quotesFresh := qUpdated > 0 && now.Sub(time.Unix(qUpdated, 0)) < defaultSyncTTL
-		if allFresh && quotesFresh && !needShelf && !needRecommend {
+		if allFresh && quotesFresh && !needShelf && !needRecommend && !needCover {
 			return "已是最新缓存", nil
 		}
 	}
@@ -1036,9 +1024,13 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 			return "已取消同步", nil
 		}
 		synced++
-		// Cache top book cover for the active lockscreen period.
-		if len(d.ReadLongest) > 0 && m == lockMode {
-			s.ensureCoverCached(ctx, client, gen, apiKey, d.ReadLongest[0])
+	}
+
+	// Cache the effective cover book (active lockMode or annual fallback) even if
+	// stats were already fresh or lockMode had no ReadLongest entries.
+	if ctx.Err() == nil && !s.isStaleSyncFor(gen, apiKey) {
+		if item, ok := topCoverItem(); ok {
+			s.ensureCoverCached(ctx, client, gen, apiKey, item)
 		}
 	}
 
@@ -1069,7 +1061,7 @@ func (s *WeReadStore) SyncAll(ctx context.Context, force bool) (string, error) {
 	if firstErr != nil {
 		return "同步失败：" + firstErr.Error(), firstErr
 	}
-	return "暂无新数据", nil
+	return "已是最新缓存", nil
 }
 
 func statFresh(d *ReadDataDetail, now time.Time) bool {
@@ -1089,12 +1081,18 @@ func (s *WeReadStore) SyncPeriod(ctx context.Context, mode string, baseTime int6
 	if apiKey == "" {
 		return nil, fmt.Errorf("未配置微信读书 API Key")
 	}
+	if isProductionGateway(client) && !screensaver.HasActiveNetwork() {
+		return nil, errors.New("当前未连接 Wi-Fi")
+	}
 	d, err := client.FetchReadData(ctx, apiKey, mode, baseTime)
 	if err != nil {
 		return nil, err
 	}
 	if !s.putStatIfGen(gen, apiKey, mode, baseTime, d) {
 		return nil, fmt.Errorf("已清除缓存，取消写入")
+	}
+	if baseTime == 0 && len(d.ReadLongest) > 0 && ctx.Err() == nil {
+		s.ensureCoverCached(ctx, client, gen, apiKey, d.ReadLongest[0])
 	}
 	return d, nil
 }
@@ -1140,8 +1138,9 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 			continue
 		}
 		handled[b.BookID] = true
-		// Reuse cached quotes if book's notebook sort timestamp hasn't changed.
-		if prev, ok := oldSort[b.BookID]; ok && prev == b.Sort && len(existingByBook[b.BookID]) > 0 {
+		// Reuse cached quotes if book's notebook sort timestamp hasn't changed,
+		// even when all quotes for that book were filtered out by length.
+		if prev, ok := oldSort[b.BookID]; ok && prev == b.Sort {
 			newSort[b.BookID] = b.Sort
 			merged = append(merged, existingByBook[b.BookID]...)
 			continue
@@ -1158,8 +1157,12 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 					if !isGoodQuoteLength(txt) {
 						continue
 					}
+					bmID := strings.TrimSpace(item.BookmarkID)
+					if bmID == "" {
+						bmID = shortStableKey(fmt.Sprintf("%s:%d:%s", b.BookID, item.CreateTime, txt))
+					}
 					bookQuotes = append(bookQuotes, QuoteEntry{
-						ID:         "bm:" + item.BookmarkID,
+						ID:         "bm:" + bmID,
 						BookID:     b.BookID,
 						BookTitle:  b.Book.Title,
 						Author:     b.Book.Author,
@@ -1184,8 +1187,12 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 					if !contentGood && !abstractGood {
 						continue
 					}
+					rvID := strings.TrimSpace(r.ReviewID)
+					if rvID == "" {
+						rvID = shortStableKey(fmt.Sprintf("%s:%d:%s:%s", b.BookID, r.CreateTime, content, abstract))
+					}
 					entry := QuoteEntry{
-						ID:         "rv:" + r.ReviewID,
+						ID:         "rv:" + rvID,
 						BookID:     b.BookID,
 						BookTitle:  b.Book.Title,
 						Author:     b.Book.Author,
@@ -1263,7 +1270,7 @@ func (s *WeReadStore) syncQuotesIncremental(ctx context.Context, client *Gateway
 		UpdatedAt:      updatedAt,
 	}
 	if s.dir != "" {
-		_ = writeJSONAtomic(s.quotesCachePath(), s.qcache, 0600)
+		_ = fsutil.AtomicWriteJSON(s.quotesCachePath(), s.qcache, 0600)
 	}
 	s.mu.Unlock()
 	if aborted {
@@ -1403,8 +1410,8 @@ func (s *WeReadStore) SelectQuote(now time.Time, seq int) *QuoteEntry {
 		}
 		idx = seq % len(pool)
 	} else {
-		// Deterministic daily pick based on YYYYMMDD.
-		h := sha256.Sum256([]byte(now.Format("20060102") + ":wereadhome"))
+		// Deterministic daily pick based on CST YYYYMMDD.
+		h := sha256.Sum256([]byte(now.In(beijingLoc).Format("20060102") + ":wereadhome"))
 		idx = int(binary.BigEndian.Uint64(h[:8]) % uint64(len(pool)))
 	}
 	cp := pool[idx]
@@ -1425,7 +1432,7 @@ func ResolveActiveContent(content, quoteRefresh string, now time.Time, seq int) 
 			}
 			return variants[seq%len(variants)]
 		}
-		return variants[now.YearDay()%len(variants)]
+		return variants[now.In(beijingLoc).YearDay()%len(variants)]
 	default:
 		return ContentHeatmap
 	}
@@ -1460,7 +1467,7 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 			books := make([]BookshelfBook, 0, len(resp.Books)+len(resp.Albums)+1)
 			seen := make(map[string]bool, len(resp.Books)+len(resp.Albums))
 			for _, b := range resp.Books {
-				if b.Secret == 1 {
+				if b.Secret != 0 {
 					continue // Never display private/hidden shelf books on lockscreen.
 				}
 				title := strings.TrimSpace(b.Title)
@@ -1585,8 +1592,12 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 		if recOK {
 			// A successful empty recommendation response also clears stale recommendations.
 			next.RecommendBooks = recs
-			next.RecommendUpdatedAt = nowUnix
-			next.UpdatedAt = nowUnix
+			// Preserve old RecommendUpdatedAt when pagination was cut short by ctx cancellation
+			// so the next sync retries instead of treating partial results as fresh.
+			if ctx.Err() == nil {
+				next.RecommendUpdatedAt = nowUnix
+				next.UpdatedAt = nowUnix
+			}
 			updated = true
 		}
 	}
@@ -1604,7 +1615,7 @@ func (s *WeReadStore) syncBookshelf(ctx context.Context, client *GatewayClient, 
 	}
 	s.shelf = next
 	if s.dir != "" {
-		_ = writeJSONAtomic(s.bookshelfCachePath(), s.shelf, 0600)
+		_ = fsutil.AtomicWriteJSON(s.bookshelfCachePath(), s.shelf, 0600)
 	}
 	s.mu.Unlock()
 	return true, firstErr
@@ -1745,11 +1756,20 @@ func (s *WeReadStore) ensureCoverCached(ctx context.Context, client *GatewayClie
 		_ = os.Remove(tmp)
 		return
 	}
+	_ = f.Sync()
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return
 	}
-	if s.isStaleSyncFor(gen, apiKey) {
+	// Hold s.mu across the stale-sync check and rename so a concurrent
+	// ClearCredentialsAndCache / account switch cannot race and resurrect a cover.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.clearGen != gen || strings.TrimSpace(s.cfg.APIKey) == "" || !s.credentialMatchesDisk(apiKey) {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		_ = os.Remove(tmp)
 		return
 	}
@@ -1860,11 +1880,13 @@ func PeakReadingWindow(hours [24]int64) (startHour, endHour int, peakSec int64) 
 }
 
 // ComputeStreaks calculates (currentStreak, longestStreak) in days from dailyReadTimes (threshold >= 60s).
+// WeRead API timestamps are CST (UTC+8) midnights, so day bucketing is pinned to beijingLoc.
 func ComputeStreaks(daily map[string]int64, today time.Time) (current int, longest int) {
 	if len(daily) == 0 {
 		return 0, 0
 	}
-	loc := today.Location()
+	loc := beijingLoc
+	today = today.In(loc)
 	active := make(map[string]bool, len(daily))
 	var days []time.Time
 	for k, sec := range daily {

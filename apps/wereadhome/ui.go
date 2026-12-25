@@ -104,6 +104,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	if st.Now.IsZero() {
 		st.Now = time.Now()
 	}
+	st.Now = st.Now.In(beijingLoc)
 	if st.Mode == "" {
 		st.Mode = ModeMonthly
 	}
@@ -288,7 +289,9 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 	} else {
 		pFace := mustFace(fb, ui.FontSans, 23)
 		lbl := "全部历史阅读总览"
-		c.DrawText(pFace, lbl, (w-ui.MeasureString(pFace, lbl))/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x11, 1)
+		lw := ui.MeasureString(pFace, lbl)
+		c.DrawText(pFace, lbl, (w-lw)/2, subY+(subH-pFace.Metrics().Height.Ceil())/2, 0x11, 1)
+		statusMinX = (w+lw)/2 + 8
 	}
 	// Sync freshness / failure hint on the right side of the stepper bar.
 	if !onboarding {
@@ -347,7 +350,7 @@ func RenderDashboard(fb *ui.FontBook, w, h int, store *WeReadStore, status scree
 		case TabNotes:
 			renderTabNotes(c, fb, contentRect, store, st, layout)
 		default:
-			renderTabOverview(c, fb, contentRect, curStat, store, st.Mode, st.Now.Location())
+			renderTabOverview(c, fb, contentRect, curStat, store, st.Mode, beijingLoc)
 		}
 	}
 
@@ -576,14 +579,16 @@ func renderTabOverview(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *R
 }
 
 func dashboardHeatmapPeriod(st UIState) (year int, baseTime int64) {
+	now := st.Now.In(beijingLoc)
 	if st.Mode == ModeAnnually && st.BaseTime > 0 {
-		t := time.Unix(st.BaseTime, 0).In(st.Now.Location())
+		t := time.Unix(st.BaseTime, 0).In(beijingLoc)
 		return t.Year(), st.BaseTime
 	}
-	return st.Now.Year(), 0
+	return now.Year(), 0
 }
 
 func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annual *ReadDataDetail, year int, now time.Time) {
+	now = now.In(beijingLoc)
 	x0, y0, w, h := rect.Min.X, rect.Min.Y, rect.Dx(), rect.Dy()
 	cy := y0
 
@@ -601,7 +606,7 @@ func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annua
 	streakAnchor := now
 	currentStreakLabel := "当前连续阅读"
 	if year != now.Year() {
-		streakAnchor = time.Date(year, 12, 31, 0, 0, 0, 0, now.Location())
+		streakAnchor = time.Date(year, 12, 31, 0, 0, 0, 0, beijingLoc)
 		currentStreakLabel = "年末连续阅读"
 	}
 	curStreak, maxStreak := ComputeStreaks(daily, streakAnchor)
@@ -616,7 +621,7 @@ func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annua
 
 	// Annual 53x7 heatmap
 	hmH := 260
-	DrawAnnualHeatmap(c, fb, image.Rect(x0, cy, x0+w, cy+hmH), year, daily, gears, now.Location())
+	DrawAnnualHeatmap(c, fb, image.Rect(x0, cy, x0+w, cy+hmH), year, daily, gears, beijingLoc)
 	cy += hmH + 26
 
 	// 3 Streak & Average cards
@@ -640,7 +645,7 @@ func renderTabHeatmap(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, annua
 
 	// Monthly distribution bar chart
 	if (y0+h)-cy >= 180 {
-		pts := BuildBarPoints(annual, ModeAnnually, now.Location())
+		pts := BuildBarPoints(annual, ModeAnnually, beijingLoc)
 		DrawBarChart(c, fb, image.Rect(x0, cy, x0+w, y0+h), pts, "月度阅读总时长")
 	}
 }
@@ -679,15 +684,20 @@ func renderTabRhythm(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, d *Rea
 	boxH := 124
 	gap := 14
 	boxW := (w - 3*gap) / 4
+	bPad := 16
+	if boxW < 150 {
+		bPad = 10
+	}
 	nFace := mustFace(fb, ui.FontSans, 20)
-	dFace := mustFace(fb, ui.FontSans, 15)
-	vFace := mustFace(fb, ui.FontSans, 24)
 	for i, b := range buckets {
 		bx := x0 + i*(boxW+gap)
 		c.StrokeRoundedRect(bx, cy, boxW, boxH, 12, 2, 0x33, 0xFA)
-		c.DrawText(nFace, b.name, bx+16, cy+16, 0x11, 1)
-		c.DrawText(dFace, b.desc, bx+16, cy+46, 0x66, 0)
-		c.DrawText(vFace, FormatDurationShort(b.sec), bx+16, cy+76, 0x08, 1)
+		c.DrawText(nFace, b.name, bx+bPad, cy+16, 0x11, 1)
+		dFace := fitFaceToWidth(fb, ui.FontSans, b.desc, boxW-2*bPad, 15, 11)
+		c.DrawText(dFace, b.desc, bx+bPad, cy+46, 0x66, 0)
+		valStr := FormatDurationShort(b.sec)
+		vFace := fitFaceToWidth(fb, ui.FontSans, valStr, boxW-2*bPad, 24, 14)
+		c.DrawText(vFace, valStr, bx+bPad, cy+76, 0x08, 1)
 	}
 }
 
@@ -794,15 +804,17 @@ func renderTabNotes(c *ui.Canvas, fb *ui.FontBook, rect image.Rectangle, store *
 		}
 	}
 	sumStr := fmt.Sprintf("共 %d 本书 · %d 条笔记 · 可见 %d 句 · 已收藏 %d 句", books, totalNotes, len(quotes), favN)
-	c.DrawText(subFace, sumStr, x0, y0+38, 0x55, 0)
+	sumMaxW := w
 	if hiddenN > 0 {
 		restoreLbl := fmt.Sprintf("已隐藏 %d 句 · 恢复", hiddenN)
 		rw := ui.MeasureString(subFace, restoreLbl) + 24
+		sumMaxW = maxInt(60, w-rw-12)
 		rr := image.Rect(x0+w-rw, y0+30, x0+w, y0+70)
 		c.StrokeRoundedRect(rr.Min.X, rr.Min.Y, rr.Dx(), rr.Dy(), 10, 1, 0x55, 0xFF)
 		c.DrawText(subFace, restoreLbl, rr.Min.X+12, rr.Min.Y+8, 0x22, 0)
 		layout.Hits = append(layout.Hits, HitTarget{Rect: rr, Action: "quote:unhide_all"})
 	}
+	c.DrawText(subFace, truncateToWidth(subFace, sumStr, sumMaxW), x0, y0+38, 0x55, 0)
 
 	cardTop := y0 + 84
 	btnH := 66
@@ -1042,8 +1054,11 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 	}
 
 	// Corner radius only applies to framed card layouts (ONE card or fullscreen book cover).
+	// Contrast only applies to ONE modes and fullscreen bookshelf/cover/auto (which includes bookshelf).
 	showCornerControls := cfg.DisplayMode == DisplayOneCard ||
 		(cfg.DisplayMode == DisplayFullscreen && cfg.Content == ContentCover)
+	showContrastControls := cfg.DisplayMode != DisplayFullscreen ||
+		cfg.Content == ContentCover || cfg.Content == ContentBookshelf || cfg.Content == ContentAuto
 	if showCornerControls {
 		rows = append(rows, settingsRow{
 			label:      "圆角与对比度",
@@ -1055,7 +1070,7 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 				{"经典灰", "contrast:" + ContrastClassic, cfg.Contrast == ContrastClassic},
 			},
 		})
-	} else {
+	} else if showContrastControls {
 		rows = append(rows, settingsRow{
 			label: "画面对比度",
 			opts: []settingsOpt{
@@ -1192,6 +1207,19 @@ func renderSettingsOverlay(c *ui.Canvas, fb *ui.FontBook, w, h int, store *WeRea
 			}
 			if add > 0 {
 				bh += add
+				mh = calcHeight(topPad, hdrStep, bannerStep, labelGap, bh, rowGap, subGap)
+			}
+		}
+		// If a short option list still leaves excess letterbox after hitting maxBH,
+		// give the rows slightly more breathing room so the sheet fills a balanced span.
+		const maxRowGap = 48
+		if mh < targetMH && len(rows) > 1 && rowGap < maxRowGap {
+			addGap := (targetMH - mh) / (len(rows) - 1)
+			if rowGap+addGap > maxRowGap {
+				addGap = maxRowGap - rowGap
+			}
+			if addGap > 0 {
+				rowGap += addGap
 				mh = calcHeight(topPad, hdrStep, bannerStep, labelGap, bh, rowGap, subGap)
 			}
 		}
@@ -1421,7 +1449,8 @@ func syncStatusLabel(store *WeReadStore, cfg AppConfig, st UIState, now time.Tim
 		return "离线缓存", 0x44
 	}
 	if cfg.LastSyncAt > 0 {
-		t := time.Unix(cfg.LastSyncAt, 0).In(now.Location())
+		now = now.In(beijingLoc)
+		t := time.Unix(cfg.LastSyncAt, 0).In(beijingLoc)
 		if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
 			return "今日 " + t.Format("15:04"), 0x44
 		}
@@ -1437,9 +1466,10 @@ func syncStatusLabel(store *WeReadStore, cfg AppConfig, st UIState, now time.Tim
 }
 
 func formatPeriodLabel(mode string, baseTime int64, now time.Time) string {
+	now = now.In(beijingLoc)
 	t := now
 	if baseTime > 0 {
-		t = time.Unix(baseTime, 0).In(now.Location())
+		t = time.Unix(baseTime, 0).In(beijingLoc)
 	}
 	switch mode {
 	case ModeWeekly:
@@ -1462,14 +1492,4 @@ func sumHours(hours [24]int64, start, end int) int64 {
 		total += hours[h]
 	}
 	return total
-}
-
-func clampFloat(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

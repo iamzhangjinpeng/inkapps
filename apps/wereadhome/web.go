@@ -2,19 +2,16 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/hex"
 	"fmt"
 	"html/template"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/iamzhangjinpeng/inkapps/pkg/lanhttp"
 	"github.com/iamzhangjinpeng/inkapps/pkg/screensaver"
 )
 
@@ -28,6 +25,7 @@ type ConfigWebServer struct {
 	host         string
 	port         int
 	fwOpened     bool
+	pairToken    string
 	tokenMu      sync.RWMutex
 	csrfToken    string
 	onUpdated    func(msg string)
@@ -38,11 +36,11 @@ type ConfigWebServer struct {
 // a predictable fallback would defeat the CSRF check, so the caller must abort
 // the temporary config server instead of opening it with a weak token.
 func generateCSRFToken() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	token, err := lanhttp.GenerateToken(16)
+	if err != nil {
 		return "", fmt.Errorf("生成会话令牌失败: %w", err)
 	}
-	return hex.EncodeToString(b[:]), nil
+	return token, nil
 }
 
 func newConfigWebServer(store *WeReadStore, onUpdated func(msg string)) (*ConfigWebServer, error) {
@@ -93,35 +91,19 @@ func (ws *ConfigWebServer) rotateCSRF() string {
 }
 
 func (ws *ConfigWebServer) validCSRF(token string) bool {
-	current := ws.currentCSRF()
-	if current == "" || len(token) != len(current) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(current)) == 1
+	return lanhttp.ConstantTimeEqual(token, ws.currentCSRF())
 }
 
-// sameOrigin rejects foreign Host headers and cross-site Origin/Referer values,
+// sameOrigin rejects foreign Host headers and cross-site Origin/Referer/Sec-Fetch-Site values,
 // protecting the local config page against DNS rebinding and CSRF.
 func (ws *ConfigWebServer) sameOrigin(r *http.Request) bool {
-	if ws.host != "" && !strings.EqualFold(r.Host, ws.host) {
-		return false
-	}
-	want := "http://" + r.Host
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !strings.EqualFold(origin, want) {
-		return false
-	}
-	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
-		u, err := url.Parse(ref)
-		if err != nil || !strings.EqualFold(u.Scheme, "http") || !strings.EqualFold(u.Host, r.Host) {
-			return false
-		}
-	}
-	return true
+	return lanhttp.SameOrigin(r, ws.host)
 }
 
 func (ws *ConfigWebServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		lanhttp.SetSecurityHeaders(w)
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
@@ -130,14 +112,31 @@ func (ws *ConfigWebServer) handler() http.Handler {
 			http.Error(w, "非法来源", http.StatusForbidden)
 			return
 		}
+		ok, stripRedirect := lanhttp.CheckPairAuth(w, r, ws.pairToken)
+		if !ok {
+			http.Error(w, "请使用 Kindle 屏幕上的二维码重新扫码访问", http.StatusForbidden)
+			return
+		}
+		ws.touch()
+		if stripRedirect {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
 		ws.renderPage(w, r.URL.Query().Get("msg"))
 	})
 	mux.HandleFunc("/save", func(w http.ResponseWriter, r *http.Request) {
+		lanhttp.SetSecurityHeaders(w)
 		if !ws.sameOrigin(r) {
 			http.Error(w, "非法来源", http.StatusForbidden)
 			return
 		}
+		ok, _ := lanhttp.CheckPairAuth(w, r, ws.pairToken)
+		if !ok {
+			http.Error(w, "请使用 Kindle 屏幕上的二维码重新扫码访问", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodPost {
+			ws.touch()
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -146,6 +145,7 @@ func (ws *ConfigWebServer) handler() http.Handler {
 			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
+		ws.touch()
 		key := strings.TrimSpace(r.FormValue("api_key"))
 		if key == "" {
 			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("请输入微信读书官方 API Key（格式如 wrk-...）"), http.StatusSeeOther)
@@ -171,11 +171,18 @@ func (ws *ConfigWebServer) handler() http.Handler {
 		}
 	})
 	mux.HandleFunc("/clear", func(w http.ResponseWriter, r *http.Request) {
+		lanhttp.SetSecurityHeaders(w)
 		if !ws.sameOrigin(r) {
 			http.Error(w, "非法来源", http.StatusForbidden)
 			return
 		}
+		ok, _ := lanhttp.CheckPairAuth(w, r, ws.pairToken)
+		if !ok {
+			http.Error(w, "请使用 Kindle 屏幕上的二维码重新扫码访问", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodPost {
+			ws.touch()
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -184,6 +191,7 @@ func (ws *ConfigWebServer) handler() http.Handler {
 			http.Error(w, "页面会话已过期，请刷新页面后重试", http.StatusForbidden)
 			return
 		}
+		ws.touch()
 		if err := ws.store.ClearCredentialsAndCache(); err != nil {
 			http.Redirect(w, r, "/?msg="+template.URLQueryEscaper("清除失败："+err.Error()), http.StatusSeeOther)
 			return
@@ -215,16 +223,18 @@ func StartConfigWebServer(store *WeReadStore, onUpdated func(msg string)) (*Conf
 		_ = ln.Close()
 		return nil, err
 	}
+	pairToken, err := lanhttp.GenerateToken(8)
+	if err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("生成配对令牌失败: %w", err)
+	}
 	ws.host = net.JoinHostPort(ip, fmt.Sprintf("%d", addr.Port))
-	ws.url = "http://" + ws.host
+	ws.pairToken = pairToken
+	ws.url = "http://" + ws.host + "/?" + lanhttp.PairQueryParam + "=" + pairToken
 	ws.port = addr.Port
 	ws.fwOpened = screensaver.OpenFirewallPort(ws.port)
-	h := ws.handler()
 	ws.srv = &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ws.touch()
-			h.ServeHTTP(w, r)
-		}),
+		Handler:           ws.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -249,7 +259,9 @@ func (ws *ConfigWebServer) Close() {
 	if ws.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		_ = ws.srv.Shutdown(ctx)
+		if err := ws.srv.Shutdown(ctx); err != nil {
+			_ = ws.srv.Close()
+		}
 	}
 	if ws.fwOpened {
 		screensaver.CloseFirewallPort(ws.port)
@@ -302,7 +314,7 @@ input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border
       <span class="num">1</span>
       <div>
         <div>前往微信读书官方页面扫码登录并复制个人 API Key（格式如 <code>wrk-...</code>）：</div>
-        <a class="btn-link" href="{{.OfficialURL}}" target="_blank" rel="noopener">打开微信读书官方获取页 ↗</a>
+        <a class="btn-link" href="{{.OfficialURL}}" target="_blank" rel="noopener noreferrer">打开微信读书官方获取页 ↗</a>
       </div>
     </div>
     <div class="step">
@@ -329,7 +341,7 @@ input[type=text]{width:100%;height:44px;padding:0 12px;border-radius:11px;border
     </form>
     {{end}}
 
-    <p class="note">隐私说明：API Key 仅保存在你的 Kindle 本地（权限 0600），只直连微信读书官方 Agent Gateway，不经过任何第三方中转服务器。</p>
+    <p class="note">隐私说明：API Key 仅保存在你的 Kindle 本地存储中，只直连微信读书官方 Agent Gateway，不经过任何第三方中转服务器。请注意 Kindle 的 USB 存储区（FAT32）连接电脑时可读取本地文件，转借或出售设备前请先清除 Key 与缓存。</p>
   </div>
 </div>
 <script>
@@ -415,9 +427,8 @@ p{margin:0;color:#374151;font-size:15px}
 </html>`))
 
 func (ws *ConfigWebServer) renderResultPage(w http.ResponseWriter, title, msg string) {
+	lanhttp.SetSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
 	_ = resultPageTmpl.Execute(w, struct {
 		Title   string
 		Message string
@@ -425,9 +436,8 @@ func (ws *ConfigWebServer) renderResultPage(w http.ResponseWriter, title, msg st
 }
 
 func (ws *ConfigWebServer) renderPage(w http.ResponseWriter, msg string) {
+	lanhttp.SetSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
 	isErr := msg != "" && !strings.HasPrefix(msg, "已保存") && !strings.HasPrefix(msg, "已清除")
 	cfg := ws.store.Config()
 	syncStatus := "本地缓存：暂无"
@@ -435,7 +445,7 @@ func (ws *ConfigWebServer) renderPage(w http.ResponseWriter, msg string) {
 		syncStatus = "本地缓存：已有阅读数据"
 	}
 	if cfg.LastSyncAt > 0 {
-		syncStatus += " · 上次同步 " + time.Unix(cfg.LastSyncAt, 0).Format("2006-01-02 15:04")
+		syncStatus += " · 上次同步 " + time.Unix(cfg.LastSyncAt, 0).In(beijingLoc).Format("2006-01-02 15:04")
 	}
 	_ = configPageTmpl.Execute(w, struct {
 		OfficialURL string

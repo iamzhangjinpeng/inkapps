@@ -750,14 +750,15 @@ func renderBookshelfPosterWallpaper(fb *ui.FontBook, data WallpaperData, w, h in
 
 	// Minimal centered footer with date + book count + reading time.
 	pal := wpPaletteFor(data.Config.Contrast)
-	footParts := []string{fmt.Sprintf("%s · %s", data.Now.Format("2006.01.02"), weekdayCN[int(data.Now.Weekday())])}
+	now := data.Now.In(beijingLoc)
+	footParts := []string{fmt.Sprintf("%s · %s", now.Format("2006.01.02"), weekdayCN[int(now.Weekday())])}
 	if len(data.ShelfBooks) > 0 {
 		footParts = append(footParts, fmt.Sprintf("收录 %d 本", len(data.ShelfBooks)))
 	}
-	if data.PeriodStat != nil {
-		footParts = append(footParts, ModeLabelCN(data.Config.LockMode)+"阅读 "+FormatDurationShort(data.PeriodStat.TotalReadTime))
+	if stat, mode := effectivePeriodData(data); stat != nil {
+		footParts = append(footParts, ModeLabelCN(mode)+"阅读 "+FormatDurationShort(stat.TotalReadTime))
 	}
-	foot := strings.Join(footParts, "  ·  ")
+	foot := truncateToWidth(metaFace, strings.Join(footParts, "  ·  "), cw)
 	fw := ui.MeasureString(metaFace, foot)
 	c.DrawText(metaFace, foot, (w-fw)/2, shelfBot+14, pal.muted, 0)
 	return c.Img
@@ -767,7 +768,7 @@ func bookshelfSeed(data WallpaperData) uint64 {
 	if data.Config.QuoteRefresh == QuoteRefreshRandom {
 		return hashU64(fmt.Sprintf("shelf:seq:%d:%s", data.Seq, data.Config.BookshelfSource))
 	}
-	return hashU64(fmt.Sprintf("shelf:day:%s:%s", data.Now.Format("20060102"), data.Config.BookshelfSource))
+	return hashU64(fmt.Sprintf("shelf:day:%s:%s", data.Now.In(beijingLoc).Format("20060102"), data.Config.BookshelfSource))
 }
 
 func orderBooksForShelf(books []BookshelfBook, seed uint64) []BookshelfBook {
