@@ -105,8 +105,29 @@ func pickBestIPv4WithIface(cands []ifaceAddr) (string, string) {
 	return fallbackIP, fallbackIface
 }
 
-func firewallMarkerPath(port int) string {
+// firewallMarkerPath is scoped per owner app so two apps sharing a port number can never
+// delete each other's rule or marker. Content records the exact iface the rule was inserted with
+// (empty = unscoped), so Close removes precisely the rule this owner created.
+func firewallMarkerPath(owner string, port int) string {
+	return filepath.Join("/tmp", fmt.Sprintf("inkapps-fw-%s-%d.owned", sanitizeFirewallOwner(owner), port))
+}
+
+// legacyFirewallMarkerPath is the pre-owner marker layout, kept only for one-time upgrade cleanup.
+func legacyFirewallMarkerPath(port int) string {
 	return filepath.Join("/tmp", fmt.Sprintf("inkapps-fw-%d.owned", port))
+}
+
+func sanitizeFirewallOwner(owner string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(owner) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "app"
+	}
+	return b.String()
 }
 
 func validIfaceName(iface string) bool {
@@ -130,16 +151,16 @@ func firewallRuleArgs(port int, iface string) []string {
 }
 
 // OpenFirewallPort temporarily inserts an INPUT ACCEPT rule for tcp/port on Linux (Kindle),
-// scoped to the active Wi-Fi interface when detected, and records ownership in /tmp so a rule
-// leaked by SIGKILL/OOM is still cleaned up on the next clean exit.
-// Returns true if this process owns closing the port (either newly inserted or adopted from a crash marker).
-func OpenFirewallPort(port int) bool {
+// scoped to the active Wi-Fi interface when detected, and records per-owner ownership in /tmp so a
+// rule leaked by SIGKILL/OOM is still cleaned up on the next clean exit without touching other apps.
+// Returns true if this process owns closing the port (newly inserted or adopted from its own crash marker).
+func OpenFirewallPort(owner string, port int) bool {
 	_, iface := LocalIPv4WithIface()
-	return OpenFirewallPortOnIface(port, iface)
+	return OpenFirewallPortOnIface(owner, port, iface)
 }
 
 // OpenFirewallPortOnIface opens tcp/port optionally scoped to iface (empty means any interface).
-func OpenFirewallPortOnIface(port int, iface string) bool {
+func OpenFirewallPortOnIface(owner string, port int, iface string) bool {
 	if runtime.GOOS != "linux" || port <= 0 || port > 65535 {
 		return false
 	}
@@ -150,14 +171,18 @@ func OpenFirewallPortOnIface(port int, iface string) bool {
 	if !validIfaceName(iface) {
 		iface = ""
 	}
-	marker := firewallMarkerPath(port)
-	_, hadMarker := os.Stat(marker)
-	ruleArgs := firewallRuleArgs(port, iface)
+	// One-time upgrade cleanup: drop any pre-owner marker leftover from a crashed older version so
+	// its rule cannot linger or be mistaken for another app's ownership.
+	cleanupLegacyFirewallMarker(ipt, port)
 
+	marker := firewallMarkerPath(owner, port)
+	ruleArgs := firewallRuleArgs(port, iface)
 	checkArgs := append([]string{"-C", "INPUT"}, ruleArgs...)
 	if exec.Command(ipt, checkArgs...).Run() == nil {
-		// If a crash marker exists, adopt ownership so CloseFirewallPort cleans up the leaked rule.
-		return hadMarker == nil
+		// Rule already present: own it only if OUR crash marker exists (SIGKILL/OOM recovery).
+		// Never adopt a rule we did not create, so Close cannot delete another owner's rule.
+		_, serr := os.Stat(marker)
+		return serr == nil
 	}
 	insArgs := append([]string{"-I", "INPUT", "1"}, ruleArgs...)
 	if exec.Command(ipt, insArgs...).Run() != nil {
@@ -167,8 +192,24 @@ func OpenFirewallPortOnIface(port int, iface string) bool {
 	return true
 }
 
-// CloseFirewallPort removes temporary INPUT ACCEPT rules for tcp/port on Linux and clears its crash marker.
-func CloseFirewallPort(port int) {
+func cleanupLegacyFirewallMarker(ipt string, port int) {
+	b, err := os.ReadFile(legacyFirewallMarkerPath(port))
+	if err != nil {
+		return
+	}
+	savedIface := strings.TrimSpace(string(b))
+	if !validIfaceName(savedIface) {
+		savedIface = ""
+	}
+	delArgs := append([]string{"-D", "INPUT"}, firewallRuleArgs(port, savedIface)...)
+	_ = exec.Command(ipt, delArgs...).Run()
+	_ = os.Remove(legacyFirewallMarkerPath(port))
+}
+
+// CloseFirewallPort removes exactly the INPUT ACCEPT rule this owner recorded for tcp/port and clears
+// its marker. Without an ownership marker it does nothing, so it can never delete another app's or a
+// user's pre-existing rule.
+func CloseFirewallPort(owner string, port int) {
 	if runtime.GOOS != "linux" || port <= 0 || port > 65535 {
 		return
 	}
@@ -176,17 +217,16 @@ func CloseFirewallPort(port int) {
 	if err != nil {
 		return
 	}
-	marker := firewallMarkerPath(port)
-	savedIface := ""
-	if b, err := os.ReadFile(marker); err == nil {
-		savedIface = strings.TrimSpace(string(b))
+	marker := firewallMarkerPath(owner, port)
+	b, err := os.ReadFile(marker)
+	if err != nil {
+		return
 	}
-	if validIfaceName(savedIface) {
-		delArgs := append([]string{"-D", "INPUT"}, firewallRuleArgs(port, savedIface)...)
-		_ = exec.Command(ipt, delArgs...).Run()
+	savedIface := strings.TrimSpace(string(b))
+	if !validIfaceName(savedIface) {
+		savedIface = ""
 	}
-	// Also clean up any unscoped rule (e.g. from older versions or fallback).
-	delAny := append([]string{"-D", "INPUT"}, firewallRuleArgs(port, "")...)
-	_ = exec.Command(ipt, delAny...).Run()
+	delArgs := append([]string{"-D", "INPUT"}, firewallRuleArgs(port, savedIface)...)
+	_ = exec.Command(ipt, delArgs...).Run()
 	_ = os.Remove(marker)
 }

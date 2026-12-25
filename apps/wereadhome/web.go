@@ -232,7 +232,7 @@ func StartConfigWebServer(store *WeReadStore, onUpdated func(msg string)) (*Conf
 	ws.pairToken = pairToken
 	ws.url = "http://" + ws.host + "/?" + lanhttp.PairQueryParam + "=" + pairToken
 	ws.port = addr.Port
-	ws.fwOpened = screensaver.OpenFirewallPort(ws.port)
+	ws.fwOpened = screensaver.OpenFirewallPort("wereadhome", ws.port)
 	ws.srv = &http.Server{
 		Handler:           ws.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -264,7 +264,7 @@ func (ws *ConfigWebServer) Close() {
 		}
 	}
 	if ws.fwOpened {
-		screensaver.CloseFirewallPort(ws.port)
+		screensaver.CloseFirewallPort("wereadhome", ws.port)
 		ws.fwOpened = false
 	}
 }

@@ -195,7 +195,7 @@ func StartTransferServer(booksDir, photosDir string, onChange func(ev TransferEv
 	ts.host = host
 	ts.pairToken = token
 	ts.url = fmt.Sprintf("http://%s/?%s=%s", host, lanhttp.PairQueryParam, token)
-	ts.fwOpened = screensaver.OpenFirewallPortOnIface(port, iface)
+	ts.fwOpened = screensaver.OpenFirewallPortOnIface("wifitransfer", port, iface)
 
 	ts.srv = &http.Server{
 		Handler:           ts.handler(),
@@ -340,7 +340,7 @@ func (ts *TransferServer) Close() {
 		cancel()
 	}
 	if ts.fwOpened {
-		screensaver.CloseFirewallPort(ts.port)
+		screensaver.CloseFirewallPort("wifitransfer", ts.port)
 		ts.fwOpened = false
 	}
 }

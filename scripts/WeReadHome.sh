@@ -52,33 +52,53 @@ EXIT_CODE=0
 CLEANED=0
 
 prune_unused_tmp_bins() {
-    _skip="${1:-}"
-    for _b in /tmp/inkapps-bookofanswers /tmp/inkapps-localss /tmp/inkapps-danxiangli /tmp/inkapps-onepage /tmp/inkapps-artistwallpaper /tmp/inkapps-wifitransfer /tmp/inkapps-inkclock /tmp/inkapps-inkweb /tmp/inkapps-xiaoliuren /tmp/inkapps-wereadhome /tmp/inkapps-*.tmp; do
+    _keep="${1:-}"
+    for _b in /tmp/inkapps-* /tmp/inkapps-*.tmp; do
         [ -f "$_b" ] || continue
-        [ -n "$_skip" ] && [ "$_b" = "$_skip" ] && continue
-        _inuse=0
-        for _p in /proc/[0-9]*/exe; do
-            _t=$(readlink "$_p" 2>/dev/null || true)
-            if [ "$_t" = "$_b" ]; then
-                _inuse=1
-                break
+        [ "$_b" = "$_keep" ] && continue
+        _app="${_b#/tmp/inkapps-}"
+        # Only prune staged binaries; never touch firewall markers, sleep-guard state, locks or logs
+        # belonging to any app (the broad glob otherwise matches and would delete them).
+        case "$_app" in
+            fw-*|sleepguard-*|*.owned|*.state|*.lock|*.log) continue ;;
+        esac
+        case "$_app" in *.tmp) _app="${_app%.tmp}" ;; esac
+        # Skip an app holding its single-instance lock (running OR mid-staging before exec) so a
+        # concurrent launch's freshly staged binary is never pruned out from under it.
+        _lock="/tmp/inkapps-${_app}.lock"
+        if [ -d "$_lock" ]; then
+            _lp=$(cat "$_lock/pid" 2>/dev/null || true)
+            if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null; then
+                continue
             fi
+        fi
+        _in_use=0
+        for _p in /proc/[0-9]*/exe; do
+            [ -e "$_p" ] || continue
+            _t=$(readlink "$_p" 2>/dev/null || true)
+            case "$_t" in
+                "$_b"|"$_b (deleted)") _in_use=1; break ;;
+            esac
         done
-        [ "$_inuse" = "0" ] && rm -f "$_b" 2>/dev/null || true
+        if [ "$_in_use" -eq 0 ]; then
+            rm -f "$_b" 2>/dev/null || true
+        fi
     done
 }
 
 cleanup_fw_port() {
-    _port="$1"
-    _marker="/tmp/inkapps-fw-${_port}.owned"
-    if [ -f "$_marker" ]; then
-        _iface=$(cat "$_marker" 2>/dev/null || true)
-        if [ -n "$_iface" ]; then
-            iptables -D INPUT -i "$_iface" -p tcp --dport "$_port" -j ACCEPT 2>/dev/null || true
-        fi
-        rm -f "$_marker" 2>/dev/null || true
+    _owner="$1"
+    _port="$2"
+    _marker="/tmp/inkapps-fw-${_owner}-${_port}.owned"
+    # Only remove the rule THIS app recorded; never delete another app's or a user's pre-existing rule.
+    [ -f "$_marker" ] || return 0
+    _iface=$(cat "$_marker" 2>/dev/null || true)
+    if [ -n "$_iface" ]; then
+        iptables -D INPUT -i "$_iface" -p tcp --dport "$_port" -j ACCEPT 2>/dev/null || true
+    else
+        iptables -D INPUT -p tcp --dport "$_port" -j ACCEPT 2>/dev/null || true
     fi
-    iptables -D INPUT -p tcp --dport "$_port" -j ACCEPT 2>/dev/null || true
+    rm -f "$_marker" 2>/dev/null || true
 }
 
 cleanup() {
@@ -88,7 +108,7 @@ cleanup() {
         kill -TERM "$CHILD_PID" 2>/dev/null || true
         wait "$CHILD_PID" 2>/dev/null || true
     fi
-    cleanup_fw_port 8901
+    cleanup_fw_port wereadhome 8901
     prune_unused_tmp_bins ""
     rm -rf "$LOCK_DIR" 2>/dev/null || true
     # Exit code 2 means power key was pressed; skip bookshelf refresh so sleep transition stays clean.

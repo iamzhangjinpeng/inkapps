@@ -54,7 +54,7 @@ func StartConfigServer(cfgPath string, onConfigSaved func(AppConfig), onOpenSite
 		port:          port,
 		url:           fmt.Sprintf("http://%s/?%s=%s", host, lanhttp.PairQueryParam, token),
 		host:          host,
-		fwOpened:      screensaver.OpenFirewallPortOnIface(port, iface),
+		fwOpened:      screensaver.OpenFirewallPortOnIface("inkweb", port, iface),
 		pairToken:     token,
 		onConfigSaved: onConfigSaved,
 		onOpenSite:    onOpenSite,
@@ -101,7 +101,7 @@ func (cs *ConfigServer) Close() {
 		cancel()
 	}
 	if fwOpened {
-		screensaver.CloseFirewallPort(port)
+		screensaver.CloseFirewallPort("inkweb", port)
 	}
 	log.Printf("config-server: stopped")
 }

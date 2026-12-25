@@ -125,7 +125,7 @@ func run() int {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 	// Inhibit auto-sleep while acting as a desk clock; guaranteed to restore on exit.
-	sleepGuard := screensaver.AcquireSleepGuard()
+	sleepGuard := screensaver.AcquireSleepGuard("inkclock")
 	defer sleepGuard.Release()
 
 	if *startDelay > 0 {

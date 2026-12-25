@@ -474,7 +474,7 @@ func runPreview(fb *ui.FontBook, outDir string, w, h int) error {
 		},
 		{
 			name: "artist-web.png",
-			img:  RenderScreen(fb, w, h, cardImg, sampleMeta, store, st, OverlayWebManager, "http://192.168.1.42:8899", "").Canvas.Img,
+			img:  RenderScreen(fb, w, h, cardImg, sampleMeta, store, st, OverlayWebManager, "http://192.168.1.42:8902", "").Canvas.Img,
 		},
 		{
 			name: "artist-cover.png",

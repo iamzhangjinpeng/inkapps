@@ -207,7 +207,13 @@ func (s *ArtistStore) loadConfigLocked() {
 	if err != nil {
 		return
 	}
+	// Merge onto current defaults so non-omitempty fields absent in legacy files keep their constructor
+	// default. Zero the omitempty status fields first so a value another process cleared is taken from
+	// disk (absent => zero) instead of resurrected from stale memory.
 	c := s.cfg
+	c.LastTrackID = 0
+	c.LastFetchDate = ""
+	c.LastFetchStatus = ""
 	if err := json.Unmarshal(b, &c); err != nil {
 		return
 	}

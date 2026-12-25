@@ -185,7 +185,7 @@ func StartWebManager(store *ArtistStore, onChange func(triggerArtist string), on
 	}
 	wm.onActivity = onActivity
 
-	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "8899"))
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "8902"))
 	if err != nil {
 		ln, err = net.Listen("tcp", net.JoinHostPort(ip, "0"))
 		if err != nil {
@@ -197,7 +197,7 @@ func StartWebManager(store *ArtistStore, onChange func(triggerArtist string), on
 	wm.host = net.JoinHostPort(ip, strconv.Itoa(port))
 	wm.url = fmt.Sprintf("http://%s/?%s=%s", wm.host, lanhttp.PairQueryParam, wm.pairToken)
 	wm.port = port
-	wm.fwOpened = screensaver.OpenFirewallPort(port)
+	wm.fwOpened = screensaver.OpenFirewallPort("artistwallpaper", port)
 
 	wm.srv = &http.Server{
 		Handler:           wm.handler(),
@@ -230,7 +230,7 @@ func (wm *WebManager) Close() {
 		}
 	}
 	if wm.fwOpened {
-		screensaver.CloseFirewallPort(wm.port)
+		screensaver.CloseFirewallPort("artistwallpaper", wm.port)
 		wm.fwOpened = false
 	}
 }

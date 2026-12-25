@@ -64,13 +64,13 @@ func TestPickBestIPv4(t *testing.T) {
 }
 
 func TestFirewallPortBoundsGuard(t *testing.T) {
-	if OpenFirewallPort(0) {
+	if OpenFirewallPort("test", 0) {
 		t.Fatalf("port 0 should never open firewall")
 	}
-	if OpenFirewallPort(-1) {
+	if OpenFirewallPort("test", -1) {
 		t.Fatalf("negative port should never open firewall")
 	}
-	if OpenFirewallPort(70000) {
+	if OpenFirewallPort("test", 70000) {
 		t.Fatalf("out-of-range port should never open firewall")
 	}
 	if validIfaceName("wlan0; rm -rf /") {

@@ -77,7 +77,7 @@ func run() int {
 
 	// Keep Kindle awake and Wi-Fi active while the transfer server is running;
 	// always restore native sleep policy on exit.
-	sleepGuard := screensaver.AcquireSleepGuard()
+	sleepGuard := screensaver.AcquireSleepGuard("wifitransfer")
 	defer sleepGuard.Release()
 
 	if *startDelay > 0 {

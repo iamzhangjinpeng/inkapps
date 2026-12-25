@@ -3,6 +3,7 @@ package fsutil
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,7 +100,12 @@ func WithLock(lockName string, fn func() error) error {
 			lockFile = f
 		} else {
 			_ = f.Close()
+			// Fail-open keeps the app functional if /tmp is abnormal; log so the degraded
+			// cross-process serialization is observable instead of silent.
+			fmt.Fprintf(os.Stderr, "fsutil: flock %s failed (%v); proceeding without lock\n", lockPath, err)
 		}
+	} else {
+		fmt.Fprintf(os.Stderr, "fsutil: open lock %s failed (%v); proceeding without lock\n", lockPath, err)
 	}
 	defer func() {
 		if lockFile != nil {

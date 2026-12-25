@@ -138,7 +138,14 @@ func (s *OneStore) loadConfigLocked() {
 	if err != nil {
 		return
 	}
+	// Merge onto current defaults so non-omitempty fields absent in legacy files keep their constructor
+	// default. Zero the omitempty status/cooldown fields first so a value another process cleared is
+	// taken from disk (absent => zero) instead of resurrected from stale memory.
 	c := s.cfg
+	c.Cooldown404Date = ""
+	c.Cooldown404Until = 0
+	c.LastFetchDate = ""
+	c.LastFetchStatus = ""
 	if err := json.Unmarshal(b, &c); err != nil {
 		return
 	}
@@ -572,7 +579,13 @@ func looksLikeByline(quotePart, byline string) bool {
 		"myself", "yourself", "himself", "herself", "itself", "side", "step",
 		"day", "night", "heart", "hand", "chance", "mistake", "accident", "far", "now", "then",
 	} {
-		if lower == bad || strings.HasPrefix(lower, bad) {
+		// Whole-word boundary: block prose fragments ("the sea", "me", "far away") but not author
+		// names that merely start with a short token ("Melville", "Day-Lewis", "Farrell").
+		b := strings.TrimSpace(bad)
+		if b == "" {
+			continue
+		}
+		if lower == b || strings.HasPrefix(lower, b+" ") {
 			return false
 		}
 	}
